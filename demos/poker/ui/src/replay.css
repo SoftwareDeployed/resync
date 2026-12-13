@@ -71,6 +71,16 @@
 .rr-replay .rr-hands strong { color: #edf5ef; font-size: 12px; }
 .rr-replay .rr-hands strong:last-child { margin-left: auto; color: #f2c66d; }
 
+.rr-replay .rr-hand-id { margin-top: 6px; }
+.rr-replay .rr-hand-id code {
+  display: block;
+  margin-top: 3px;
+  color: #c4d7ca;
+  font-size: 11px;
+  -webkit-user-select: all;
+  user-select: all;
+}
+.rr-replay .rr-hand-id button { font-size: 11px; background: transparent; }
 .rr-replay .rr-notice { color: #acc1b3; font-size: 11px; margin: 8px 0; }
 .rr-replay .rr-notice button { width: 100%; background: #392f1e; color: #ffe09d; border-color: #ae8b48; }
 .rr-replay .rr-felt {

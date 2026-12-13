@@ -102,6 +102,57 @@ let sidePotSettlement = () => {
     settled.players->Js.Array.every(~f=player => player.committed == 0 && player.streetCommitted == 0));
 };
 
+let missedBlindPot = () => {
+  let lobby = PokerEngine.createGame();
+  let plan: PokerEngine.dealPlan = {
+    button: 0,
+    entries: [|Play, Play, Play, Post(30), Skip, Skip|],
+  };
+  let deal = game => getOk(PokerEngine.dealHand(~plan, ~requireSeatZero=false, game));
+  let dealt = deal(lobby);
+  let check = Alcotest.check(Alcotest.int);
+  check("live post matches a big blind", 20, dealt.players[3].streetCommitted);
+  check("dead money is not matched", 20, dealt.players[3].committed);
+  check("dead money in pot", 60, PokerEngine.potTotal(dealt));
+  check("only four hands dealt", 8, dealt.nextCard);
+  check("absent player keeps stack", 1000, dealt.players[4].chips);
+  let options = PokerEngine.legalOptions(dealt, 3);
+  Alcotest.check(Alcotest.bool, "poster retains option", true, options.canCheck && options.canRaise);
+  let checked = getOk(PokerEngine.applyAction(dealt, 3, Check));
+  let raised = getOk(PokerEngine.applyAction(checked, 0, RaiseTo(40)));
+  let folded = getOk(PokerEngine.applyAction(raised, 1, Fold));
+  let folded = getOk(PokerEngine.applyAction(folded, 2, Fold));
+  check("dead post does not discount call", 20, PokerEngine.legalOptions(folded, 3).callAmount);
+  let won = getOk(PokerEngine.applyAction(folded, 3, Fold));
+  check("fold pays dead money once", 100, won.awardedPot);
+  check("fold clears dead pot", 0, won.deadPot);
+  check("fold conserves chips", 6000, PokerEngine.chipTotal(won));
+
+  /* The poster has only five chips left after matching the big blind.
+     The main pot is 4 x 20 + 5; there are no extra five-chip side bets. */
+  let players = PokerEngine.replacePlayer(lobby.players, 3, {...lobby.players[3], chips: 25});
+  let short = deal({...lobby, players});
+  check("short post capped at stack", 0, short.players[3].chips);
+  check("short post excess only", 5, short.deadPot);
+  let called = getOk(PokerEngine.applyAction(short, 0, RaiseTo(40)));
+  let called = getOk(PokerEngine.applyAction(called, 1, Call));
+  let called = getOk(PokerEngine.applyAction(called, 2, Call));
+  let players = PokerEngine.mapPlayers(called, (index, player) =>
+    index > 3 ? player : {
+      ...player,
+      holeCards: [|card(11 + index, Clubs), card(11 + index, Hearts)|],
+    }
+  );
+  let settled = PokerEngine.settleShowdown({
+    ...called,
+    players,
+    board: [|card(2, Clubs), card(3, Diamonds), card(4, Hearts), card(8, Spades), card(9, Clubs)|],
+  });
+  check("short aces win all dead money", 85, settled.players[3].chips);
+  check("kings win only matched side pot", 1020, settled.players[2].chips);
+  check("showdown conserves chips", 5025, PokerEngine.chipTotal(settled));
+};
+
 let evaluatorHandlesFullHousesAndTies = () => {
   let fullHouse =
     PokerHand.evaluate([|
@@ -479,6 +530,7 @@ let () =
       ]),
       ("settlement", [
         Alcotest.test_case("main and side pots pay eligible winners", `Quick, sidePotSettlement),
+        Alcotest.test_case("missed posts pay only the main pot", `Quick, missedBlindPot),
         Alcotest.test_case("ties split pots and distribute odd chips", `Quick, tiedPotAndOddChip),
       ]),
     ],

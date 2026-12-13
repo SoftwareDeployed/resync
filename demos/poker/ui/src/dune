@@ -49,7 +49,7 @@
  (action
   (progn
    (run pnpm --config.verify-deps-before-run=false exec esbuild %{entry} Index.re=Index.css
-    --bundle --outdir=. --inject:./bootstrap.js --platform=browser --format=esm
+    --bundle --outdir=. --inject:./bootstrap.js --platform=browser --format=esm --charset=ascii
     --public-path=/static/ --loader:.svg=file --loader:.woff=dataurl
     --loader:.woff2=dataurl --loader:.ttf=dataurl --loader:.eot=dataurl
     "--define:process.env.NODE_ENV=\"%{env:DEMO_ENV=production}\""

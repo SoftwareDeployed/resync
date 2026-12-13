@@ -35,7 +35,9 @@ let complete = (game: game, faces, pending): PokerArchive.hand => {
     | _ => None
     };
   });
-  let summary: PokerArchive.summary = {number: game.handNumber, result: game.result, pot: game.awardedPot};
+  let summary: PokerArchive.summary = {
+    number: game.handNumber, result: game.result, pot: game.awardedPot, uuid: None,
+  };
   {summary, pockets, frames: List.rev(pending)->Array.of_list};
 };
 

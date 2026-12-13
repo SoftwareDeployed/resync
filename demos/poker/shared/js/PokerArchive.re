@@ -15,7 +15,7 @@ type frame = {
   pot: int,
   decision: option(jev),
 };
-type summary = {number: int, result: string, pot: int};
+type summary = {number: int, result: string, pot: int, uuid: option(string)};
 type hand = {
   summary,
   frames: array(frame),

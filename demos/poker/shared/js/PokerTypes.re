@@ -54,6 +54,8 @@ type game = {
   nextCard: int,
   handNumber: int,
   handOver: bool,
+  /* Unmatched missed blinds belong only to the main pot. */
+  deadPot: int,
   awardedPot: int,
   history: array(string),
   result: string,

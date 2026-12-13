@@ -77,7 +77,11 @@ let make = () => {
   PokerCard.useMotion(game);
   let (room, setRoom) = React.useState(() => PokerStreamClient.solo);
   let (history, setHistory) = React.useState(() => PokerHistory.empty);
-  let archive = React.useMemo1(() => PokerArchive.memory(history.hands), [|history.hands|]);
+  let (remote, setRemote) = React.useState(() => (None: option(PokerArchive.source)));
+  let archive = React.useMemo2(() => switch (remote) {
+    | Some(source) => source
+    | None => PokerArchive.memory(history.hands)
+  }, (remote, history.hands));
   let (reviewingBust, setReviewingBust) = React.useState(() => false);
   let liveOdds = React.useMemo2(
     () => PokerHistory.liveEquity(game, room.faceUpSeats), (game, room.faceUpSeats),
@@ -85,6 +89,10 @@ let make = () => {
   let shared = room.players > 0;
   let sittingOut = index => Array.exists(i => i == index, room.sittingOut);
   let away = sittingOut(PokerEngine.humanIndex);
+  let owesBlinds = away && room.missedBlinds > 0;
+  let waitingForBlind = room.blindChoice == "wait";
+  let postingBlinds = room.blindChoice == "post";
+  let postAmount = min(room.missedBlinds, game.players[0].chips);
   let (clock, setClock) = React.useState(() => (None: option(PokerStreamClient.clock)));
   let (alerts, setAlerts) = React.useState(() => true);
   let (copyStatus, setCopyStatus) = React.useState(() => "");
@@ -166,6 +174,7 @@ let make = () => {
   let pot = PokerEngine.potTotal(game);
 
   React.useEffect0(() => {
+    let persistent = ref(false);
     let stream =
       PokerStreamClient.connect(
         ~onOpen=() => {
@@ -177,7 +186,9 @@ let make = () => {
           setRoom(_ => nextRoom);
           let jev = nextRoom.players == 0 ? pendingJev.current : None;
           pendingJev.current = None;
-          setHistory(previous => PokerHistory.record(~jev?, previous, next, nextRoom.faceUpSeats));
+          if (!persistent^) {
+            setHistory(previous => PokerHistory.record(~jev?, previous, next, nextRoom.faceUpSeats));
+          };
           if (next.handNumber == 0) {setReviewingBust(_ => false)};
           if (nextRoom.players > 0 || next.handNumber == 0) {
             setMessage(_ => "");
@@ -199,18 +210,16 @@ let make = () => {
           };
         },
         ~onClock=value => setClock(_ => value),
+        ~onArchive=source => setRemote(_ => Some(source)),
         ~onStatus=(status: PokerStreamClient.status) => {
+          persistent := status.persistent;
           setJevStatus(_ => status.available ? Available(status.model, status.showJevDecisions) : Unavailable);
           setOpponentMode(_ => status.opponentMode == "jev" ? JevMode : LocalMode);
           setThinkingSeat(_ => None);
         },
         ~onThinking=seat => setThinkingSeat(_ => Some(seat)),
         ~onDecision=(event: PokerStreamClient.jevDecision) => {
-          pendingJev.current = Some({
-            seat: event.seat, number: event.handNumber, street: event.street,
-            model: event.decision.model, choice: event.decision.modelChoice,
-            adjustment: event.decision.adjustment,
-          });
+          if (!persistent^) {pendingJev.current = Some(PokerStreamClient.archiveDecision(event))};
           logJevDecision(event.seat, event.handNumber, event.street, event.actionLabel, event.decision);
           setMessage(_ => "");
         },
@@ -275,7 +284,19 @@ let make = () => {
     | Disconnected(reason) => reason
     | Connecting => "Connecting to the table stream..."
     | Connected =>
-      if (away) {
+      if (owesBlinds) {
+        if (waitingForBlind) {
+          "Waiting for your big blind. You can still choose to post.";
+        } else if (postingBlinds) {
+          "Posting on the next eligible deal. No chips taken until then.";
+        } else if (postAmount > PokerEngine.bigBlindAmount) {
+          "Missed both blinds. " ++ string_of_int(PokerEngine.bigBlindAmount)
+          ++ " counts as a bet; the rest goes to the pot.";
+        } else {
+          "Missed a blind. Wait for your big blind or post to play sooner.";
+        };
+      } else if (away) {
+        /* React escapes the apostrophe in HTML; client text nodes take ASCII, not entity markup. */
         "Sitting out. You'll disconnect after 10 minutes of inactivity.";
       } else if (game.handNumber == 0) {
         if (!shared) {
@@ -367,7 +388,8 @@ let make = () => {
     game.handNumber == 0
       ? roomLabel
       : game.handOver
-      ? (!isConnected ? "Table disconnected" : room.canDeal ? "Dealing the next hand soon" : "Game over")
+      ? (!isConnected ? "Table disconnected" : room.canDeal ? "Dealing the next hand soon"
+         : PokerEngine.fundedCount(game) >= 2 ? "Waiting for players to return" : "Game over")
       : game.players[0].busted ? "Out of chips. Watching the hand."
       : game.currentPlayer == Some(0) ? "Choose a legal action" : "Waiting for another player";
 
@@ -491,12 +513,23 @@ let make = () => {
                : React.null}
             {away && isConnected
                ? <div className="hand-flow-actions">
-                   <button className="primary-action" type_="button" onClick={_ => {
-                     setMessage(_ => "");
-                     sendIntent(PokerStreamClient.resume);
-                   }}>
-                     {React.string("I'm back")}
-                   </button>
+                   {owesBlinds
+                      ? <>
+                          <button className="primary-action" type_="button" disabled=waitingForBlind
+                            onClick={_ => sendIntent(stream => PokerStreamClient.returnToPlay(stream, ~post=false))}>
+                            {React.string(waitingForBlind ? "Waiting for BB" : "Wait for big blind")}
+                          </button>
+                          <button type_="button" disabled=postingBlinds
+                            onClick={_ => sendIntent(stream => PokerStreamClient.returnToPlay(stream, ~post=true))}>
+                            {React.string((postingBlinds ? "Posting " : "Post ") ++ string_of_int(postAmount))}
+                          </button>
+                        </>
+                      : <button className="primary-action" type_="button" onClick={_ => {
+                          setMessage(_ => "");
+                          sendIntent(PokerStreamClient.resume);
+                        }}>
+                          {React.string("I'm back")}
+                        </button>}
                    {shared
                       ? <button type_="button" onClick={_ => sendIntent(PokerStreamClient.leave)}>
                           {React.string("Leave table")}
@@ -698,6 +731,20 @@ let make = () => {
                                  <dt> {React.string("Adjusted by")} </dt>
                                  <dd> {React.string(reason)} </dd>
                                </div>
+                             | None => React.null
+                             }}
+                            {switch (decision.timing) {
+                             | Some((requestMs, pacingMs)) =>
+                               <>
+                                 <div>
+                                   <dt> {React.string("Jev request")} </dt>
+                                   <dd> {React.string(string_of_int(requestMs) ++ " ms")} </dd>
+                                 </div>
+                                 <div>
+                                   <dt> {React.string("Added delay")} </dt>
+                                   <dd> {React.string(string_of_int(pacingMs) ++ " ms")} </dd>
+                                 </div>
+                               </>
                              | None => React.null
                              }}
                             <div>

@@ -30,9 +30,31 @@ let strength = (game: game, player: player) => {
   };
 };
 
-/* This selector is deliberately deterministic and local. A future decision
-   adapter can replace this function while continuing to return only actions
-   admitted by PokerEngine.legalOptions. */
+/* Raise TO a street total, after matching the outstanding chips. Share this
+   menu with Jev so a clamped fraction never masquerades as a distinct size.
+   Leave at least a quarter of the last increment above the legal floor
+   when stacks permit. Only the explicit all-in action can use the last chip. */
+let wagerSizes = (~pot, ~currentBet, ~callAmount, ~minimum, ~maximum) => {
+  let fraction = PokerEngine.potFractionTarget(~pot, ~currentBet, ~callAmount, ~minimum, ~maximum);
+  let floor = minimum + (currentBet == 0 ? 1 : max(1, (minimum - currentBet) / 4));
+  let targets = currentBet == 0
+    ? [|("half_pot", fraction(1, 2)), ("third_pot", fraction(1, 3)),
+        ("three_quarters", fraction(3, 4)), ("pot", fraction(1, 1))|]
+    : [|("three_quarters", fraction(3, 4)), ("half_pot", fraction(1, 2)),
+        ("pot", fraction(1, 1))|];
+  let offered = targets->Js.Array.filter(~f=((_, n)) => n >= floor && n < maximum);
+  if (Array.length(offered) > 0 || minimum >= maximum) {
+    offered;
+  } else {
+    /* The pot is too large for a normal raise. Split the remaining room
+       between the legal minimum and a shove, not between calling and a shove. */
+    let target = minimum + (maximum - minimum) / 2;
+    [|("short_stack", min(target, max(floor, currentBet + pot + callAmount)))|];
+  };
+};
+
+/* Local decisions remain reproducible; vary sizing using the public deal,
+   seat and street, never the deck or another player's cards. */
 let chooseAction = (game: game, index: int): action => {
   let player = game.players[index];
   let options = PokerEngine.legalOptions(game, index);
@@ -40,14 +62,21 @@ let chooseAction = (game: game, index: int): action => {
   let toCall = max(0, game.currentBet - player.streetCommitted);
   let pot = PokerEngine.potTotal(game);
   let pressure = toCall * 100 / max(1, pot + toCall);
-  let target =
-    PokerEngine.potFractionTarget(
-      ~pot,
-      ~currentBet=game.currentBet,
-      ~callAmount=options.callAmount,
+  let wager = () => {
+    let sizes = wagerSizes(
+      ~pot, ~currentBet=game.currentBet, ~callAmount=options.callAmount,
       ~minimum=options.canBet ? options.minBet : options.minRaiseTo,
       ~maximum=options.canBet ? options.maxBet : options.maxRaiseTo,
     );
+    let count = Array.length(sizes);
+    if (count == 0) {
+      AllIn;
+    } else {
+      let slot = (game.handNumber + index + PokerEngine.streetNumber(game.street)) mod count;
+      let target = snd(sizes[slot]);
+      options.canBet ? Bet(target) : RaiseTo(target);
+    };
+  };
   let personality = index mod 3;
   let threshold = 40 + personality * 5;
   let bluff = (game.handNumber + index + PokerEngine.streetNumber(game.street)) mod 7 == 0;
@@ -57,8 +86,8 @@ let chooseAction = (game: game, index: int): action => {
   } else if (toCall > 0) {
     if (options.canFold && score < threshold && (pressure > 24 || toCall > PokerEngine.bigBlindAmount * 2)) {
       Fold;
-    } else if (options.canRaise && score >= 78 + personality * 3) {
-      RaiseTo(target(1, 2));
+    } else if (options.canRaise && score >= 74 + personality * 2) {
+      wager();
     } else if (options.canCall) {
       Call;
     } else if (options.canAllIn && player.chips <= toCall) {
@@ -69,7 +98,7 @@ let chooseAction = (game: game, index: int): action => {
       Check;
     };
   } else if (options.canBet && (score >= 60 + personality * 4 || bluff)) {
-    Bet(target(2 + personality, 4));
+    wager();
   } else if (options.canCheck) {
     Check;
   } else if (options.canCall) {

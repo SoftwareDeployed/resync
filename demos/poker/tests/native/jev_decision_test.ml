@@ -143,7 +143,7 @@ let maps_and_clamps_sizes () =
   let partial = { raised with legal_options = { raised.legal_options with call_amount = 40 } } in
   int "only add the outstanding call" 270 (List.assoc "half_pot" (sizes partial));
   let tiny = { req with snapshot = { req.snapshot with pot = 30 } } in
-  Alcotest.check Alcotest.(list int) "clamped duplicates removed" [20; 22; 30]
+  Alcotest.check Alcotest.(list int) "clamped minimum removed" [22; 30]
     (List.map snd (sizes tiny))
 
 let short_stack () =
@@ -154,7 +154,7 @@ let short_stack () =
   in
   let short = behind 30 in
   check "single target needs no question" true (member "raise_size" (questions short) = `Null);
-  Alcotest.check Alcotest.(option int) "bet does not silently shove" (Some 20) (play short "bet").amount;
+  Alcotest.check Alcotest.(option int) "bet does not silently shove" (Some 25) (play short "bet").amount;
   let exact = behind 20 in
   check "all-in only, no duplicate bet" false (List.mem_assoc "bet" (menu exact).actions);
   str "explicit shove" "all_in" (play exact "all_in").kind
@@ -189,9 +189,11 @@ let preflop_price () =
   let action = PokerProtocol.action_of_decision d |> get_ok in
   let next = act game action in
   check "engine folded" true next.players.(req.snapshot.acting_seat).folded;
-  let event = PokerProtocol.jev_decision_message ~seat:req.snapshot.acting_seat
+  let event = PokerProtocol.jev_decision_message ~timing:(318, 960) ~seat:req.snapshot.acting_seat
       ~hand_number:1 ~street:Preflop ~action_label:(PokerProtocol.decision_label req action) d
     |> Yojson.Safe.from_string in
+  int "request round trip" 318 (member "requestMs" event |> to_int);
+  int "pacing only" 960 (member "pacingMs" event |> to_int);
   str "played action" "Fold" (member "actionLabel" event |> to_string);
   let public = member "decision" event in
   str "not a model fold" "policy" (member "source" public |> to_string);
@@ -206,6 +208,68 @@ let flop () =
   let open PokerTypes in
   let game = List.fold_left act (deal ()) [Call; Call; Call; Call; Call; Check] in
   { game with board = [|card 13 Hearts; card 9 Diamonds; card 2 Clubs|] }
+
+let reraises () =
+  let open PokerTypes in
+  let premium = [|card 14 Clubs; card 14 Diamonds|] in
+  let exercise game expected =
+    let game, req = with_cards game premium in
+    let options = req.legal_options in
+    let targets = sizes req in
+    Alcotest.check Alcotest.(list int) "exact menu" expected (List.map snd targets);
+    List.iter (fun (size, total) ->
+        check "non-minimum non-shove" true
+          (total > options.min_raise_to && total < options.max_raise_to);
+        let d = play ~size req "raise" in
+        let action = get_ok (PokerProtocol.action_of_decision d) in
+        int "model choice applied as total" total (act game action).currentBet) targets;
+    let local = List.init 3 (fun i ->
+        let game = { game with handNumber = game.handNumber + i } in
+        match PokerComputer.chooseAction game req.snapshot.acting_seat with
+        | RaiseTo total as action -> int "accepted locally" total (act game action).currentBet; total
+        | _ -> Alcotest.fail "expected a raise with aces") in
+    int "local sizes vary across deals" (List.length expected)
+      (List.length (List.sort_uniq compare local))
+  in
+  let raised = act (deal ()) (RaiseTo 60) in
+  exercise raised [172; 135; 210];
+  exercise (act raised (RaiseTo 170)) [492; 385; 600];
+  let flop_bet = act (flop ()) (Bet 60) in
+  exercise flop_bet [240; 180; 300];
+  exercise (act flop_bet (RaiseTo 180)) [585; 450; 720];
+  let short stack =
+    let seat = Option.get raised.currentPlayer in
+    let players = Array.mapi (fun i p -> if i = seat then {p with chips = stack} else p) raised.players in
+    PokerProtocol.decision_request { raised with players } seat
+  in
+  let amounts n = List.map snd (sizes (short n)) in
+  Alcotest.check Alcotest.(list int) "split the remaining room" [110] (amounts 120);
+  Alcotest.check Alcotest.(list int) "minimum only if no room" [100] (amounts 101);
+  Alcotest.check Alcotest.(list int) "only explicit shove" [] (amounts 100)
+
+let opening_sizes () =
+  let open PokerTypes in
+  let flop = List.fold_left act (deal ()) [Fold; Fold; Fold; Fold; Call; Check] in
+  int "heads-up pot" 40 (PokerEngine.potTotal flop);
+  let game, req = with_cards flop [|card 14 Clubs; card 14 Hearts|] in
+  Alcotest.check Alcotest.(list int) "no min bet in a small pot" [30; 40] (List.map snd (sizes req));
+  List.iter (fun (size, amount) ->
+      let action = get_ok (PokerProtocol.action_of_decision (play ~size req "bet")) in
+      int "opening target reaches engine" amount (act game action).currentBet) (sizes req);
+  let local n = PokerComputer.chooseAction {game with handNumber=n} req.snapshot.acting_seat in
+  check "local bets vary without defaulting to 20" true
+    (List.sort compare [local 1; local 2] = [Bet 30; Bet 40]);
+  List.iter (fun currentBet ->
+      let minimum = currentBet + 20 in
+      List.iter (fun pot ->
+          for room = 0 to 140 do
+            let maximum = minimum + room in
+            let sizes = PokerComputer.wagerSizes ~pot ~currentBet ~callAmount:currentBet ~minimum ~maximum in
+            check "only all-in has no regular target" (room = 0) (Array.length sizes = 0);
+            Array.iter (fun (_, n) ->
+                check "non-shove and never minimum with spare chips" true
+                  (n >= minimum && n < maximum && (room = 1 || n > minimum))) sizes
+          done) [20; 30; 40; 60; 120; 400; 1200]) [0; 20; 60; 200]
 
 let postflop_price () =
   let game = flop () in
@@ -300,6 +364,8 @@ let () =
       ("mapping", [
         Alcotest.test_case "postflop sizing and raise arithmetic" `Quick maps_and_clamps_sizes;
         Alcotest.test_case "short stack and explicit shoves" `Quick short_stack;
+        Alcotest.test_case "small pots and short-stack sizing boundaries" `Quick opening_sizes;
+        Alcotest.test_case "Jev and local re-raises on real streets" `Quick reraises;
       ]);
       ("policy", [
         Alcotest.test_case "preflop price and provenance" `Quick preflop_price;

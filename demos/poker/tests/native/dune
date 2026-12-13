@@ -25,7 +25,7 @@
 
 (executable
  (name poker_protocol_test)
- (modules poker_protocol_test)
+ (modules poker_protocol_test CheckpointCases BlindCases)
  (libraries
   alcotest
   poker_native

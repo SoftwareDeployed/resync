@@ -1,0 +1,11 @@
+; Opt-in integration test: the real Dream websocket endpoints and PostgreSQL.
+; The normal runtest alias does not require a database or contact a provider.
+(copy_files ../../../server/src/Poker*.ml)
+
+(executable
+ (name session_test)
+ (libraries
+  poker_native poker_protocol poker_jev
+  caqti-driver-postgresql caqti.classic caqti-lwt.unix digestif
+  dream dream-pure yojson lwt.unix mtime.clock)
+ (modes native))

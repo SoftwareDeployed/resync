@@ -3,6 +3,11 @@
  (name server)
  (public_name poker_server)
  (libraries
+  caqti-driver-postgresql
+  caqti.classic
+  caqti-lwt.unix
+  digestif
+  base64
   poker_native
   poker_protocol
   poker_jev

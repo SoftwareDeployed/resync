@@ -3,7 +3,7 @@
 (library
  (name poker_protocol)
  (public_name resync.poker_protocol)
- (modules PokerClock PokerPace PokerProtocol PokerRoom)
+ (modules PokerClock PokerPace PokerProtocol PokerRoom PokerCheckpoint)
  (wrapped false)
  (libraries poker_native poker_jev yojson)
  (modes native))

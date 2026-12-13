@@ -12,9 +12,12 @@ type intent =
   | Deal
   | Restart
   | Resume
+  | Return of bool (* true: post missed blinds; false: wait for the big blind *)
   | Time of int
   | Set_mode of opponent_mode
   | Act of action
+  | Restore of string
+  | Replay of int * int
 
 let suit_name = function
   | Clubs -> "clubs"
@@ -77,14 +80,15 @@ let game_json ~view (game : game) =
       ("handNumber", `Int game.handNumber);
       ("handOver", `Bool game.handOver);
       ("awardedPot", `Int game.awardedPot);
+      ("deadPot", `Int game.deadPot);
       ("history", `List (Array.to_list (Array.map (fun entry -> `String entry) game.history)));
       ("result", `String game.result);
       ("rngSeed", `Int (if public then 0 else game.rngSeed)) ]
 
 let public_game_json game = game_json ~view:Normal game
 
-(* This private serialization is used only as an exact stale-work guard. It is
-   deliberately separate from every message constructor sent to a browser. *)
+(* The private checkpoint and stale-work guard are deliberately separate
+   from every message constructor sent to a browser. *)
 let native_snapshot game = Yojson.Safe.to_string (game_json ~view:Native_snapshot game)
 
 let envelope kind fields = `Assoc (("version", `Int protocol_version) :: ("type", `String kind) :: fields)
@@ -108,10 +112,11 @@ let clock_json ~owner (clock : PokerClock.t) =
 let clock_message ~owner clock =
   message (envelope "clock" [ "clock", clock_json ~owner clock ])
 
-let state_message ?room ?clock ?(sitting_out = []) ?(cards_face_up = false) game =
+let state_message ?room ?clock ?(blind = `Null) ?(sitting_out = []) ?(cards_face_up = false) game =
   let view = if cards_face_up && Option.is_none room then Solo_face_up else Normal in
   let fields = [ ("game", game_json ~view game);
                  ("sittingOut", `List (List.map (fun i -> `Int i) sitting_out)) ] in
+  let fields = if blind = `Null then fields else ("blind", blind) :: fields in
   let fields = match clock with
     | None -> fields
     | Some c -> ("clock", clock_json ~owner:(game.currentPlayer = Some 0) c) :: fields in
@@ -124,10 +129,11 @@ let observe_turn clock (game : game) seat =
 
 let mode_name = function Jev -> "jev" | Local -> "local"
 
-let status_message ~available ~model ~show_jev_decisions mode =
+let status_message ?(persistent = false) ~available ~model ~show_jev_decisions mode =
   message
     (envelope "status"
-       [ ("available", `Bool available);
+       [ ("persistent", `Bool persistent);
+         ("available", `Bool available);
          ("showJevDecisions", `Bool (available && show_jev_decisions));
          ("model", `String model);
          ("opponentMode", `String (mode_name mode)) ])
@@ -140,14 +146,21 @@ let thinking_message ~seat ~hand_number ~street ~model =
          ("street", `String (street_name street));
          ("model", `String model) ])
 
-let jev_decision_message ~seat ~hand_number ~street ~action_label decision =
-  message
-    (envelope "jevDecision"
-       [ ("seat", `Int seat);
-         ("handNumber", `Int hand_number);
-         ("street", `String (street_name street));
-         ("actionLabel", `String action_label);
-         ("decision", JevDecision.decision_to_json decision) ])
+let jev_decision_event ?timing ~seat ~hand_number ~street ~action_label decision =
+  let fields =
+    [ "seat", `Int seat; "handNumber", `Int hand_number;
+      "street", `String (street_name street); "actionLabel", `String action_label;
+      "decision", JevDecision.decision_to_json decision ]
+  in
+  let fields = match timing with
+    | None -> fields
+    | Some (request_ms, pacing_ms) ->
+        ("requestMs", `Int request_ms) :: ("pacingMs", `Int pacing_ms) :: fields
+  in
+  envelope "jevDecision" fields
+
+let jev_decision_message ?timing ~seat ~hand_number ~street ~action_label decision =
+  message (jev_decision_event ?timing ~seat ~hand_number ~street ~action_label decision)
 
 let error_message text = message (envelope "error" [ ("message", `String text) ])
 
@@ -298,9 +311,25 @@ let parse_intent body =
            | Ok _ ->
                (match string_field "type" fields with
                 | Error error -> Error error
+                | Ok "restore" when exact_fields [ "version"; "type"; "token" ] fields ->
+                    (match string_field "token" fields with
+                     | Ok token when String.length token = 43 &&
+                         String.for_all (function 'A'..'Z' | 'a'..'z' | '0'..'9' | '-' | '_' -> true | _ -> false) token ->
+                         Ok (Restore token)
+                     | _ -> invalid "invalid session")
+                | Ok "replay" when exact_fields [ "version"; "type"; "number"; "requestId" ] fields ->
+                    (match int_field "number" fields, int_field "requestId" fields with
+                     | Ok n, Ok r when n > 0 && n <= 2147483647 && r >= 0 && r <= 2147483647 ->
+                         Ok (Replay (n, r))
+                     | _ -> invalid "invalid replay request")
                 | Ok "host" when exact_fields [ "version"; "type" ] fields -> Ok Host
                 | Ok "leave" when exact_fields [ "version"; "type" ] fields -> Ok Leave
                 | Ok "resume" when exact_fields [ "version"; "type" ] fields -> Ok Resume
+                | Ok "return" when exact_fields [ "version"; "type"; "choice" ] fields ->
+                    (match string_field "choice" fields with
+                     | Ok "post" -> Ok (Return true)
+                     | Ok "wait" -> Ok (Return false)
+                     | _ -> invalid "choose post or wait")
                 | Ok "time" when exact_fields [ "version"; "type"; "turn" ] fields ->
                     (match int_field "turn" fields with
                      | Ok id when id > 0 -> Ok (Time id)

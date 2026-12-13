@@ -141,6 +141,10 @@ let private_room_intents () =
   let check = Alcotest.check Alcotest.bool in
   check "time" true (parse {|{"version":1,"type":"time","turn":4}|} = Ok (PokerProtocol.Time 4));
   check "resume" true (parse {|{"version":1,"type":"resume"}|} = Ok PokerProtocol.Resume);
+  check "wait for big blind" true
+    (parse {|{"version":1,"type":"return","choice":"wait"}|} = Ok (PokerProtocol.Return false));
+  check "post missed blinds" true
+    (parse {|{"version":1,"type":"return","choice":"post"}|} = Ok (PokerProtocol.Return true));
   check "host" true (parse {|{"version":1,"type":"host"}|} = Ok PokerProtocol.Host);
   check "leave" true (parse {|{"version":1,"type":"leave"}|} = Ok PokerProtocol.Leave);
   check "join" true
@@ -149,6 +153,8 @@ let private_room_intents () =
   Array.iter (fun text -> check "reject forged seat or invalid link" true (Result.is_error (parse text)))
     [| {|{"version":1,"type":"time","turn":4,"amount":30000}|};
        {|{"version":1,"type":"resume","seat":3}|};
+       {|{"version":1,"type":"return","choice":"free"}|};
+       {|{"version":1,"type":"return","choice":"post","amount":1}|};
        {|{"version":1,"type":"host","seat":3}|};
        {|{"version":1,"type":"join","code":"abcdefghijklmnopqrstuv_-","seat":0}|};
        {|{"version":1,"type":"join","code":"../abcdefghijklmnopqrstu"}|};
@@ -401,29 +407,26 @@ let timeouts () =
   int "charge only extension" 20000 a.bank;
   check "owner marked away" true (member "sittingOut" !first = `List [`Int 0]);
   check "observer gets relative seat" true (member "sittingOut" !other = `List [`Int 3]);
-  Queue.take timers ();
-  int "next hand still starts" 2 host.table.game.handNumber;
-  act guest (Act Call);
-  check "instant fold instead of waiting" true
-    (host.table.game.handOver && host.table.game.players.(0).folded && a.turn = None);
+  check "heads-up table pauses" true (Queue.is_empty timers && not (PokerRoom.can_deal host.table));
+  check "manual deal cannot farm away seat" true (Result.is_error (PokerRoom.handle host Deal));
+  int "no blind missed on a paused table" 0 a.missed;
+  int "no chips taken" 990 host.table.game.players.(0).chips;
   act host Resume;
   check "return does not un-fold" true (not a.sitting_out && host.table.game.players.(0).folded);
   Queue.take timers ();
+  int "a single new hand starts" 2 host.table.game.handNumber;
+  act guest (Act Call);
   check "return gets a real turn" true (Option.is_some a.turn);
   int "same bank across hands" 20000 a.bank;
   now := 70000;
   get_ok (PokerRoom.timeout host);
-  Queue.take timers ();
-  now := 100000;
-  get_ok (PokerRoom.timeout guest);
-  check "nobody playing stops auto-deals" true (Queue.is_empty timers && not (PokerRoom.can_deal host.table));
+  check "one player cannot continue alone" true (Queue.is_empty timers && not (PokerRoom.can_deal host.table));
   int "no passive lease renewal" 600000 a.idle_at;
-  act guest Resume;
-  int "only one pending deal on return" 1 (Queue.length timers);
   act host Resume;
-  int "second return does not schedule duplicates" 1 (Queue.length timers);
+  int "only one pending deal on return" 1 (Queue.length timers);
+  check "duplicate resume rejected" true (Result.is_error (PokerRoom.handle host Resume));
   Queue.take timers ();
-  int "resumed table" 5 host.table.game.handNumber;
+  int "resumed table" 3 host.table.game.handNumber;
   PokerRoom.leave host;
   PokerRoom.leave guest
 
@@ -434,18 +437,20 @@ let opponent_timing () =
     Alcotest.(check int) (name ^ " minimum") low (PokerPace.target_ms ~draw:(fun _ -> 0) g seat);
     Alcotest.(check int) (name ^ " maximum") high (PokerPace.target_ms ~draw:pred g seat)
   in
-  range "opening" game 1850 3450;
-  range "flop" { game with street = Flop } 2300 4200;
-  range "river" { game with street = River } 2700 4800;
-  range "large raise" { game with currentBet = 700 } 3300 6200;
-  range "all-in call" { game with currentBet = game.players.(seat).chips } 3300 6200;
+  range "opening" game 900 1650;
+  range "flop" { game with street = Flop } 1250 2150;
+  range "river" { game with street = River } 1550 2650;
+  range "large raise" { game with currentBet = 700 } 1900 3450;
+  range "all-in call" { game with currentBet = game.players.(seat).chips } 1900 3450;
   let after elapsed = PokerPace.remaining_seconds ~target:3000 ~elapsed in
   Alcotest.(check (float 0.001)) "fast inference uses remaining time" 2.75 (after 250);
   Alcotest.(check (float 0.001)) "no delay after slow inference" 0. (after 5000)
 
 let () =
   Alcotest.run "poker stream protocol"
-    [ ("privacy", [
+    [ ("checkpoints", CheckpointCases.cases);
+      ("missed blinds", BlindCases.cases);
+      ("privacy", [
         Alcotest.test_case "public state hides private data" `Quick public_state_hides_private_data;
         Alcotest.test_case "showdown reveals only contenders" `Quick showdown_reveals_only_contenders;
         Alcotest.test_case "face-up debug is solo only" `Quick face_up_is_solo_only;

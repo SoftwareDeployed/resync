@@ -38,6 +38,7 @@ let createGame = (~seed=731_927, ()) => {
   nextCard: 0,
   handNumber: 0,
   handOver: false,
+  deadPot: 0,
   awardedPot: 0,
   history: [|"Take a seat. Deal when you are ready."|],
   result: "Six-handed Texas Hold'em. Play chips only.",
@@ -57,7 +58,7 @@ let addHistory = (game: game, entry) => {
 };
 
 let potTotal = (game: game) =>
-  game.players->Js.Array.reduce(~f=(total, player) => total + player.committed, ~init=0);
+  game.players->Js.Array.reduce(~f=(total, player) => total + player.committed, ~init=game.deadPot);
 
 /* Public accounting works for redacted snapshots as well as native games.
    Folded hands stay dealt; vacant seats contribute no cards. */
@@ -73,7 +74,7 @@ let pileCounts = (game: game) =>
 let chipTotal = (game: game) =>
   game.players->Js.Array.reduce(
     ~f=(total, player) => total + player.chips + player.committed,
-    ~init=0,
+    ~init=game.deadPot,
   );
 
 let streetName = street =>
@@ -303,6 +304,7 @@ and awardFold = (game: game) => {
     players,
     currentPlayer: None,
     handOver: true,
+    deadPot: 0,
     awardedPot: amount,
     result,
   }->addHistory(result);
@@ -321,7 +323,7 @@ and resetStreet = (game: game, street) => {
     streetCommitted: 0,
     hasActed: false,
     canRaise: true,
-    lastAction: player.folded ? "Fold" : "",
+    lastAction: Array.length(player.holeCards) == 0 ? player.lastAction : player.folded ? "Fold" : "",
   });
   {
     ...game,
@@ -365,7 +367,7 @@ and settleShowdown = (game: game) => {
   (levels^)->Js.Array.forEach(~f=level => {
     let contributors =
       game.players->Js.Array.filter(~f=player => player.committed >= level)->Array.length;
-    let amount = (level - previousLevel^) * contributors;
+    let amount = (level - previousLevel^) * contributors + (previousLevel^ == 0 ? game.deadPot : 0);
     previousLevel := level;
     if (amount > 0) {
       let eligible =
@@ -466,6 +468,7 @@ and settleShowdown = (game: game) => {
     players,
     street: Showdown,
     handOver: true,
+    deadPot: 0,
     awardedPot: potTotal(game),
     currentPlayer: None,
     result,
@@ -564,48 +567,63 @@ let applyAction = (~paced=false, game: game, index: int, action: action): result
   };
 };
 
+/* A private room plans its next rotation before any cards or chips move.
+   An omitted seat is still funded, but takes no part in this hand. */
+type entry = Skip | Play | Post(int);
+type dealPlan = {button: int, entries: array(entry)};
+
 /* Solo play stops if the human busts. At a shared table nobody has to
    occupy the engine's seat zero, and the host can watch after busting. */
-let dealHand = (~paced=false, ~requireSeatZero, game: game): result(game, string) => {
+let dealHand = (~paced=false, ~plan=?, ~requireSeatZero, game: game): result(game, string) => {
+  let entry = index => switch (plan) {
+    | None => Play
+    | Some(plan) => plan.entries[index]
+  };
+  let playing = player => player.chips > 0 && entry(player.id) != Skip;
+  let count = game.players->Js.Array.filter(~f=playing)->Array.length;
   if (!game.handOver && game.handNumber > 0) {
     Error("Finish this hand before dealing another.");
   } else if (requireSeatZero && game.players[humanIndex].chips <= 0) {
     Error("You are out of chips. Restart the table to play again.");
-  } else if (fundedCount(game) < 2) {
+  } else if (count < 2) {
     Error("At least two funded players are needed. Restart the table.");
   } else {
     let (deck, rngSeed) = shuffledDeck(game.rngSeed);
-    let players = mapPlayers(game, (_index, player) => {
+    let players = mapPlayers(game, (index, player) => {
       let busted = player.chips <= 0;
+      let skipped = entry(index) == Skip;
       {
         ...player,
         holeCards: [||],
-        folded: busted,
+        folded: busted || skipped,
         busted,
         allIn: false,
         committed: 0,
         streetCommitted: 0,
         hasActed: false,
         canRaise: true,
-        lastAction: busted ? "Busted" : "Waiting",
+        lastAction: busted ? "Busted" : skipped ? "Sitting out" : "Waiting",
       };
     });
     let dealer =
-      switch (nextWhere(player => player.chips > 0, players, game.dealer)) {
-      | Some(index) => index
-      | None => humanIndex
+      switch (plan) {
+      | Some(plan) => plan.button
+      | None => switch (nextWhere(playing, players, game.dealer)) {
+        | Some(index) => index
+        | None => humanIndex
+        }
       };
     let smallBlind =
-      if (fundedCount(game) == 2) {
+      if (count == 2) {
         dealer;
       } else {
-        switch (nextWhere(player => player.chips > 0, players, dealer)) {
+        switch (nextWhere(playing, players, dealer)) {
         | Some(index) => index
         | None => dealer
         };
       };
     let bigBlind =
-      switch (nextWhere(player => player.chips > 0, players, smallBlind)) {
+      switch (nextWhere(playing, players, smallBlind)) {
       | Some(index) => index
       | None => smallBlind
       };
@@ -624,6 +642,7 @@ let dealHand = (~paced=false, ~requireSeatZero, game: game): result(game, string
       nextCard: 0,
       handNumber: headNumber,
       handOver: false,
+      deadPot: 0,
       awardedPot: 0,
       history: [||],
       result: "Hand " ++ string_of_int(headNumber) ++ " is underway.",
@@ -636,7 +655,7 @@ let dealHand = (~paced=false, ~requireSeatZero, game: game): result(game, string
       for (offset in 1 to playerCount) {
         let index = (dealer + offset) mod playerCount;
         let player = dealt^.players[index];
-        if (!player.busted) {
+        if (!player.folded) {
           let card = dealt^.deck[dealt^.nextCard];
           dealt := {
             ...dealt^,
@@ -654,17 +673,19 @@ let dealHand = (~paced=false, ~requireSeatZero, game: game): result(game, string
     let postBlind = (state: game, index, amount, label) => {
       let player = state.players[index];
       let posted = min(amount, player.chips);
+      let live = min(bigBlindAmount, posted);
       let updated = {
         ...player,
         chips: player.chips - posted,
-        committed: player.committed + posted,
-        streetCommitted: player.streetCommitted + posted,
+        committed: player.committed + live,
+        streetCommitted: player.streetCommitted + live,
         allIn: player.chips == posted,
         lastAction: label ++ " " ++ string_of_int(posted),
       };
       {
         ...state,
         players: replacePlayer(state.players, index, updated),
+        deadPot: state.deadPot + posted - live,
         currentBet: max(state.currentBet, updated.streetCommitted),
       };
     };
@@ -676,7 +697,20 @@ let dealHand = (~paced=false, ~requireSeatZero, game: game): result(game, string
       ++ " | " ++ withBig.players[dealer].name ++ " deals; blinds "
       ++ string_of_int(withBig.players[smallBlind].streetCommitted) ++ "/"
       ++ string_of_int(withBig.players[bigBlind].streetCommitted);
-    Ok(progress(~paced, withBig->addHistory(blindHistory)));
+    let ready = ref(withBig->addHistory(blindHistory));
+    for (index in 0 to playerCount - 1) {
+      switch (entry(index)) {
+      | Post(amount) when index != bigBlind && index != smallBlind =>
+        let player = ready^.players[index];
+        let paid = min(amount, player.chips);
+        let dead = max(0, paid - bigBlindAmount);
+        let text = player.name ++ " posts " ++ string_of_int(paid) ++ " missed blinds"
+          ++ (dead > 0 ? " (" ++ string_of_int(dead) ++ " dead)" : "");
+        ready := postBlind(ready^, index, amount, "Posted")->addHistory(text);
+      | _ => ()
+      };
+    };
+    Ok(progress(~paced, ready^));
   };
 };
 

@@ -1,5 +1,8 @@
 [@melange_only]
 module Browser = {
+  type clipboard;
+  [@mel.scope "navigator"] external clipboard: Js.Nullable.t(clipboard) = "clipboard";
+  [@mel.send] external writeText: (clipboard, string) => Js.Promise.t(unit) = "writeText";
   external setTimeout: (unit => unit, int) => int = "setTimeout";
   external clearTimeout: int => unit = "clearTimeout";
   type options = {block: string};
@@ -92,6 +95,44 @@ let seats = (frame: PokerArchive.frame, pockets, equity: option(PokerEquity.t)) 
      }}
   </div>;
 
+[@melange_only]
+let copyUuid = (uuid, report) => {
+  let manual = () => report("Select the UUID and copy it manually.");
+  try {
+    switch (Browser.clipboard->Js.Nullable.toOption) {
+    | None => manual()
+    | Some(clipboard) =>
+      Browser.writeText(clipboard, uuid)
+      |> Js.Promise.then_(() => Js.Promise.resolve(report("Copied")))
+      |> Js.Promise.catch(_ => Js.Promise.resolve(manual()))
+      |> ignore
+    };
+  } {
+  | _ => manual()
+  };
+};
+
+[@native_only]
+let copyUuid = (_uuid, _report) => ();
+
+module HandId = {
+  [@react.component]
+  let make = (~uuid) => {
+    let (status, setStatus) = React.useState(() => "");
+    <div className="rr-hand-id">
+      <div className="rr-line">
+        <span> {React.string("Hand UUID")} </span>
+        <span role="status"> {React.string(status)} </span>
+        <button type_="button" ariaLabel="Copy hand UUID"
+          onClick={_ => copyUuid(uuid, message => setStatus(_ => message))}>
+          {React.string("Copy")}
+        </button>
+      </div>
+      <code> {React.string(uuid)} </code>
+    </div>;
+  };
+};
+
 module Review = {
   [@react.component]
   let make = (~hand: PokerArchive.hand, ~myTurn, ~close) => {
@@ -114,6 +155,10 @@ module Review = {
         <button type_="button" autoFocus=true onClick={_ => close()}> {React.string("History")} </button>
         <h2> {React.string("Replay #" ++ string_of_int(hand.summary.number))} </h2>
       </div>
+      {switch (hand.summary.uuid) {
+       | Some(uuid) => <HandId uuid />
+       | None => React.null
+       }}
       <div role="status" className="rr-notice">
         {myTurn
            ? <button type_="button" onClick={_ => {close(); showActions()}}>

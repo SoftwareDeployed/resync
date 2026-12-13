@@ -379,31 +379,8 @@ let sizing_targets (snapshot : snapshot) (options : legal_options) =
       if options.can_bet then options.min_bet, options.max_bet
       else options.min_raise_to, options.max_raise_to
     in
-    let fraction =
-      PokerEngine.potFractionTarget ~pot:snapshot.pot ~currentBet:snapshot.current_bet
-        ~callAmount:options.call_amount ~minimum ~maximum
-    in
-    let candidates =
-      if snapshot.street = "preflop" then
-        [ "minimum", minimum; "half_pot", fraction 1 2; "pot", fraction 1 1 ]
-      else
-        [ "half_pot", fraction 1 2; "third_pot", fraction 1 3;
-          "three_quarters", fraction 3 4; "pot", fraction 1 1 ]
-    in
-    (* Clamping can make multiple labels identical. Don't offer generic
-       sizes that would silently shove: all_in has its own action. *)
-    let distinct =
-      List.fold_left (fun sizes ((_, target) as size) ->
-          if target = maximum || List.exists (fun (_, n) -> n = target) sizes
-          then sizes else size :: sizes) [] candidates |> List.rev
-    in
-    match distinct with
-    | [] when minimum = maximum -> []
-    | [] ->
-        (* Even a third of the pot covers the stack. Offer a legal smaller
-           alternative, leaving a deliberate shove to the action question. *)
-        [ "short_stack", max minimum (snapshot.current_bet + (maximum - snapshot.current_bet) / 2) ]
-    | sizes -> sizes
+    PokerComputer.wagerSizes ~pot:snapshot.pot ~currentBet:snapshot.current_bet
+      ~callAmount:options.call_amount ~minimum ~maximum |> Array.to_list
 
 (* No folding a free check, betting into an empty side pot, or presenting an
    all-in call twice. The same menu validates every answer on the way back. *)
@@ -469,7 +446,7 @@ let questions request =
       "Should you fold to `price` given `holding.made_hand`, draws and opponents still in? Unimproved high cards and missed draws rarely justify expensive calls."
   in
   let sizing =
-    if preflop then "If raising, which target fits your position, prior raises and stacks?"
+    if preflop then "If raising, choose a street total. Consider a larger re-raise out of position or after callers, and a smaller size in position or against a short stack. Fractions use the pot after calling."
     else "If betting or raising, which size suits this board and the stacks? Consider smaller on dry boards and larger for value or protection on connected boards. Fractions use the pot after calling."
   in
   `Assoc (

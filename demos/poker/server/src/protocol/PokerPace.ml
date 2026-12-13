@@ -10,11 +10,11 @@ let target_ms ~draw (game : game) seat =
     && (price * 4 >= player.chips || price * 3 >= PokerEngine.potTotal game)
   in
   let floor, spread =
-    if price >= player.chips || pressure then 3300, 2900
+    if price >= player.chips || pressure then 1900, 1550
     else match game.street with
-      | Turn | River -> 2700, 2100
-      | Flop -> 2300, 1900
-      | _ -> 1850, 1600
+      | Turn | River -> 1550, 1100
+      | Flop -> 1250, 900
+      | _ -> 900, 750
   in
   floor + draw (spread + 1)
 

@@ -43,8 +43,10 @@ let upstream_decision ~key body =
   in
   Lwt.pick [ operation; timeout ]
 
-let no_store_file root path request =
+let no_store_file root path mime request =
   let* response = Dream.from_filesystem root path request in
+  if Dream.status response = `OK then
+    Dream.set_header response "Content-Type" (mime ^ "; charset=utf-8");
   Dream.set_header response "Cache-Control" "no-store";
   Lwt.return response
 
@@ -61,6 +63,10 @@ let () =
     | Some doc_root -> doc_root
     | None -> failwith "POKER_DOC_ROOT is required"
   in
+  let store = Option.map (fun url ->
+      let pool = PokerStore.create url in
+      Lwt_main.run (PokerStore.check pool);
+      pool) (Sys.getenv_opt "DB_URL") in
   Server_builder.make
     ~doc_root
     ~port_var:"POKER_SERVER_PORT"
@@ -68,14 +74,14 @@ let () =
     ~default_port:8090
     ()
   |> Server_builder.with_routes (
-       [ Dream.get "/app.js" (no_store_file doc_root "Index.re.js");
-         Dream.get "/style.css" (no_store_file doc_root "Index.re.css");
+       [ Dream.get "/app.js" (no_store_file doc_root "Index.re.js" "application/javascript");
+         Dream.get "/style.css" (no_store_file doc_root "Index.re.css" "text/css");
          Dream.get "/static/sounds/**" (Dream.static "demos/poker/ui/src/static/sounds") ]
        @ Server_builder.ui_routes ~doc_root
        @ [
            Dream.get "/api/poker/jev/status" status_handler;
            Dream.get "/api/poker/stream"
-             (PokerStream.handler ~configured_model ~configured_key ~upstream_decision);
+             (PokerStream.handler ?store ~configured_model ~configured_key ~upstream_decision);
            Dream.get "/" (ssr);
            Dream.get "/**" (ssr);
          ]
