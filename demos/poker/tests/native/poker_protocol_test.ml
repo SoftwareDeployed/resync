@@ -113,7 +113,9 @@ let heads_up_privacy () =
   let first = ref `Null and other = ref `Null in
   let receive latest data = latest := Yojson.Safe.from_string data in
   let code = String.make 24 'a' in
-  let host = get_ok (PokerRoom.host ~code ~send:(receive first)) in
+  let timers = Queue.create () in
+  let after_hand callback = Queue.add callback timers in
+  let host = get_ok (PokerRoom.host ~after_hand ~code ~send:(receive first)) in
   let rejected label result = Alcotest.check Alcotest.bool label true (Result.is_error result) in
   rejected "no phantom opponents" (PokerRoom.handle host Deal);
   let guest = get_ok (PokerRoom.join ~code ~send:(receive other)) in
@@ -146,16 +148,32 @@ let heads_up_privacy () =
   check "big blind acts first on flop" 0 (field "currentPlayer" other |> to_int);
   get_ok (PokerRoom.handle guest (Act Fold));
   check "no folded face" 0 (field "players" first |> index 3 |> member "holeCards" |> to_list |> List.length);
-  get_ok (PokerRoom.handle host Deal);
+  check "one timer for both sockets" 1 (Queue.length timers);
+  check "show result before the next hand" 1 (field "handNumber" first |> to_int);
+  let resume = Queue.take timers in
+  resume ();
+  check "next hand dealt to host" 2 (field "handNumber" first |> to_int);
+  check "next hand dealt to guest" 2 (field "handNumber" other |> to_int);
   check "dealer rotates" 0 (field "dealer" other |> to_int);
+  get_ok (PokerRoom.handle guest (Act Fold));
+  resume ();
+  check "old callback cannot skip the result" 2 (field "handNumber" first |> to_int);
+  get_ok (PokerRoom.handle host Restart);
+  Queue.take timers ();
+  check "reopening cancels the pending deal" 0 (field "handNumber" first |> to_int);
+  get_ok (PokerRoom.handle host Deal);
+  get_ok (PokerRoom.handle host (Act Fold));
   PokerRoom.leave guest;
+  Queue.take timers ();
   check "remaining host can invite again" 0 (field "handNumber" first |> to_int);
   PokerRoom.leave host;
   rejected "empty room expires" (PokerRoom.join ~code ~send:ignore)
 
 let full_table_and_disconnect () =
   let code = String.make 24 'b' in
-  let host = get_ok (PokerRoom.host ~code ~send:ignore) in
+  let timers = Queue.create () in
+  let after_hand callback = Queue.add callback timers in
+  let host = get_ok (PokerRoom.host ~after_hand ~code ~send:ignore) in
   let guests = Array.init 5 (fun _ -> get_ok (PokerRoom.join ~code ~send:ignore)) in
   Alcotest.check Alcotest.bool "no seventh player" true (Result.is_error (PokerRoom.join ~code ~send:ignore));
   get_ok (PokerRoom.handle host Deal);
@@ -172,7 +190,9 @@ let full_table_and_disconnect () =
     let actor = Option.get (Array.find_opt (fun (m : PokerRoom.member) -> m.seat = seat) guests) in
     get_ok (PokerRoom.handle actor (Act Fold))
   done;
-  get_ok (PokerRoom.handle guests.(1) Deal);
+  check "only the final fold schedules a deal" 1 (Queue.length timers);
+  Queue.take timers ();
+  check "next hand after host transfer" 2 t.game.handNumber;
   check "seat zero not required" 4 (PokerEngine.fundedCount t.game);
   check "vacated hands removed" 0 (Array.length t.game.players.(0).holeCards);
   Array.iteri (fun i guest -> if i > 0 then PokerRoom.leave guest) guests

@@ -333,7 +333,7 @@ let make = () => {
     game.handNumber == 0
       ? roomLabel
       : game.handOver
-      ? (room.canDeal ? "Hand complete" : "Game over")
+      ? (!isConnected ? "Table disconnected" : room.canDeal ? "Dealing the next hand soon" : "Game over")
       : game.players[0].busted ? "Out of chips. Watching the hand."
       : game.currentPlayer == Some(0) ? "Choose a legal action" : "Waiting for another player";
 
@@ -432,20 +432,17 @@ let make = () => {
                : React.null}
             {shared && (game.handNumber == 0 || game.handOver)
                ? <div className="hand-flow-actions">
-                   {room.host
-                      ? <>
-                          {game.handNumber == 0 || room.canDeal
-                             ? <button className="primary-action" type_="button" disabled={!isConnected || !room.canDeal} onClick={_ => deal()}>
-                                 {React.string(game.handNumber == 0 ? "Deal first hand" : "Deal next hand")}
-                               </button>
-                             : React.null}
-                          {game.handOver
-                             ? <button type_="button" disabled={!isConnected} onClick={_ => restart()}>
-                                 {React.string("Reopen lobby")}
-                               </button>
-                             : React.null}
-                        </>
-                      : <span className="next-hand-status"> {React.string("The host controls the deal.")} </span>}
+                   {game.handOver
+                      ? (room.host
+                           ? <button type_="button" disabled={!isConnected} onClick={_ => restart()}>
+                               {React.string("Reopen lobby")}
+                             </button>
+                           : React.null)
+                      : room.host
+                          ? <button className="primary-action" type_="button" disabled={!isConnected || !room.canDeal} onClick={_ => deal()}>
+                              {React.string("Deal first hand")}
+                            </button>
+                          : <span className="next-hand-status"> {React.string("Waiting for the host to deal.")} </span>}
                    <button type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerStreamClient.leave)}>
                      {React.string("Leave table")}
                    </button>

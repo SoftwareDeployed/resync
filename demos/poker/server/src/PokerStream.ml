@@ -5,6 +5,13 @@ let local_delay = 0.620
 let next_hand_delay = 2.8
 let jev_thinking_minimum = 1.5
 
+(* Shared tables can outlive the host socket. Don't capture its solo driver. *)
+let after_hand resume =
+  Lwt.async (fun () ->
+      let* () = Lwt_unix.sleep next_hand_delay in
+      resume ();
+      Lwt.return_unit)
+
 let handler ~configured_model ~configured_key ~upstream_decision request =
   let origin = Dream.header request "origin" in
   let host = Dream.header request "host" in
@@ -219,7 +226,7 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
              | Ok () -> ()
              | Error message -> send_error message)
         | None, PokerProtocol.Host ->
-            enter (fun () -> PokerRoom.host ~code:(Dream.to_base64url (Dream.random 18)) ~send:enqueue)
+            enter (fun () -> PokerRoom.host ~after_hand ~code:(Dream.to_base64url (Dream.random 18)) ~send:enqueue)
         | None, PokerProtocol.Join code -> enter (fun () -> PokerRoom.join ~code ~send:enqueue)
         | None, PokerProtocol.Leave -> send_error "You are not at a private table."
         | None, PokerProtocol.Deal ->

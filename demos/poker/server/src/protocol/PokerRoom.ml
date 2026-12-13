@@ -4,6 +4,7 @@ open PokerTypes
    synchronously on the Dream event loop. [send] only queues serialized text. *)
 type table = {
   code : string;
+  after_hand : (unit -> unit) -> unit;
   seats : (string -> unit) option array;
   mutable host : int;
   mutable game : game;
@@ -39,9 +40,12 @@ let perspective (game : game) seat =
 let between_hands t = t.game.handNumber = 0 || t.game.handOver
 let seated_players t = Array.mapi (fun i p -> if occupied t i then p else vacant i) t.game.players
 
+let can_deal t =
+  between_hands t && PokerEngine.fundedCount { t.game with players = seated_players t } >= 2
+
 let broadcast t =
   let players = count t in
-  let can_deal = between_hands t && PokerEngine.fundedCount { t.game with players = seated_players t } >= 2 in
+  let can_deal = can_deal t in
   Array.iteri (fun i -> Option.iter (fun send ->
       let room = `Assoc [ "code", `String t.code; "host", `Bool (i = t.host);
                           "players", `Int players; "canDeal", `Bool can_deal ] in
@@ -53,7 +57,20 @@ let rec commit t (game : game) =
   match game.currentPlayer with
   | Some i when not (occupied t i) ->
       Result.bind (PokerEngine.applyAction game i Fold) (commit t)
-  | _ -> t.game <- game; broadcast t; Ok ()
+  | _ ->
+      t.game <- game;
+      broadcast t;
+      (* One timer for the whole table, never one per socket. Each commit
+         replaces the game record. A lobby reset, early deal or departure
+         therefore invalidates this callback, even if hand numbers repeat. *)
+      if game.handOver && can_deal t then
+        t.after_hand (fun () ->
+            if t.game == game && can_deal t then ignore (deal t));
+      Ok ()
+
+and deal t =
+  let game = { t.game with players = seated_players t } in
+  Result.bind (PokerEngine.dealHand ~requireSeatZero:false game) (commit t)
 
 let sit table seat send =
   table.seats.(seat) <- Some send;
@@ -61,10 +78,10 @@ let sit table seat send =
   broadcast table;
   Ok { table; seat }
 
-let host ~code ~send =
+let host ~after_hand ~code ~send =
   if Hashtbl.mem tables code then Error "Could not open a table. Please try again."
   else
-    let table = { code; seats = Array.make capacity None; host = 0; game = PokerEngine.createGame () } in
+    let table = { code; after_hand; seats = Array.make capacity None; host = 0; game = PokerEngine.createGame () } in
     Hashtbl.add tables code table;
     sit table 0 send
 
@@ -82,9 +99,7 @@ let handle { table = t; seat } intent =
   | PokerProtocol.Act action -> Result.bind (PokerEngine.applyAction t.game seat action) (commit t)
   | Deal | Restart when seat <> t.host -> Error "Only the host can deal or reopen the lobby."
   | Deal | Restart when not (between_hands t) -> Error "Finish the hand first."
-  | Deal ->
-      let game = { t.game with players = seated_players t } in
-      Result.bind (PokerEngine.dealHand ~requireSeatZero:false game) (commit t)
+  | Deal -> deal t
   | Restart -> commit t (lobby t)
   | Set_mode _ -> Error "Private tables have human players only."
   | Host | Join _ | Leave -> Error "Leave this table first."
