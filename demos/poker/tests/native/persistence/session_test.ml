@@ -202,8 +202,26 @@ let solo store mode =
   Printf.printf "Solo: %s path and cold resume OK\n%!" mode;
   Lwt.return_unit
 
+(* These tests create real games. Even when launched from a deployment
+   shell, accept only explicit loopback or local Unix socket destinations. *)
+let local_database url =
+  let uri = Uri.of_string url in
+  let hosts = match Uri.host uri with None | Some "" -> [] | Some h -> [h] in
+  let hosts = hosts @ List.concat_map (function
+      | "host", values -> values
+      | ("hostaddr" | "service"), _ -> [""]
+      | _ -> []) (Uri.query uri) in
+  match hosts with
+  | ["localhost" | "127.0.0.1" | "::1" | "[::1]"] -> true
+  | [path] -> String.starts_with ~prefix:"/" path && not (String.contains path ',')
+  | _ -> false
+
 let () =
-  let store = PokerStore.create (Sys.getenv "POKER_TEST_DB_URL") in
+  let url = Sys.getenv "POKER_TEST_DB_URL" in
+  if not (local_database url) || Sys.getenv_opt "PGHOSTADDR" <> None
+     || Sys.getenv_opt "PGSERVICE" <> None then
+    failwith "POKER_TEST_DB_URL must target local PostgreSQL without host overrides";
+  let store = PokerStore.create url in
   Lwt_main.run (Lwt_unix.with_timeout 12. (fun () ->
       let* () = PokerStore.check store in
       Lwt.join [private_game store; solo store "local"; solo store "jev"; solo store "fallback"]))
