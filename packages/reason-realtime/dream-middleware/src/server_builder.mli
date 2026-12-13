@@ -21,6 +21,9 @@ val with_packed_adapter : Adapter.packed -> t -> t
 val with_middleware :
   resolve_subscription:(Dream.request -> string -> string option Lwt.t) ->
   load_snapshot:(Dream.request -> string -> string Lwt.t) ->
+  (* Only adds the authenticated snapshot route when RESYNC_CLOUDFLARE=true.
+     The direct WebSocket handler is always registered. *)
+  ?edge_token:string ->
   ?handle_mutation:(Middleware.broadcast_fn -> Dream.request -> db:(module Caqti_lwt.CONNECTION) -> action_id:string -> mutation_name:string -> Yojson.Basic.t -> Mutation_result.t Lwt.t) ->
   ?handle_mutation_without_db:Middleware.handle_mutation_without_db ->
   ?dispatch_mutation:Middleware.dispatch_mutation ->

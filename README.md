@@ -12,6 +12,13 @@ Note: parts of this README and `docs/` are AI-generated drafts. Human review and
 Melange generates JavaScript for the browser and Workers. Use typed bindings
 for platform APIs. See the [Resync core principles](docs/DRAFT-PRINCIPALS.md).
 
+Dune compiles the shared [esbuild driver](demos/bundler/Bundle.re) with
+Melange. It enables the Tailwind plugin only for applications that need it.
+Poker uses the esbuild CLI instead. Dune extracts the SSR client manifest
+before either build. Styles belong to the client entry point, not to native
+SSR code. Apps rendering Streamdown import
+`resync.reason_streamdown_js/chat-message.css` before their own rules.
+
 ## Status
 
 This project is still a prototype.
@@ -137,10 +144,10 @@ These packages are used by the ecommerce demo for:
 
 ## Running the demos
 
-Install JavaScript dependencies from the repo root:
+Use Node 24 and the pnpm version pinned in `package.json` (12.29.0). Install workspace dependencies from the repository root:
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 ```
 
 ### Linux Docker workflow
@@ -191,9 +198,15 @@ export TODO_DOC_ROOT="./_build/default/demos/todo/ui/src"
 export TODO_MP_DOC_ROOT="./_build/default/demos/todo-multiplayer/ui/src"
 export POKER_DOC_ROOT="./_build/default/demos/poker/ui/src"
 export POKER_SERVER_PORT="8090"
+export RESYNC_CLOUDFLARE=false # default: native Dream hosting
 ```
 
 The server fails fast unless `DB_URL` and `ECOMMERCE_DOC_ROOT` are set.
+
+Set `RESYNC_CLOUDFLARE=true` only when running in [Cloudflare Containers](docs/cloudflare-containers.md).
+Change it in the server environment and restart that app. The independent
+`RESYNC_BASE_PATH` works with any path-stripping proxy. Neither flag replaces
+direct WebSockets or the PostgreSQL listener.
 
 Run the demo (requires two terminals):
 

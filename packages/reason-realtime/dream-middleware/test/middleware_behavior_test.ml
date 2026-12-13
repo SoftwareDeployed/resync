@@ -80,8 +80,54 @@ let make_test_websocket () =
       ignore (Dream_pure.Message.get_websocket response);
       failwith "Expected websocket"
 
+let edge_request runtime ?(key = String.make 48 'a') body =
+  let request = Dream.request ~method_:`POST
+    ~headers:[ "X-Resync-Edge-Token", key ] body in
+  Lwt_main.run (Edge_transport.handle runtime ~token:(String.make 48 'a') request)
+
 let suite =
   ( "middleware websocket behavior", [
+  Alcotest.test_case "edge authorization and invalid frames fail before resolving" `Quick (fun () ->
+    let runtime = make_runtime
+      ~resolve_subscription:(fun _ _ -> Alcotest.fail "unexpected subscription")
+      (Fake_adapter.create ()) in
+    let select = {|{"type":"select","subscription":"list:abc"}|} in
+    let denied = edge_request runtime ~key:"wrong" select in
+    let forged = edge_request runtime {|{"type":"patch","subscription":"list:abc"}|} in
+    Alcotest.(check bool) "unauthorized" true (Dream.status denied = `Forbidden);
+    Alcotest.(check bool) "not a command" true (Dream.status forged = `Bad_Request));
+  Alcotest.test_case "edge snapshots use resolved scope without installing a listener" `Quick (fun () ->
+    let adapter = Fake_adapter.create () in
+    let runtime = make_runtime
+      ~resolve_subscription:(fun _ selection ->
+        Lwt.return (if selection = "list:abc" then Some "abc" else None))
+      adapter in
+    let read body = edge_request runtime body in
+    let denied = read {|{"type":"mutation","subscription":"invalid"}|} in
+    Alcotest.(check bool) "unknown" true (Dream.status denied = `Not_Found);
+    let response = read {|{"type":"select","subscription":"list:abc"}|} in
+    let body = Lwt_main.run (Dream.body response) |> Yojson.Basic.from_string in
+    Alcotest.(check string) "resolved scope" "abc"
+      Yojson.Basic.Util.(body |> member "snapshot" |> member "channel" |> to_string);
+    Alcotest.(check int) "listener count" 0 (Hashtbl.length adapter.subscriptions));
+  Alcotest.test_case "edge returns private ack and only snapshots successful actions" `Quick (fun () ->
+    let count = ref 0 in
+    let runtime = make_runtime
+      ~handle_mutation_without_db:(fun _ _ ~action_id:_ ~mutation_name _ ->
+        Lwt.return (Mutation_result.Ack (if mutation_name = "add" then Ok () else Error "denied")))
+      ~load_snapshot:(fun _ _ -> incr count; Lwt.return "{}")
+      (Fake_adapter.create ()) in
+    let send id kind =
+      let response = edge_request runtime (Printf.sprintf
+        {|{"type":"mutation","subscription":"scope","actionId":"%s","action":{"kind":"%s"}}|} id kind) in
+      let body = Lwt_main.run (Dream.body response) |> Yojson.Basic.from_string in
+      let open Yojson.Basic.Util in
+      Alcotest.(check string) "actionId" id (body |> member "ack" |> member "actionId" |> to_string);
+      (body |> member "ack" |> member "status" |> to_string, member "snapshot" body <> `Null)
+    in
+    Alcotest.(check (pair string bool)) "rejected" ("error", false) (send "one" "reject");
+    Alcotest.(check (pair string bool)) "committed" ("ok", true) (send "two" "add");
+    Alcotest.(check int) "only one snapshot" 1 !count);
   Alcotest.test_case "ping replies with pong" `Quick (fun () ->
     let adapter = Fake_adapter.create () in
     let runtime = make_runtime adapter in

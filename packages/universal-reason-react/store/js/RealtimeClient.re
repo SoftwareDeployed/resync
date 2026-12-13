@@ -209,9 +209,11 @@ module Socket = {
   };
 
   let readyUrlOfHref = href => {
-    let url = Webapi.Url.make(href);
+    /* Dream serves /readyz beside /_events, including under a proxy mount. */
+    let socket = Webapi.Url.make(href);
+    let probe = String.ends_with(Webapi.Url.pathname(socket), ~suffix="/_events") ? "./readyz" : "/readyz";
+    let url = Webapi.Url.makeWith(probe, ~base=href);
     Webapi.Url.setProtocol(url, Webapi.Url.protocol(url) == "wss:" ? "https:" : "http:");
-    Webapi.Url.setPathname(url, "/readyz");
     Webapi.Url.setSearch(url, "");
     Webapi.Url.setHash(url, "");
     Webapi.Url.href(url);

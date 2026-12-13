@@ -3,6 +3,7 @@ type t = {
   db_uri : string option;
   interface : string;
   port : int;
+  cloudflare : bool;
   adapter : Adapter.packed option;
   middleware : Dream.route option;
   extra_routes : Dream.route list;
@@ -50,6 +51,7 @@ let make
     db_uri;
     interface;
     port;
+    cloudflare = Cloudflare_compat.parse (Sys.getenv_opt "RESYNC_CLOUDFLARE");
     adapter = None;
     middleware = None;
     extra_routes = [];
@@ -66,6 +68,7 @@ let with_packed_adapter adapter t = { t with adapter = Some adapter }
 let with_middleware
     ~resolve_subscription
     ~load_snapshot
+    ?edge_token
     ?handle_mutation
     ?handle_mutation_without_db
     ?dispatch_mutation
@@ -81,7 +84,10 @@ let with_middleware
           ?handle_mutation ?handle_mutation_without_db ?dispatch_mutation
           ?validate_mutation ?handle_media ?handle_disconnect ()
       in
-      { t with middleware = Some (Middleware.route "_events" middleware) }
+      let extra_routes =
+        Cloudflare_compat.addFrameRoute ~enabled:t.cloudflare ~token:edge_token middleware t.extra_routes
+      in
+      { t with extra_routes; middleware = Some (Middleware.route "_events" middleware) }
 
 
 let with_routes routes t = { t with extra_routes = t.extra_routes @ routes }
@@ -107,16 +113,13 @@ let run t =
   List.iter (fun f -> f ()) (List.rev t.pre_start);
   (* /readyz may be probed cross-origin by widgets embedding this server's
      realtime endpoint from another app, so allow any origin. *)
-  let readyz_route =
-    Dream.get "/readyz"
-      (fun _ ->
-         Dream.respond ~status:`OK
-           ~headers:[("Access-Control-Allow-Origin", "*")]
-           "ok")
+  let ready _ =
+    Dream.respond ~status:`OK ~headers:[("Access-Control-Allow-Origin", "*")] "ok"
   in
+  let readyz_route = Dream.get "/readyz" ready in
   let middleware_routes = match t.middleware with Some m -> [ m ] | None -> [] in
   let all_routes = middleware_routes @ [ readyz_route ] @ t.extra_routes in
-  let app = Dream.router all_routes in
+  let app = Cloudflare_compat.wrap ~enabled:t.cloudflare ~ready (Dream.router all_routes) in
   let with_pool =
     match t.db_uri with
     | Some db_uri -> Dream.sql_pool ~size:10 db_uri @@ app

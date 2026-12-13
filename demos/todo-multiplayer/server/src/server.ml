@@ -124,6 +124,7 @@ let () =
   |> Server_builder.with_middleware
     ~resolve_subscription
     ~load_snapshot:get_config_json
+    ?edge_token:(Sys.getenv_opt "RESYNC_EDGE_TOKEN")
     ~dispatch_mutation:RealtimeSchema.dispatch_mutation
     ~handle_mutation
   |> Server_builder.with_routes (
@@ -133,7 +134,7 @@ let () =
              let uuid = generate_uuid () in
              let* _ = Dream.sql req (fun db ->
                RealtimeSchema.Mutations.CreateList.exec db uuid) in
-             Dream.redirect req ("/" ^ uuid));
+             Dream.redirect req (UniversalRouter.publicPath ("/" ^ uuid)));
            Dream.get "/**" (UniversalRouterDream.handler ~app:EntryServer.app);
          ]
      )

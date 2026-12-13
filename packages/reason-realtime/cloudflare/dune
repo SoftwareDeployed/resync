@@ -1,0 +1,5 @@
+(melange.emit
+ (target worker)
+ (module_systems (esm "re.js"))
+ (preprocess (pps melange.ppx))
+ (libraries melange.js))

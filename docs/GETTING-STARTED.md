@@ -12,15 +12,16 @@ This guide walks through creating a minimal collaborative todo list that syncs a
 ## Prerequisites
 
 - **PostgreSQL** 14+ (via Docker or local install)
-- **opam** with OCaml 4.14+
-- **pnpm** 8+
-- **dune** 3.8+
+- **opam** with OCaml 5.5.2
+- **Node.js** 24 and **pnpm** 12.29.0
+- **Dune** 3.21+ (let opam resolve a compatible version)
 
 Install dependencies from repo root:
 
 ```bash
-pnpm install
-opam install . --deps-only
+bash scripts/opam-pin-from-dune-project.sh
+opam install . --deps-only --with-test
+pnpm install --frozen-lockfile
 ```
 
 ## What You'll Build

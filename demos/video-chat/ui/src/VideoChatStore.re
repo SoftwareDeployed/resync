@@ -39,6 +39,7 @@ type remote_toggle_media_payload = {
 
 type send_message_payload = {
   room_id: string,
+  message_id: string,
   peer_id: string,
   text: string,
 };
@@ -56,7 +57,7 @@ type action =
   | RemoteToggleVideo(remote_toggle_media_payload)
   | RemoteToggleAudio(remote_toggle_media_payload)
   | SendMessage(send_message_payload)
-  | ReceiveMessage(Model.ChatMessage.t)
+  | ReceiveMessage({room_id: string, message: Model.ChatMessage.t})
   | ResetJoinStatus
   | JoinRoomAcknowledged
   | Noop;
@@ -100,6 +101,7 @@ let sendMessagePayloadJson = (payload: send_message_payload) =>
   StoreJson.Object.make(dict => {
     StoreJson.Object.setString(dict, "room_id", payload.room_id);
     StoreJson.Object.setString(dict, "peer_id", payload.peer_id);
+    StoreJson.Object.setString(dict, "message_id", payload.message_id);
     StoreJson.Object.setString(dict, "text", payload.text);
   });
 
@@ -323,6 +325,12 @@ let action_of_json = json => {
     })
   | "send_message" =>
     SendMessage({
+      message_id:
+        StoreJson.requiredField(
+          ~json=payload,
+          ~fieldName="message_id",
+          ~decode=string_of_json,
+        ),
       room_id:
         StoreJson.requiredField(
           ~json=payload,
@@ -415,15 +423,25 @@ let currentRoomMatches = (state: state, room_id: string) =>
   | None => false
   };
 
+/* Use the same ID for the immediate render, the confirmed echo and
+   any pending action replay. Identical text can be sent more than once. */
+let addMessage = (state: state, room_id, message: Model.ChatMessage.t) =>
+  if (!currentRoomMatches(state, room_id)
+      || state.messages->Js.Array.some(~f=(m: Model.ChatMessage.t) => m.id == message.id)) {
+    state;
+  } else {
+    {
+      ...state,
+      messages: state.messages->Js.Array.concat(~other=[|message|]),
+      updated_at: Js.Date.now(),
+    };
+  };
+
 let applyAction = (~state: state, ~action: action) => {
   let updated_at = Js.Date.now();
   switch (action) {
   | JoinRoom(payload) =>
-    let alreadyInRoom =
-      switch (state.room) {
-      | Some(room) when room.id == payload.room_id => true
-      | _ => false
-      };
+    let alreadyInRoom = currentRoomMatches(state, payload.room_id);
     let room: Model.Room.t = {
       id: payload.room_id,
       created_at: updated_at,
@@ -437,20 +455,13 @@ let applyAction = (~state: state, ~action: action) => {
     {
       ...state,
       room: Some(room),
+      messages: alreadyInRoom ? state.messages : [||],
+      is_joined: alreadyInRoom && state.is_joined,
       remote_peer_id: alreadyInRoom ? state.remote_peer_id : None,
       remote_video_enabled: alreadyInRoom ? state.remote_video_enabled : true,
       remote_audio_enabled: alreadyInRoom ? state.remote_audio_enabled : true,
       updated_at,
     };
-  | LeaveRoom(_payload) => {
-      ...state,
-      room: None,
-      is_joined: false,
-      remote_peer_id: None,
-      remote_video_enabled: true,
-      remote_audio_enabled: true,
-      updated_at,
-    }
   | ToggleVideo(payload) =>
     if (currentRoomMatches(state, payload.room_id)) {
       {
@@ -507,8 +518,22 @@ let applyAction = (~state: state, ~action: action) => {
     } else {
       state;
     }
+  | LeaveRoom(payload)
   | PeerLeft(payload) =>
-    if (currentRoomMatches(state, payload.room_id)) {
+    if (!currentRoomMatches(state, payload.room_id)) {
+      state;
+    } else if (payload.peer_id == state.client_id) {
+      {
+        ...state,
+        room: None,
+        messages: [||],
+        is_joined: false,
+        remote_peer_id: None,
+        remote_video_enabled: true,
+        remote_audio_enabled: true,
+        updated_at,
+      };
+    } else {
       let updatedPeers =
         removePeer(
           state.room
@@ -544,69 +569,41 @@ let applyAction = (~state: state, ~action: action) => {
             ? true : state.remote_audio_enabled,
         updated_at,
       };
-    } else {
-      state;
     }
   | RemoteToggleVideo(payload) =>
-    if (currentRoomMatches(state, payload.room_id)) {
+    if (!currentRoomMatches(state, payload.room_id)) {
+      state;
+    } else if (payload.peer_id == state.client_id) {
+      {...state, local_video_enabled: payload.enabled, updated_at};
+    } else {
       {
         ...state,
         remote_peer_id: Some(payload.peer_id),
         remote_video_enabled: payload.enabled,
         updated_at,
       };
-    } else {
-      state;
     }
   | RemoteToggleAudio(payload) =>
-    if (currentRoomMatches(state, payload.room_id)) {
+    if (!currentRoomMatches(state, payload.room_id)) {
+      state;
+    } else if (payload.peer_id == state.client_id) {
+      {...state, local_audio_enabled: payload.enabled, updated_at};
+    } else {
       {
         ...state,
         remote_peer_id: Some(payload.peer_id),
         remote_audio_enabled: payload.enabled,
         updated_at,
       };
-    } else {
-      state;
     }
   | SendMessage(payload) =>
-    if (currentRoomMatches(state, payload.room_id)) {
-      let message: Model.ChatMessage.t = {
-        id: "msg_" ++ state.client_id ++ "_" ++ string_of_float(Js.Date.now()),
-        sender_id: state.client_id,
-        text: payload.text,
-        sent_at: Js.Date.now(),
-      };
-      let alreadyExists =
-        state.messages->Js.Array.some(~f=(m: Model.ChatMessage.t) =>
-          m.id == message.id
-        );
-      if (alreadyExists) {
-        state;
-      } else {
-        {
-          ...state,
-          messages: state.messages->Js.Array.concat(~other=[|message|]),
-          updated_at,
-        };
-      };
-    } else {
-      state;
-    }
-  | ReceiveMessage(message) =>
-    let alreadyExists =
-      state.messages->Js.Array.some(~f=(m: Model.ChatMessage.t) =>
-        m.id == message.id
-      );
-    if (alreadyExists) {
-      state;
-    } else {
-      {
-        ...state,
-        messages: state.messages->Js.Array.concat(~other=[|message|]),
-        updated_at,
-      };
-    }
+    addMessage(state, payload.room_id, {
+      id: payload.message_id,
+      sender_id: payload.peer_id,
+      text: payload.text,
+      sent_at: updated_at /. 1000.,
+    })
+  | ReceiveMessage({room_id, message}) => addMessage(state, room_id, message)
   | ResetJoinStatus => {
       ...state,
       is_joined: false,
@@ -624,7 +621,7 @@ let applyAction = (~state: state, ~action: action) => {
 [@melange_only]
 let onActionError = message => {
   Sonner.showError(message);
-  ReasonReactRouter.push("/");
+  ReasonReactRouter.push(UniversalRouter.publicPath("/"));
 };
 
 [@native_only]
@@ -727,7 +724,7 @@ module StoreDef =
            subscriptionOfState: (state: state): option(subscription) =>
              Some(state.client_id),
            encodeSubscription: (sub: subscription) => sub,
-           eventUrl: Constants.event_url,
+           eventUrl: UniversalRouter.publicPath(Constants.event_url),
            baseUrl: Constants.base_url,
          },
          ~decodePatch=json => {
@@ -757,42 +754,11 @@ module StoreDef =
                  ~fieldName="data",
                  ~decode=value => value,
                );
-             let message =
-               try(
-                 Some(
-                   Model.ChatMessage.{
-                     id:
-                       StoreJson.requiredField(
-                         ~json=data,
-                         ~fieldName="id",
-                         ~decode=string_of_json,
-                       ),
-                     sender_id:
-                       StoreJson.requiredField(
-                         ~json=data,
-                         ~fieldName="sender_id",
-                         ~decode=string_of_json,
-                       ),
-                     text:
-                       StoreJson.requiredField(
-                         ~json=data,
-                         ~fieldName="text",
-                         ~decode=string_of_json,
-                       ),
-                     sent_at:
-                       StoreJson.requiredField(
-                         ~json=data,
-                         ~fieldName="sent_at",
-                         ~decode=float_of_json,
-                       ),
-                   },
-                 )
-               ) {
-               | _ => None
-               };
-             switch (message) {
-             | Some(msg) => Some(ReceiveMessage(msg))
-             | None => None
+             let roomId =
+               StoreJson.optionalField(~json, ~fieldName="room_id", ~decode=string_of_json);
+             switch (roomId, StoreJson.tryDecode(Model.ChatMessage.of_json, data)) {
+             | (Some(room_id), Some(message)) => Some(ReceiveMessage({room_id, message}))
+             | _ => None
              };
            | _ =>
              let decodeActionPatch = actionJson =>
@@ -910,6 +876,11 @@ let toggleAudioPayload = (store: t, enabled: bool): option(toggle_audio_payload)
 let sendMessagePayload = (store: t, text: string): option(send_message_payload) =>
   switch (store.state.room) {
   | Some(room) =>
-    Some({room_id: room.id, peer_id: store.state.client_id, text})
+    Some({
+      room_id: room.id,
+      message_id: UUID.make(),
+      peer_id: store.state.client_id,
+      text,
+    })
   | None => None
   };

@@ -2,6 +2,7 @@ type browserType;
 type browser;
 type page;
 type browserContext;
+type locator;
 
 type launchOptions;
 
@@ -45,6 +46,12 @@ external check: (page, string) => Js.Promise.t(unit) = "check";
 external textContent: (page, string) => Js.Promise.t(Js.Nullable.t(string)) = "textContent";
 
 [@mel.send]
+external locator: (page, string) => locator = "locator";
+
+[@mel.send]
+external allTextContents: locator => Js.Promise.t(array(string)) = "allTextContents";
+
+[@mel.send]
 external waitForSelector: (page, string) => Js.Promise.t(Js.Nullable.t('a)) = "waitForSelector";
 
 [@mel.send]
@@ -59,11 +66,18 @@ external reload: page => Js.Promise.t(Js.Nullable.t('a)) = "reload";
 [@mel.send]
 external close: browser => Js.Promise.t(unit) = "close";
 
+/* Playwright serializes this callback into the page: don't capture Node values. */
+[@mel.send]
+external evaluate: (page, unit => 'a) => Js.Promise.t('a) = "evaluate";
+
 [@mel.send]
 external evaluateString: (page, string) => Js.Promise.t(string) = "evaluate";
 
 [@mel.send]
 external addInitScript: (page, string) => Js.Promise.t(unit) = "addInitScript";
+
+[@mel.send]
+external addInitScriptFile: (page, {. "path": string}) => Js.Promise.t(unit) = "addInitScript";
 
 [@mel.scope "process"]
 external cwd: unit => string = "cwd";

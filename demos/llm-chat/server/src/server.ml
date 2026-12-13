@@ -718,12 +718,12 @@ let () =
       in
       let threads = Array.of_list thread_rows in
       match Array.length threads > 0 with
-      | true -> Dream.redirect req ("/" ^ threads.(0).id)
+      | true -> Dream.redirect req (UniversalRouter.publicPath ("/" ^ threads.(0).id))
       | false ->
           let uuid = UUID.make () in
           let* _ = Dream.sql req (fun db ->
             RealtimeSchema.Mutations.CreateThread.exec db (uuid, "New Chat")) in
-          Dream.redirect req ("/" ^ uuid));
+          Dream.redirect req (UniversalRouter.publicPath ("/" ^ uuid)));
     Dream.post "/api/test/delete-thread/:thread_id" (fun request ->
       let thread_id = Dream.param request "thread_id" in
       let* _ = Dream.sql request (fun db ->

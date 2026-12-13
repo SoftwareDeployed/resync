@@ -69,8 +69,8 @@ let form_items fields =
 
 let bad_request message =
   Dream.html ~status:`Bad_Request
-    (Printf.sprintf "<!DOCTYPE html><html><body><h1>Checkout failed</h1><p>%s</p><p><a href='/cart'>Back to cart</a></p></body></html>"
-       message)
+    (Printf.sprintf "<!DOCTYPE html><html><body><h1>Checkout failed</h1><p>%s</p><p><a href='%s'>Back to cart</a></p></body></html>"
+       message (UniversalRouter.publicPath "/cart"))
 
 let checkout_handler request =
   let* form = Dream.form ~csrf:false request in
@@ -156,7 +156,7 @@ let checkout_handler request =
                      (inventory_id, quantity)))
               items
           in
-          Dream.redirect ~status:`See_Other request ("/order/" ^ order_id))
+          Dream.redirect ~status:`See_Other request (UniversalRouter.publicPath ("/order/" ^ order_id)))
   | _ -> bad_request "Invalid form submission."
 
 let () =
@@ -180,6 +180,7 @@ let () =
   |> Server_builder.with_middleware
     ~resolve_subscription
     ~load_snapshot:get_config_json
+    ?edge_token:(Sys.getenv_opt "RESYNC_EDGE_TOKEN")
   |> Server_builder.with_routes (
        Server_builder.ui_routes ~doc_root
        @ [

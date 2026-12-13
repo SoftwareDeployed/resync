@@ -1,13 +1,3 @@
-[@melange_only]
-module Style = {
-  [%%raw "import \"./style.css\""];
-};
-
-[@native_only]
-module Style = {
-  let _css = ();
-};
-
 open Tilia.React;
 
 [@melange_only]
@@ -53,13 +43,13 @@ let handleSend = (_store, _sendPromptMutation, _prompt, _setDraft) =>
 
 let onThreadClick =
     (
-      _router: UniversalRouter.routerApi,
+      router: UniversalRouter.routerApi,
       selectThread: string => Js.Promise.t(unit),
       threadId,
       _event,
     ) => {
   let _ = selectThread(threadId);
-  ReasonReactRouter.push("/" ++ threadId);
+  router.push("/" ++ threadId);
 };
 
 let onNewChatClick =

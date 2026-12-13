@@ -107,11 +107,12 @@ module Widget = {
       };
 
       let%melange_only connect = () => {
-        let client =
-          RealtimeClientMultiplexed.Multiplexed.make(
-            ~eventUrl=Constants.event_url,
-            ~baseUrl=Constants.llm_chat_base_url,
-          );
+        /* Under a shared deployment, chat is a sibling of the shop. */
+        let (baseUrl, eventUrl) =
+          UniversalRouter.mountPath() == "/"
+            ? (Constants.llm_chat_base_url, Constants.event_url)
+            : (Constants.base_url, UniversalRouter.publicPath("/../llm-chat" ++ Constants.event_url));
+        let client = RealtimeClientMultiplexed.Multiplexed.make(~eventUrl, ~baseUrl);
         clientRef.current = Some(client);
         let threadId = ensureThread();
 

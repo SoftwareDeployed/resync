@@ -1,14 +1,17 @@
 allowBuilds:
   esbuild: false
-hoist: true
+nodeLinker: hoisted
 
-onlyBuiltDependencies:
-  - esbuild
+# Only these exact releases are newer than pnpm's default 24-hour window.
+minimumReleaseAgeExclude:
+  - '@fontsource/inter@5.3.2'
+  - caniuse-lite@1.0.30001833
+  - lucide-react@1.91.0
 
 overrides:
   common: link:demos/ecommerce/shared
 
-workspaces:
+packages:
   - packages/*
   - packages/*/*
   - demos/*

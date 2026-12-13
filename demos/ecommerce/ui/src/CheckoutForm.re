@@ -17,7 +17,7 @@ let configureCheckoutForm = () =>
   switch (Webapi.Dom.document |> Webapi.Dom.Document.getElementById("checkout-form")) {
   | Some(element) =>
     setAttributeOn(element, "method", "POST");
-    setAttributeOn(element, "action", "/api/checkout");
+    setAttributeOn(element, "action", UniversalRouter.publicPath("/api/checkout"));
   | None => ()
   };
 

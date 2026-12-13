@@ -63,18 +63,20 @@ let rec waitForBodyTextAbsence = (~page, ~unexpected, ~label, ~attemptsLeft) =>
        );
   };
 
+[@mel.scope ("globalThis", "__RESYNC_VIDEO_CHAT_MEDIA_CAPTURE_MOCK")]
+external snapshot: unit => Js.Json.t = "snapshot";
+
 let getMockSnapshotJson = page =>
-  page
-  ->Playwright.evaluateString(
-      "JSON.stringify(globalThis.__RESYNC_VIDEO_CHAT_MEDIA_CAPTURE_MOCK.snapshot())",
-    );
+  page->Playwright.evaluate(() => Js.Json.stringify(snapshot()));
 
 let newTestPage = browser =>
   browser
   ->Playwright.newPage
   |> then_(page =>
         page
-        ->Playwright.addInitScript(MediaCaptureMock.installScriptSource)
+        ->Playwright.addInitScriptFile({
+            "path": "demos/video-chat/tests/browser/generated/media-capture.js",
+          })
        |> then_(_ => resolve(page))
      );
 
@@ -212,6 +214,19 @@ let runMediaToggleScenario = (~browser, ~baseUrl) => {
      );
 };
 
+let assertTranscript = (~page, ~expected, ~label) =>
+  page
+  ->Playwright.locator("#chat-messages p")
+  ->Playwright.allTextContents
+  |> then_(messages => {
+       let actual = Js.Array.join(~sep="|", messages);
+       BrowserTestUtils.assertTrue(
+         ~label,
+         actual == expected,
+         ~details="expected " ++ expected ++ ", got " ++ actual,
+       );
+     });
+
 let runPeerTextChatScenario = (~browser, ~baseUrl) => {
   Js.log("Running peer text chat scenario...");
   let roomPageARef = ref(None);
@@ -244,6 +259,25 @@ let runPeerTextChatScenario = (~browser, ~baseUrl) => {
                  |> then_(_ => pageA->Playwright.click("#chat-send"))
                  |> then_(_ => waitForSelectorText(~page=pageB, ~selector="body", ~expected="Hello peer", ~label="Peer receives chat message", ~attemptsLeft=50))
                  |> then_(_ => waitForSelectorText(~page=pageA, ~selector="body", ~expected="Hello peer", ~label="Sender sees own chat message", ~attemptsLeft=50))
+                 /* An immediate check only sees the optimistic send. Force
+                    confirmed state to replay on each side, including a repeat. */
+                 |> then_(_ => pageB->Playwright.click("#toggle-audio-button"))
+                 |> then_(_ => waitForSelectorText(~page=pageB, ~selector="#toggle-audio-button", ~expected="Audio Off", ~label="Mute before reply", ~attemptsLeft=50))
+                 |> then_(_ => pageB->Playwright.fill("#chat-input", "Hello back"))
+                 |> then_(_ => pageB->Playwright.click("#chat-send"))
+                 |> then_(_ => waitForSelectorText(~page=pageA, ~selector="#chat-messages", ~expected="Hello back", ~label="Creator receives reply", ~attemptsLeft=50))
+                 |> then_(_ => assertTranscript(~page=pageA, ~expected="Hello peer|Hello back", ~label="Creator keeps original after reply"))
+                 |> then_(_ => pageA->Playwright.fill("#chat-input", "Hello peer"))
+                 |> then_(_ => pageA->Playwright.click("#chat-send"))
+                 |> then_(_ => waitForSelectorText(~page=pageB, ~selector="#chat-messages > div:nth-child(3)", ~expected="Hello peer", ~label="Repeated text is a distinct send", ~attemptsLeft=50))
+                 |> then_(_ => assertTranscript(~page=pageB, ~expected="Hello peer|Hello back|Hello peer", ~label="Joiner keeps reply exactly once"))
+                 |> then_(_ => waitForSelectorText(~page=pageB, ~selector="#toggle-audio-button", ~expected="Audio Off", ~label="Chat does not reset mute", ~attemptsLeft=50))
+                 |> then_(_ => pageB->Playwright.click("#leave-room-button"))
+                 |> then_(_ => waitForSelectorText(~page=pageA, ~selector="#room-peer-count", ~expected="Peers: 1", ~label="Peer left after chatting", ~attemptsLeft=50))
+                 |> then_(_ => assertTranscript(~page=pageA, ~expected="Hello peer|Hello back|Hello peer", ~label="Chat survives a peer leaving"))
+                 |> then_(_ => pageB->Playwright.click("#create-room-button"))
+                 |> then_(_ => waitForSelectorText(~page=pageB, ~selector="#room-peer-count", ~expected="Peers: 1", ~label="Joiner switched rooms", ~attemptsLeft=50))
+                 |> then_(_ => assertTranscript(~page=pageB, ~expected="", ~label="New room starts without the previous transcript"))
                )
            )
      );

@@ -1,0 +1,12 @@
+(melange.emit
+ (target dist)
+ (modules FetchTest)
+ (module_systems (esm "mjs"))
+ (libraries reason_realtime_stream_js melange.js)
+ (preprocess (pps melange.ppx)))
+
+(rule
+ (alias runtest)
+ (deps (alias_rec melange))
+ (action
+  (run node --test %{dep:dist/packages/reason-realtime/stream/test-fetch/FetchTest.mjs})))
