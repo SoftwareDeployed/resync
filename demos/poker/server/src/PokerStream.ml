@@ -1,9 +1,9 @@
 open Lwt.Syntax
 open PokerTypes
 
-let local_delay = 0.620
 let next_hand_delay = 2.8
-let jev_thinking_minimum = 1.5
+let timing_rng = Random.State.make_self_init ()
+let think_time = PokerPace.target_ms ~draw:(Random.State.int timing_rng)
 
 (* Shared tables can outlive the host socket. Don't capture its solo driver. *)
 let after_hand resume =
@@ -78,9 +78,11 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
           else
             match current.currentPlayer with
             | Some index when index <> PokerEngine.humanIndex ->
+                let target = think_time current index in
                 (match !opponent_mode with
-                 | PokerProtocol.Local -> schedule_local ~delay:local_delay ()
-                 | PokerProtocol.Jev -> schedule_jev ())
+                 | PokerProtocol.Local ->
+                     schedule_local ~delay:(PokerPace.remaining_seconds ~target ~elapsed:0) ()
+                 | PokerProtocol.Jev -> schedule_jev target)
             | _ -> ()
       and commit next =
         invalidate_work ();
@@ -115,7 +117,7 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
                   | Error message -> decision_in_flight := false; send_error message; Lwt.return_unit
                 else Lwt.return_unit)
         | _ -> decision_in_flight := false
-      and schedule_jev () =
+      and schedule_jev target =
         let before = !game in
         match before.currentPlayer with
         | Some index when index <> PokerEngine.humanIndex && not before.handOver ->
@@ -134,19 +136,20 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
                 in
                 if !closed || !epoch <> token then Lwt.return_unit
                 else
-                  let thinking_started = Unix.gettimeofday () in
+                  let thinking_started = clock.now () in
+                  let remaining () =
+                    PokerPace.remaining_seconds ~target ~elapsed:(clock.now () - thinking_started)
+                  in
                   match configured_key () with
                   | None ->
                       schedule_local
                         ~fallback_reason:"Jev is not configured"
-                        ~delay:jev_thinking_minimum ()
-                      ;
+                        ~delay:(remaining ()) ();
                       Lwt.return_unit
                   | Some key ->
                       let upstream_body = JevDecision.upstream_body ~model request in
                       let* response = upstream_decision ~key upstream_body in
-                      let elapsed = Unix.gettimeofday () -. thinking_started in
-                      let remaining = max 0.0 (jev_thinking_minimum -. elapsed) in
+                      let remaining = remaining () in
                       let* () = if remaining > 0.0 then Lwt_unix.sleep remaining else Lwt.return_unit in
                       if
                         (not !closed) && !epoch = token

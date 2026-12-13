@@ -360,6 +360,22 @@ let timeouts () =
   PokerRoom.leave host;
   PokerRoom.leave guest
 
+let opponent_timing () =
+  let game = dealt () in
+  let seat = Option.get game.currentPlayer in
+  let range name g low high =
+    Alcotest.(check int) (name ^ " minimum") low (PokerPace.target_ms ~draw:(fun _ -> 0) g seat);
+    Alcotest.(check int) (name ^ " maximum") high (PokerPace.target_ms ~draw:pred g seat)
+  in
+  range "opening" game 1850 3450;
+  range "flop" { game with street = Flop } 2300 4200;
+  range "river" { game with street = River } 2700 4800;
+  range "large raise" { game with currentBet = 700 } 3300 6200;
+  range "all-in call" { game with currentBet = game.players.(seat).chips } 3300 6200;
+  let after elapsed = PokerPace.remaining_seconds ~target:3000 ~elapsed in
+  Alcotest.(check (float 0.001)) "fast inference uses remaining time" 2.75 (after 250);
+  Alcotest.(check (float 0.001)) "no delay after slow inference" 0. (after 5000)
+
 let () =
   Alcotest.run "poker stream protocol"
     [ ("privacy", [
@@ -371,6 +387,7 @@ let () =
       ]);
       ("intents", [Alcotest.test_case "parses versioned action intents" `Quick parses_versioned_action_intents]);
       ("clock", [
+        Alcotest.test_case "variable opponent timing counts inference" `Quick opponent_timing;
         Alcotest.test_case "turn grants, refill and idle lease" `Quick clock_bank;
         Alcotest.test_case "observer clocks, auto-fold and return" `Quick timeouts;
       ]);
