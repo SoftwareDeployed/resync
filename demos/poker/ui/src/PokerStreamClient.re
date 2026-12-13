@@ -4,6 +4,7 @@ type status = {
   available: bool,
   model: string,
   opponentMode: string,
+  showJevDecisions: bool,
 };
 
 type room = {
@@ -12,8 +13,11 @@ type room = {
   players: int,
   canDeal: bool,
   sittingOut: array(int),
+  faceUpSeats: array(int),
 };
-let solo: room = {invite: "", host: false, players: 0, canDeal: false, sittingOut: [||]};
+let solo: room = {
+  invite: "", host: false, players: 0, canDeal: false, sittingOut: [||], faceUpSeats: [||],
+};
 
 /* Observers receive only the turn duration. A private turn identifier is
    required for both the alert tone and a request to extend the clock. */
@@ -329,7 +333,7 @@ module Decode = {
         reservedMs: ms("reservedMs"), refillMs: ms("refillMs"),
       });
     };
-  let room = message: room => {
+  let room = (message, table: rawGame): room => {
     let sittingOut = hasOwn(message, "sittingOut")
       ? array(seat, "sittingOut", Js.Dict.unsafeGet(message, "sittingOut")) : [||];
     if (hasOwn(message, "room")) {
@@ -345,9 +349,16 @@ module Decode = {
         players,
         canDeal: field(data, "canDeal", boolean),
         sittingOut,
+        faceUpSeats: [||],
       };
     } else {
-      {...solo, sittingOut};
+      /* Record only real faces provided by the server, before playerOfRaw
+         adds anonymous placeholders for card backs. */
+      let faceUpSeats =
+        table.players
+        ->Js.Array.filter(~f=(p: rawPlayer) => Array.length(p.holeCards) > 0)
+        ->Js.Array.map(~f=(p: rawPlayer) => p.id);
+      {...solo, sittingOut, faceUpSeats};
     };
   };
   let status = data: status => {
@@ -359,6 +370,8 @@ module Decode = {
       available: field(data, "available", boolean),
       model: field(data, "model", model),
       opponentMode,
+      showJevDecisions:
+        !hasOwn(snd(data), "showJevDecisions") || field(data, "showJevDecisions", boolean),
     };
   };
   let jevDecision = data: decisionEvent => {
@@ -410,7 +423,7 @@ module Decode = {
     switch (kind) {
     | "state" =>
       let table = game(required(envelope, "game"));
-      State({table, room: room(dict)}, clock(dict));
+      State({table, room: room(dict, table)}, clock(dict));
     | "clock" => Clock(clock(dict))
     | "status" => Status(status(data))
     | "thinking" =>
@@ -545,8 +558,8 @@ let cardOfRaw = (card: rawCard): card => {rank: card.rank, suit: suitOfString(ca
 let playerOfRaw = (player: rawPlayer): player => {
   let visibleCards = player.holeCards->Js.Array.map(~f=cardOfRaw);
   /* Empty hidden holeCards plus a count represents card backs only. These
-     generic local placeholders are never shown face-up and contain no server
-     card information. */
+     generic local placeholders are not in faceUpSeats and contain no card
+     information from the server. */
   let holeCards =
     if (Array.length(visibleCards) == 0 && player.holeCardCount > 0) {
       Array.init(player.holeCardCount, _ => ({rank: 2, suit: Clubs} : card));

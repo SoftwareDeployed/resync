@@ -422,6 +422,12 @@ module Motion = {
           );
         | Some(state) =>
           if (canMove && folded && !state.folded) {
+            /* A folded computer hand arrives redacted, with its SVG already
+               removed. Never turn an empty sheet or interrupt its pitch. */
+            if (state.up && !up) {
+              Option.iter(cancel, state.reveal);
+              state.up = false;
+            };
             if (flightLeft(state.pitch) == 0.) {
               state.position = center(card);
             };

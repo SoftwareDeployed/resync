@@ -35,10 +35,15 @@ let card_json card =
 
 let cards_json cards = `List (Array.to_list (Array.map card_json cards))
 
-let player_json ~public ~game index (player : player) =
+(* Only a native snapshot may contain the deck, RNG or folded opponents.
+   The solo debugging view changes which live hands are visible, nothing else. *)
+type view = Native_snapshot | Normal | Solo_face_up
+
+let player_json ~view ~game index (player : player) =
   let reveal =
-    (not public) || index = PokerEngine.humanIndex
-    || (game.handOver && game.street = Showdown && not player.folded && not player.busted)
+    view = Native_snapshot || index = PokerEngine.humanIndex
+    || ((view = Solo_face_up || (game.handOver && game.street = Showdown))
+        && not player.folded && not player.busted)
   in
   `Assoc
     [ ("id", `Int player.id);
@@ -55,9 +60,10 @@ let player_json ~public ~game index (player : player) =
       ("canRaise", `Bool player.canRaise);
       ("lastAction", `String player.lastAction) ]
 
-let game_json ~public (game : game) =
+let game_json ~view (game : game) =
+  let public = view <> Native_snapshot in
   `Assoc
-    [ ("players", `List (Array.to_list (Array.mapi (player_json ~public ~game) game.players)));
+    [ ("players", `List (Array.to_list (Array.mapi (player_json ~view ~game) game.players)));
       ("dealer", `Int game.dealer);
       ("smallBlind", `Int game.smallBlind);
       ("bigBlind", `Int game.bigBlind);
@@ -74,11 +80,11 @@ let game_json ~public (game : game) =
       ("result", `String game.result);
       ("rngSeed", `Int (if public then 0 else game.rngSeed)) ]
 
-let public_game_json game = game_json ~public:true game
+let public_game_json game = game_json ~view:Normal game
 
 (* This private serialization is used only as an exact stale-work guard. It is
    deliberately separate from every message constructor sent to a browser. *)
-let native_snapshot game = Yojson.Safe.to_string (game_json ~public:false game)
+let native_snapshot game = Yojson.Safe.to_string (game_json ~view:Native_snapshot game)
 
 let envelope kind fields = `Assoc (("version", `Int protocol_version) :: ("type", `String kind) :: fields)
 let message json = Yojson.Safe.to_string json
@@ -101,8 +107,9 @@ let clock_json ~owner (clock : PokerClock.t) =
 let clock_message ~owner clock =
   message (envelope "clock" [ "clock", clock_json ~owner clock ])
 
-let state_message ?room ?clock ?(sitting_out = []) game =
-  let fields = [ ("game", public_game_json game);
+let state_message ?room ?clock ?(sitting_out = []) ?(cards_face_up = false) game =
+  let view = if cards_face_up && Option.is_none room then Solo_face_up else Normal in
+  let fields = [ ("game", game_json ~view game);
                  ("sittingOut", `List (List.map (fun i -> `Int i) sitting_out)) ] in
   let fields = match clock with
     | None -> fields
@@ -116,10 +123,11 @@ let observe_turn clock (game : game) seat =
 
 let mode_name = function Jev -> "jev" | Local -> "local"
 
-let status_message ~available ~model mode =
+let status_message ~available ~model ~show_jev_decisions mode =
   message
     (envelope "status"
        [ ("available", `Bool available);
+         ("showJevDecisions", `Bool (available && show_jev_decisions));
          ("model", `String model);
          ("opponentMode", `String (mode_name mode)) ])
 

@@ -12,6 +12,13 @@ let after_hand resume =
       resume ();
       Lwt.return_unit)
 
+(* Server-only display options. No WebSocket intent can change them. *)
+let cards_face_up = Sys.getenv_opt "POKER_CARDS_FACE_UP" = Some "true"
+let show_jev_decisions =
+  match Sys.getenv_opt "POKER_SHOW_JEV_DECISIONS" with
+  | None | Some "true" -> true
+  | Some _ -> false
+
 let handler ~configured_model ~configured_key ~upstream_decision request =
   let origin = Dream.header request "origin" in
   let host = Dream.header request "host" in
@@ -50,17 +57,15 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
       in
       let solo_state () =
         PokerProtocol.observe_turn clock !game PokerEngine.humanIndex;
-        PokerProtocol.state_message ~clock
+        PokerProtocol.state_message ~clock ~cards_face_up
           ~sitting_out:(if clock.sitting_out then [0] else []) !game
       in
       let send_error message = enqueue (PokerProtocol.error_message message) in
-      let send_status () =
-        enqueue
-          (PokerProtocol.status_message
-             ~available:(configured_key () <> None)
-             ~model:(configured_model ())
-             !opponent_mode)
+      let status () =
+        PokerProtocol.status_message ~available:(configured_key () <> None)
+          ~model:(configured_model ()) ~show_jev_decisions !opponent_mode
       in
+      let send_status () = enqueue (status ()) in
       let invalidate_work () =
         incr epoch;
         decision_in_flight := false;
@@ -173,12 +178,14 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
                                            schedule_local ~fallback_reason:message ~delay:0.0 ();
                                            Lwt.return_unit
                                        | Ok next ->
-                                           let action_label = PokerProtocol.decision_label request action in
                                            invalidate_work ();
                                            game := next;
-                                           enqueue
-                                             (PokerProtocol.jev_decision_message
-                                                ~seat:index ~hand_number ~street ~action_label decision);
+                                           if show_jev_decisions then begin
+                                             let action_label = PokerProtocol.decision_label request action in
+                                             enqueue
+                                               (PokerProtocol.jev_decision_message
+                                                  ~seat:index ~hand_number ~street ~action_label decision)
+                                           end;
                                            enqueue (solo_state ());
                                            drive ();
                                            Lwt.return_unit)))
@@ -319,13 +326,7 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
             let* () = Lwt.pick [ Lwt_unix.sleep (float ms /. 1000.); Lwt_condition.wait changed ] in
             watch ()
       in
-      let* () =
-        send_text
-          (PokerProtocol.status_message
-             ~available:(configured_key () <> None)
-             ~model:(configured_model ())
-             !opponent_mode)
-      in
+      let* () = send_text (status ()) in
       let* () = send_text (solo_state ()) in
       let* reason =
         Lwt.finalize

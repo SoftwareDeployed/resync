@@ -53,7 +53,7 @@ type opponentMode =
 type jevStatus =
   | Checking
   | Unavailable
-  | Available(string);
+  | Available(string, bool);
 
 type jevLogEntry = {
   id: int,
@@ -189,7 +189,7 @@ let make = () => {
         },
         ~onClock=value => setClock(_ => value),
         ~onStatus=(status: PokerStreamClient.status) => {
-          setJevStatus(_ => status.available ? Available(status.model) : Unavailable);
+          setJevStatus(_ => status.available ? Available(status.model, status.showJevDecisions) : Unavailable);
           setOpponentMode(_ => status.opponentMode == "jev" ? JevMode : LocalMode);
           setThinkingSeat(_ => None);
         },
@@ -282,7 +282,7 @@ let make = () => {
           game.players[index].name
           ++ (
             switch (opponentMode, jevStatus) {
-            | (JevMode, Available(_)) when !shared => " is thinking with Jev"
+            | (JevMode, Available(_, _)) when !shared => " is thinking with Jev"
             | _ => " is considering the action"
             }
           )
@@ -300,7 +300,7 @@ let make = () => {
       | (_, Unavailable) => "Jev is not configured on this server. Opponents use local rules."
       | (LocalMode, _) => "Local opponents"
       | (JevMode, Checking) => "Checking Jev availability..."
-      | (JevMode, Available(_)) =>
+      | (JevMode, Available(_, _)) =>
         switch (game.currentPlayer, thinkingSeat) {
         | (Some(index), Some(thinking)) when index != PokerEngine.humanIndex && thinking == index && !game.handOver =>
           "Jev thinking | " ++ game.players[index].name
@@ -311,10 +311,10 @@ let make = () => {
       }
     };
 
-  let configuredModel =
+  let (configuredModel, showJevDecisions) =
     switch (jevStatus) {
-    | Available(model) => model
-    | _ => ""
+    | Available(model, show) => (model, show)
+    | _ => ("", false)
     };
   let isConnected = connectionState == Connected;
   let jevAvailable = isConnected && configuredModel != "";
@@ -411,7 +411,15 @@ let make = () => {
                     <strong> {React.string(string_of_int(pot))} </strong>
                   </div>
                 </div>
-                {Array.init(PokerEngine.playerCount, index => <PokerSeat key={string_of_int(index)} game index sittingOut={sittingOut(index)} />)->React.array}
+                {Array.init(PokerEngine.playerCount, index =>
+                   <PokerSeat
+                     key={string_of_int(index)}
+                     game
+                     index
+                     sittingOut={sittingOut(index)}
+                     faceUp={!shared && Array.mem(index, room.faceUpSeats)}
+                   />
+                 )->React.array}
               </div>
             </div>
           </div>
@@ -615,7 +623,7 @@ let make = () => {
             </div>
             <p> {React.string("You have 30 seconds. In the last 10, tap +10s to use your bank. Only extra time used is charged. After a minute, you earn 1s every 15s of play, up to 30s. Alerts sound only on your turn, with 5s left.")} </p>
           </section>
-          {shared || jevStatus == Unavailable ? React.null :
+          {shared || !showJevDecisions ? React.null :
           <section className="rail-card jev-log-card" ariaLabelledby="jev-log-title">
             <div className="rail-heading">
               <h2 id="jev-log-title"> {React.string("Jev decision log")} </h2>

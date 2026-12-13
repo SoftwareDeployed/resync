@@ -7,3 +7,7 @@ export SERVER_INTERFACE="127.0.0.1"
 # untracked environment; never commit it. Without a key, local rules are used.
 # export TYPESAFE_API_KEY="replace-with-your-local-key"
 export JEV_MODEL="jev-latest"
+
+# Server-wide, solo tables only. These settings do not enable Jev.
+export POKER_CARDS_FACE_UP="false"
+export POKER_SHOW_JEV_DECISIONS="true"

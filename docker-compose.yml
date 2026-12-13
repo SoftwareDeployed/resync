@@ -79,6 +79,8 @@ services:
       SERVER_INTERFACE: "0.0.0.0"
       TYPESAFE_API_KEY: "${TYPESAFE_API_KEY:-}"
       JEV_MODEL: "${JEV_MODEL:-jev-latest}"
+      POKER_CARDS_FACE_UP: "${POKER_CARDS_FACE_UP:-false}"
+      POKER_SHOW_JEV_DECISIONS: "${POKER_SHOW_JEV_DECISIONS:-true}"
     command: ["/bin/bash", "/src/run-linux-demos.sh", "poker"]
     ports:
       - "127.0.0.1:8090:8090"

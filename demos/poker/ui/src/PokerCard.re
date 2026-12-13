@@ -167,8 +167,8 @@ module Back = {
 };
 
 module Piles = {
-  /* The server redacts the deck and opponents' faces. Only the public card
-     counts are needed. A fold moves two dealt cards, never replenishes stock. */
+  /* The server redacts the deck. Only the public card counts are needed,
+     including in face-up mode. A fold never replenishes stock. */
   [@react.component]
   let make = (~game: game) => {
     let (dealt, mucked) = PokerEngine.pileCounts(game);

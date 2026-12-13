@@ -30,7 +30,7 @@ The SVG deck uses mirrored indices, conventional pip layouts and two-way illustr
 
 Street bets use stacked inline SVG poker chips with accessible **Bet N chips** labels and a numeric amount beneath the stack. The artwork is adapted from [Casino Chip.svg](https://upload.wikimedia.org/wikipedia/commons/a/a6/Casino_Chip.svg) by **CellarDoor85**, licensed under [Creative Commons Attribution-ShareAlike 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The local adaptations add current-color theming, light cutouts, bet-size colors, and overlapping static stacks; see `ui/src/ChipLicense.txt` for attribution and modification notes. No external image URLs or raster chip assets are used at runtime.
 
-If the server has no Jev key, the opponent panel explains local play and hides the empty log. With a key configured, the **Jev decision log** keeps the eight latest actual model responses, newest first, across hand boundaries. Each entry records the opponent and seat, hand and street, concrete action and sizing, returned model, confidence, and action probabilities with accessible bars. Local-rule and fallback decisions are never logged as Jev. Switching opponent modes or starting another hand preserves the log; **Restart table** clears it.
+If the server has no Jev key, the opponent panel explains local play and hides the empty log. With a key configured and the panel enabled, the **Jev decision log** keeps the eight latest actual model responses, newest first, across hand boundaries. Each entry records the opponent and seat, hand and street, concrete action and sizing, returned model, confidence, and action probabilities with accessible bars. Local-rule and fallback decisions are never logged as Jev. Switching opponent modes or starting another hand preserves the log; **Restart table** clears it.
 
 Card and chip effects are **off by default**. The **Cards off / Cards on** toggle is independent of turn alerts. Audio objects are created lazily in the browser for deals, folds, chip actions, board cards, and wins; turning sound off pauses loaded clips. The five OGG files and their license are served locally from `ui/src/static/sounds` through the native `Dream.static` route.
 
@@ -49,6 +49,9 @@ export POKER_SERVER_PORT="8090"
 # Optional Jev opponents: uncomment only to allow model requests.
 # export TYPESAFE_API_KEY="your-local-typesafe-key"
 # export JEV_MODEL="jev-latest"
+# Optional server display settings (defaults shown):
+export POKER_CARDS_FACE_UP="false"
+export POKER_SHOW_JEV_DECISIONS="true"
 # Export these in each terminal, or add them to the repository-root .envrc.
 ```
 
@@ -81,7 +84,7 @@ The Linux launcher also provisions the opam/pnpm toolchain and starts both watch
 
 ## Jev opponents, privacy, and fallback
 
-`TYPESAFE_API_KEY` is read only by the native Dream server. `JEV_MODEL` defaults to `jev-latest`. The initial and subsequent stream `status` events contain only `available`, the configured `model`, and the selected opponent mode. `GET /api/poker/jev/status` remains as a small health/diagnostic endpoint with the same availability and model fields; it carries no gameplay. Neither endpoint, browser code, error events, or logs contain the API key. Do not put the key in committed files or expose it through a client-side environment variable.
+`TYPESAFE_API_KEY` is read only by the native Dream server. `JEV_MODEL` defaults to `jev-latest`. Stream `status` events include availability, model, opponent mode and `showJevDecisions`. `GET /api/poker/jev/status` remains as a small health/diagnostic endpoint with the same availability and model fields; it carries no gameplay. Neither endpoint, browser code, error events, or logs contain the API key. Do not put the key in committed files or expose it through a client-side environment variable.
 
 For each computer turn, the native stream adapter constructs `JevDecision.snapshot` and `JevDecision.request` directly from the authoritative `PokerTypes.game` and `PokerEngine.legalOptions`. The browser sends only an opponent-mode intent, never a game snapshot or arbitrary TypeSafe payload. The upstream state contains exactly:
 
@@ -96,9 +99,14 @@ One [TypeSafe request](https://docs.typesafe.ai/patterns/fan-out) asks independe
 
 `server/src/jev/JevPolicy.re` combines the answers. It can decline a poor price, or decline aggression unsupported by either value or bluff indications. Two local price limits protect low offsuit non-pairs against large preflop commitments and high-card calls without a direct straight/flush draw against pot-sized or larger bets. These cutoffs are heuristics, not a solver. A free check is never folded. The native engine validates the final action before applying it.
 
-Streamed public game states always include the viewer's own hole cards. Opponent hole cards are included only at showdown for eligible non-folded, non-busted contenders; hidden players have an empty `holeCards` array plus a public `holeCardCount` used to render generic card backs. Public states always have `deck: []`, `nextCard: 0`, and `rngSeed: 0`. The exact private native snapshot used to reject stale work never leaves the server.
+Two independent server environment variables control solo diagnostics. They are read at startup, not from the browser. Neither enables inference or changes what Jev sees.
 
-The **Jev / Local** control is always available for local play, while Jev is disabled when not configured. A missing key, network/upstream error, malformed answer, or rejected illegal action produces one clearly identified local-rule decision after the visible thinking interval. Failed paid calls are not silently retried. Responses are accepted only while the hand number, acting seat, mode/transition epoch, and exact native snapshot still match; restart, mode changes, newer actions, and socket close make late work inert. The rail shows the play separately from Jev's original action Choice, returned model, confidence and action probabilities. If policy changes the action, the event has `source: "policy"` and the rail identifies the adjustment. Neither hand assessments nor private cards enter that event. Confidence describes the Choice, not the probability of winning. Fallback decisions do not display fabricated Jev metadata or enter the Jev log. All chips are play chips only: there are no accounts, wagers, or cash value.
+- `POKER_CARDS_FACE_UP=true` reveals the live computer hands to **every solo player on that server** for testing. Leave it unset or `false` for normal play. Folded hands disappear from subsequent snapshots. Private tables always conceal opponents until an eligible showdown.
+- `POKER_SHOW_JEV_DECISIONS=false` hides the decision log and suppresses `jevDecision` messages, without changing the selected engine. By default (`true`), the log is shown for solo play when a Jev key is configured.
+
+The viewer's own cards are always included. Hidden hands carry just an empty `holeCards` array and a `holeCardCount` for the backs. All browser states have `deck: []`, `nextCard: 0`, and `rngSeed: 0`. The private native snapshot used to reject stale work never leaves the server.
+
+The **Jev / Local** control is always available for local play, while Jev is disabled when not configured. A missing key, network/upstream error, malformed answer, or rejected illegal action produces one clearly identified local-rule decision after the visible thinking interval. Failed paid calls are not silently retried. Responses are accepted only while the hand number, acting seat, mode/transition epoch, and exact native snapshot still match; restart, mode changes, newer actions, and socket close make late work inert. When enabled, the rail shows the play separately from Jev's original action Choice, returned model, confidence and action probabilities. If policy changes the action, the event has `source: "policy"` and the rail identifies the adjustment. Neither hand assessments nor private cards enter that event. Confidence describes the Choice, not the probability of winning. Fallback decisions do not display fabricated Jev metadata or enter the Jev log. All chips are play chips only: there are no accounts, wagers, or cash value.
 
 ## Run with Docker
 

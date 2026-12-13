@@ -33,6 +33,48 @@ let showdown_reveals_only_contenders () =
   Alcotest.check Alcotest.int "showdown contender revealed" 2
     (public_players.(2) |> member "holeCards" |> to_list |> List.length)
 
+let face_up_is_solo_only () =
+  let game = dealt () in
+  let open Yojson.Safe.Util in
+  let state ?room ?cards_face_up game =
+    PokerProtocol.state_message ?room ?cards_face_up game
+    |> Yojson.Safe.from_string |> member "game" in
+  let cards game i = member "players" game |> index i |> member "holeCards" in
+  let normal = state game in
+  let debug = state ~cards_face_up:true game in
+  Alcotest.check Alcotest.bool "off by default" true (normal = state ~cards_face_up:false game);
+  Alcotest.check Alcotest.bool "private room cannot opt in" true
+    (state ~room:(`Assoc []) ~cards_face_up:true game = normal);
+  Array.iteri (fun i (p : player) ->
+      Alcotest.check Alcotest.bool "actual dealt cards" true
+        (cards debug i = PokerProtocol.cards_json p.holeCards)) game.players;
+  List.iter (fun key ->
+      Alcotest.check Alcotest.bool key true (member key debug = member key normal))
+    ["deck"; "nextCard"; "rngSeed"; "board"; "history"];
+  let actor = Option.get game.currentPlayer in
+  let folded = get_ok (PokerEngine.applyAction game actor Fold) in
+  let after = state ~cards_face_up:true folded in
+  Alcotest.check Alcotest.bool "folded hand redacted" true (cards after actor = `List []);
+  Alcotest.check Alcotest.int "muck still counts the cards" 2
+    (member "players" after |> index actor |> member "holeCardCount" |> to_int);
+  Alcotest.check Alcotest.bool "client cannot request a reveal" true
+    (Result.is_error (PokerProtocol.parse_intent {|{"version":1,"type":"deal","cardsFaceUp":true}|}))
+
+let decision_panel_status () =
+  let open Yojson.Safe.Util in
+  let status available show_jev_decisions =
+    PokerProtocol.status_message ~available ~show_jev_decisions ~model:"jev-latest" PokerProtocol.Jev
+    |> Yojson.Safe.from_string in
+  let visible s = member "showJevDecisions" s |> to_bool in
+  Alcotest.check Alcotest.bool "shown with key" true (visible (status true true));
+  Alcotest.check Alcotest.bool "hidden without key" false (visible (status false true));
+  let hidden = status true false in
+  Alcotest.check Alcotest.bool "hidden by configuration" false (visible hidden);
+  Alcotest.check Alcotest.bool "still available" true (member "available" hidden |> to_bool);
+  Alcotest.check Alcotest.string "engine unchanged" "jev" (member "opponentMode" hidden |> to_string);
+  Alcotest.check Alcotest.bool "no panel intent" true (Result.is_error
+    (PokerProtocol.parse_intent {|{"version":1,"type":"mode","mode":"jev","showJevDecisions":true}|}))
+
 let native_snapshot_is_complete () =
   let game = dealt () in
   let private_snapshot = PokerProtocol.native_snapshot game in
@@ -323,6 +365,8 @@ let () =
     [ ("privacy", [
         Alcotest.test_case "public state hides private data" `Quick public_state_hides_private_data;
         Alcotest.test_case "showdown reveals only contenders" `Quick showdown_reveals_only_contenders;
+        Alcotest.test_case "face-up debug is solo only" `Quick face_up_is_solo_only;
+        Alcotest.test_case "decision panel is independent of Jev mode" `Quick decision_panel_status;
         Alcotest.test_case "native snapshot remains private and exact" `Quick native_snapshot_is_complete;
       ]);
       ("intents", [Alcotest.test_case "parses versioned action intents" `Quick parses_versioned_action_intents]);

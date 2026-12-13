@@ -10,11 +10,11 @@ let initials = name => {
 };
 
 [@react.component]
-let make = (~game: game, ~index: int, ~sittingOut: bool) => {
+let make = (~game: game, ~index: int, ~sittingOut: bool, ~faceUp: bool) => {
   let player = game.players[index];
   let active = game.currentPlayer == Some(index);
   let showdown = game.handOver && game.street == Showdown;
-  let reveal = index == PokerEngine.humanIndex || (showdown && !player.folded && !player.busted);
+  let reveal = index == PokerEngine.humanIndex || ((showdown || faceUp) && !player.folded && !player.busted);
   let hasCards = Array.length(player.holeCards) > 0;
   let classes =
     "seat seat-"
