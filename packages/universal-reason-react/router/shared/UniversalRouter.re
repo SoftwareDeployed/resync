@@ -388,6 +388,45 @@ let normalizeBasePath = basePath => {
   trimmed == "" ? "/" : normalizePath(trimmed);
 };
 
+/* A reverse proxy can strip a deployment prefix before forwarding to Dream.
+   Keep it distinct from the matched route root, which is also used for data
+   lookups (for example, the storefront's premise is still "/"). */
+let mountPath = () =>
+  switch%platform () {
+  | Native =>
+    switch (Sys.getenv_opt("RESYNC_BASE_PATH")) {
+    | None => "/"
+    | Some(value) =>
+      let safe = character =>
+        switch (character) {
+        | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '_' | '/' => true
+        | _ => false
+        };
+      if (!String.for_all(safe, value)) {
+        invalid_arg("RESYNC_BASE_PATH must be a URL path of simple segments");
+      };
+      normalizeBasePath(value);
+    }
+  | Melange =>
+    switch (getElementById("resync-mount")->Js.Nullable.toOption) {
+    | None => "/"
+    | Some(node) =>
+      switch (textContent(node)->Js.Nullable.toOption) {
+      | Some(path) => normalizeBasePath(path)
+      | None => "/"
+      }
+    }
+  };
+
+let publicPath = path => {
+  let mount = mountPath();
+  if (mount == "/" || !String.starts_with(path, ~prefix="/") || String.starts_with(path, ~prefix="//")) {
+    path;
+  } else {
+    mount ++ path;
+  };
+};
+
 let normalizeRoutePath = path => {
   let trimmed = path |> String.trim;
   (trimmed == "" || trimmed == "/") ? "" : trimmed |> normalizePath;
@@ -1073,15 +1112,22 @@ let renderDocument = (
   let title = resolveTitle(~router, ~matchResult, ~state);
   let head =
     mergeHeadContent(router.document.head, resolveHeadTags(~router, ~matchResult, ~state));
-  let hydrationState = {basePath: normalizeBasePath(basePath), pathname, search};
+  let hydrationState = {basePath: normalizeBasePath(publicPath(basePath)), pathname, search};
+  let mount = mountPath();
   let afterMain =
-    mergeAfterMain(router.document.afterMain, renderHydrationScript(hydrationState));
+    mergeAfterMain(
+      router.document.afterMain,
+      <React.Fragment>
+        {mount == "/" ? React.null : <script id="resync-mount" type_="text/plain"> {React.string(mount)} </script>}
+        {renderHydrationScript(hydrationState)}
+      </React.Fragment>,
+    );
 
   <Document
     title
     lang=router.document.lang
-    stylesheets=router.document.stylesheets
-    scripts=router.document.scripts
+    stylesheets={Array.map(publicPath, router.document.stylesheets)}
+    scripts={Array.map(publicPath, router.document.scripts)}
     serializedState
     serializedQueries
     rootId=router.document.rootId
@@ -1331,9 +1377,9 @@ let make = (
   let hydrationState = readHydrationState();
   let effectiveBasePath =
     switch (basePath, hydrationState) {
-    | (Some(value), _) => normalizeBasePath(value)
+    | (Some(value), _) => normalizeBasePath(publicPath(value))
     | (None, Some(state)) => state.basePath
-    | (None, None) => "/"
+    | (None, None) => mountPath()
     };
 
   let serverUrl =

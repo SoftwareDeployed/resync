@@ -1,0 +1,235 @@
+/* During play, reserve the action area first. Size the felt from the actual
+   space left after the site bar, table header, status and bet controls.
+   The history can scroll below the game without moving the player's hand. */
+.poker-app:has(.table-column:not(.in-lobby)) {
+  --room-bar: clamp(48px, 8dvh, 80px);
+  --room-gap: clamp(6px, 1.4dvh, 18px);
+  --bottom-gap: max(var(--room-gap), env(safe-area-inset-bottom));
+  --play-height: calc(100dvh - var(--sd-frame-height, 0px) - var(--room-bar) - var(--room-gap) - var(--bottom-gap));
+
+  .room-header {
+    min-height: var(--room-bar);
+  }
+  .brand-mark { width: 36px; height: 36px; font-size: 21px; }
+  h1 { font-size: 22px; margin: 0; }
+  .game-layout { align-items: start; padding-top: var(--room-gap); }
+
+  .table-column {
+    position: relative;
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto auto;
+    height: min(var(--play-height), 960px);
+    min-height: 376px;
+  }
+  .table-column .table-toolbar {
+    position: absolute;
+    inset: 0 0 auto;
+    z-index: 1;
+    margin: 0;
+    pointer-events: none;
+  }
+  .table-column .table-toolbar strong { font-size: 15px; }
+  .table-column .toolbar-chips { padding: 6px 12px; }
+  .table-column .table-scroll { min-height: 0; overflow: clip; }
+  .table-column .table-stage {
+    height: 100%; min-width: 0;
+    padding: clamp(33px, 5dvh, 55px) 6%;
+  }
+  .table-column .table-felt {
+    container-type: size;
+    height: 100%; min-height: 0; aspect-ratio: auto;
+    --avatar-size: clamp(36px, min(7cqw, 13cqh), 68px);
+    --hero: clamp(36px, min(8cqw, 15cqh), 70px);
+    --pocket: clamp(22px, min(5.2cqw, 10.3cqh), 46px);
+    --seat-inset-x: 8%;
+    --seat-inset-y: 22%;
+  }
+  .table-column .board-area { gap: clamp(4px, 1.7cqh, 11px); }
+  .table-column .board-cards .playing-card { --width: min(9.5cqw, 16cqh, 78px); }
+  .table-column .table-felt { --pile-top: 19%; --pile-inset: 31%; }
+  .table-column :is(.seat-0, .seat-3) .seat-panel {
+    left: auto; right: calc(100% + 16px); top: 50%; bottom: auto;
+    transform: translateY(-50%);
+  }
+  .table-column .status-bar {
+    margin: 0; padding: 4px 6px; min-height: 32px; line-height: 1.25;
+  }
+  .table-column .action-dock {
+    position: sticky; bottom: var(--bottom-gap); z-index: 6;
+    min-height: 110px; padding: 10px 12px;
+    display: grid;
+    grid-template-columns: minmax(156px, .8fr) minmax(0, 2.2fr);
+    grid-template-rows: 38px auto;
+    gap: 8px 16px;
+    align-items: center;
+  }
+  .table-column .action-topline { display: block; margin: 0; }
+  .table-column .action-topline .eyebrow { display: none; }
+  .table-column .action-topline strong { margin-top: 0; font-size: 12px; }
+  .table-column :is(.action-buttons, .hand-flow-actions) { grid-column: 1 / -1; grid-row: 2; }
+  .table-column .bet-sizing {
+    margin: 0; padding: 0; background: none;
+    display: grid; grid-template-columns: auto minmax(64px, 1fr) minmax(194px, .85fr);
+    gap: 12px; align-items: center;
+  }
+  .table-column .sizing-heading { display: grid; margin: 0; gap: 2px; }
+  .table-column .bet-sizing input { min-width: 0; margin: 0; height: 32px; }
+  .table-column .size-presets { margin: 0; gap: 4px; }
+  .table-column .size-presets button { min-height: 32px; white-space: nowrap; }
+
+  @media (min-width: 1121px) {
+    .table-column ~ .room-rail {
+      max-height: var(--play-height);
+      overflow-y: auto; overscroll-behavior: contain;
+      scrollbar-width: thin; scrollbar-color: #405247 transparent;
+    }
+    .table-column ~ .room-rail .history-card ol { max-height: none; }
+  }
+  @media (max-height: 670px) {
+    .table-column .board-label { display: none; }
+    .table-column .seat-panel { padding-block: 4px; }
+    .table-column .pot-display { padding: 2px 9px; }
+    .table-column .board-area { top: 47%; }
+    .table-column .seat-bet { scale: .8; transform-origin: 50% 0; }
+    .table-column .status-bar { min-height: 26px; font-size: 12px; }
+  }
+  @media (max-width: 790px) {
+    .table-column .table-stage { padding-inline: 16px; }
+    .table-column .table-felt {
+      --seat-inset-x: 10%;
+      --avatar-size: clamp(30px, min(13cqw, 11cqh), 50px);
+      --pocket: clamp(18px, min(9.5cqw, 8.6cqh), 39px);
+      --hero: clamp(26px, min(16cqw, 15cqh), 60px);
+    }
+    .table-column .board-cards .playing-card { --width: min(16.8cqw, 16cqh, 65px); }
+    .table-column :is(.seat-0, .seat-3) .seat-panel { width: clamp(76px, 25cqw, 108px); }
+    .table-column .table-toolbar { display: none; }
+    .table-column .action-dock { grid-template-columns: minmax(0, 1fr); }
+    .table-column .action-dock:has(.action-buttons):not(:has(.bet-sizing)) .action-topline {
+      display: block;
+    }
+    .table-column .action-topline { display: none; }
+    .table-column .hand-flow-actions { flex-direction: row; grid-row: 1 / -1; }
+    .table-column .hand-flow-actions button { flex: 1 1 80px; min-width: 0; padding-inline: 4px; }
+    .table-column .action-buttons {
+      grid-template-columns: .85fr 1fr 1.1fr 1.46fr 1fr; gap: 5px;
+    }
+    .table-column .action-buttons button {
+      grid-column: auto; padding: 4px 2px; line-height: 1.15; min-height: 46px;
+      font-size: clamp(11px, 3.1vw, 12px);
+    }
+  }
+  @media (max-width: 520px) {
+    .table-column .action-dock {
+      padding: 8px; grid-template-rows: 66px auto; gap: 6px; border-radius: 12px;
+    }
+    .table-column .bet-sizing { grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; }
+    .table-column .sizing-heading { display: block; white-space: nowrap; }
+    .table-column .sizing-heading span { display: none; }
+    .table-column .size-presets { grid-column: 1 / -1; }
+    .table-column .status-bar { font-size: 12px; }
+  }
+
+  @media (max-width: 1120px), (max-height: 720px) {
+    .table-column .toolbar-chips { display: none; }
+  }
+  @media (max-width: 935px) and (max-height: 710px), (max-height: 585px) {
+    .table-column .table-toolbar { display: none; }
+  }
+  @media (max-width: 790px) and (min-height: 481px) {
+    .table-column .table-stage { padding-block: clamp(62px, 9.6dvh, 86px); }
+    .table-column .table-felt {
+      --seat-inset-y: 13%;
+      --pile-top: 12%;
+      --pile-inset: 32%;
+    }
+    .table-column .seat-panel { padding-block: 4px; }
+    .table-column :is(.seat-0, .seat-3) .seat-panel {
+      width: 100px; left: 50%; right: auto; transform: translateX(-50%);
+    }
+    .table-column .seat-0 .seat-panel { top: calc(100% + 5px); }
+    .table-column .seat-3 .seat-panel { top: auto; bottom: calc(100% + 5px); }
+    /* Lift the board on very short felts so the pot clears the hero's hand. */
+    .table-column .board-area { top: clamp(42%, 70% - 50px, 50%); }
+    .table-column .seat-bet { scale: .7; }
+    /* Keep the full six-chip fan inside the gap between the avatar and pack. */
+    .table-column .chip-stack { display: flex; justify-content: center; width: 38px; height: 30px; }
+    .table-column .chip-icon { position: static; flex: none; width: 28px; height: 28px; }
+    .table-column .chip-icon + .chip-icon { margin-left: -26px; }
+    .table-column .seat-2 .seat-bet { left: calc(100% - 3px); }
+    .table-column .seat-4 .seat-bet { right: calc(100% - 3px); }
+    .table-column .seat-3 .seat-bet { top: 25%; left: 100%; flex-direction: row; }
+    .table-column :is(.seat-2, .seat-4) .seat-bet { top: 60%; }
+    .table-column .seat-cards { bottom: calc(100% + 6px); }
+    .table-column :is(.seat-2, .seat-3, .seat-4) .seat-cards { top: calc(100% + 4px); bottom: auto; }
+  }
+  @media (max-width: 790px) and (max-height: 740px) {
+    .table-column .board-label { display: none; }
+    .table-column .seat-panel { padding-block: 3px; }
+    .table-column .seat-panel :is(.last-action, .stack) { margin-top: 1px; }
+    .table-column .pot-display { padding: 2px 8px; }
+    .table-column .pot-display strong { font-size: 12px; }
+  }
+  @media (max-width: 790px) and (max-height: 640px) {
+    & { --room-bar: 38px; --room-gap: 4px; }
+    .brand-mark,
+    .brand-lockup .eyebrow { display: none; }
+    .table-column .table-stage { padding-block: 56px; }
+    .table-column .seat-panel .last-action { display: none; }
+    .table-column .board-cards .playing-card { --width: min(16cqw, 15cqh); }
+  }
+
+  /* Short landscape windows: put betting beside the cards, not over them. */
+  @media (max-height: 520px) and (min-width: 521px) {
+    & { --room-bar: 34px; --room-gap: 4px; }
+    .brand-mark,
+    .brand-lockup .eyebrow { display: none; }
+    .table-column {
+      min-height: 224px;
+      grid-template-columns: minmax(0, 1fr) clamp(168px, 28vw, 260px);
+      grid-template-rows: minmax(0, 1fr) auto; column-gap: 12px;
+    }
+    .table-column .table-stage { padding: 24px 6%; }
+    .table-column .table-felt {
+      --avatar-size: clamp(24px, 12cqh, 38px);
+      --hero: clamp(22px, 15cqh, 46px);
+      --pocket: clamp(14px, 10cqh, 33px);
+      --seat-inset-y: 20%;
+      --seat-inset-x: 9%;
+    }
+    .table-column .avatar { font-size: 15px; }
+    .table-column .seat-panel { width: 21cqw; max-width: 104px; padding: 3px; }
+    .table-column .seat-panel strong { font-size: 10px; }
+    .table-column .seat-panel .last-action { display: none; }
+    .table-column :is(.seat-0, .seat-3) .seat-panel {
+      width: 21cqw; left: auto; right: calc(100% + 10px); top: 50%; bottom: auto;
+      transform: translateY(-50%);
+    }
+    .table-column .board-cards .playing-card { --width: min(11cqw, 16cqh); }
+    .table-column .board-area { top: 47%; }
+    .table-column .pot-display { padding: 1px 6px; }
+    .table-column .pot-display strong { font-size: 11px; }
+    .table-column .seat-cards { bottom: calc(100% + 4px); }
+    .table-column :is(.seat-2,.seat-3,.seat-4) .seat-cards { bottom: auto; top: calc(100% + 4px); }
+    .table-column .seat-bet { scale: .65; top: 50%; }
+    .table-column .table-felt { --pile-top: 18%; --pile-inset: 33%; }
+    .table-column .seat-3 .seat-bet { flex-direction: row; top: 25%; }
+    .table-column .status-bar { padding: 2px 0; min-height: 20px; }
+    .table-column .action-dock {
+      position: static;
+      grid-column: 2; grid-row: 1 / -1;
+      grid-template-columns: minmax(0,1fr); grid-template-rows: auto auto;
+      align-content: center; gap: 6px; padding: 7px;
+    }
+    .table-column .action-dock .action-topline { display: none; }
+    .table-column .bet-sizing { grid-template-columns: 1fr; gap: 2px; }
+    .table-column .sizing-heading { display: flex; }
+    .table-column .size-presets button { min-height: 28px; padding: 2px; }
+    .table-column .action-buttons { grid-template-columns: 1fr 1fr; gap: 4px; }
+    .table-column .action-buttons button {
+      min-height: clamp(32px, 10.5dvh, 46px); padding: 3px;
+    }
+    .table-column .action-buttons .raise-action { grid-area: 3 / 1 / 4 / -1; }
+    .table-column .hand-flow-actions button { min-width: 0; flex: 1 1 100%; }
+  }
+}

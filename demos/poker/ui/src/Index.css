@@ -1,0 +1,4 @@
+/* Keep the card and table overrides after the base room styles. */
+@import "./style.css";
+@import "./cards.css";
+@import "./play.css";

@@ -1,0 +1,585 @@
+open PokerTypes;
+
+type status = {
+  available: bool,
+  model: string,
+  opponentMode: string,
+};
+
+type room = {invite: string, host: bool, players: int, canDeal: bool};
+let solo: room = {invite: "", host: false, players: 0, canDeal: false};
+
+type probability = {
+  action: string,
+  value: float,
+};
+
+type decision = {
+  model: string,
+  confidence: float,
+  probabilities: array(probability),
+};
+
+type decisionEvent = {
+  seat: int,
+  handNumber: int,
+  street: string,
+  actionLabel: string,
+  model: string,
+  confidence: float,
+  probabilities: array(probability),
+};
+
+type jevDecision = {
+  seat: int,
+  handNumber: int,
+  street,
+  actionLabel: string,
+  decision,
+};
+
+type rawCard = {
+  rank: int,
+  suit: string,
+};
+
+type rawPlayer = {
+  id: int,
+  name: string,
+  chips: int,
+  holeCards: array(rawCard),
+  holeCardCount: int,
+  folded: bool,
+  allIn: bool,
+  busted: bool,
+  committed: int,
+  streetCommitted: int,
+  hasActed: bool,
+  canRaise: bool,
+  lastAction: string,
+};
+
+type rawGame = {
+  players: array(rawPlayer),
+  dealer: int,
+  smallBlind: int,
+  bigBlind: int,
+  currentPlayer: int,
+  currentBet: int,
+  minRaise: int,
+  street: string,
+  board: array(rawCard),
+  deck: array(rawCard),
+  nextCard: int,
+  handNumber: int,
+  handOver: bool,
+  history: array(string),
+  result: string,
+  rngSeed: int,
+};
+
+type snapshot = {table: rawGame, room: room};
+
+type t = {
+  sendJson: string => unit,
+  close: unit => unit,
+};
+
+let jsonObject = fields => {
+  let dict = Js.Dict.empty();
+  fields->Js.Array.forEach(~f=((key, value)) => Js.Dict.set(dict, key, value));
+  Js.Json.object_(dict);
+};
+
+let intent = (kind, fields) =>
+  jsonObject(
+    Js.Array.concat(
+      ~other=fields,
+      [|("version", Js.Json.number(1.0)), ("type", Js.Json.string(kind))|],
+    ),
+  )->Js.Json.stringify;
+
+[@melange_only]
+module Browser = {
+  type socket;
+  type event;
+  type historyState;
+  [@mel.new] external connect: string => socket = "WebSocket";
+  [@mel.get] external readyState: socket => int = "readyState";
+  [@mel.scope "WebSocket"] external openState: int = "OPEN";
+  [@mel.send] external send: (socket, string) => unit = "send";
+  [@mel.send] external close: socket => unit = "close";
+  [@mel.set] external onOpen: (socket, unit => unit) => unit = "onopen";
+  [@mel.set] external onMessage: (socket, event => unit) => unit = "onmessage";
+  [@mel.set] external onError: (socket, unit => unit) => unit = "onerror";
+  [@mel.set] external onClose: (socket, unit => unit) => unit = "onclose";
+  [@mel.get] external data: event => Js.Json.t = "data";
+  [@mel.scope "location"] external protocol: string = "protocol";
+  [@mel.scope "location"] external host: string = "host";
+  [@mel.scope "location"] external origin: string = "origin";
+  [@mel.scope "location"] external pathname: string = "pathname";
+  [@mel.scope "location"] external search: string = "search";
+  [@mel.scope "location"] external hash: string = "hash";
+  [@mel.scope "history"] external state: historyState = "state";
+  [@mel.scope "history"] external replaceState: (historyState, string, string) => unit = "replaceState";
+  [@mel.scope "window"] external listen: (string, unit => unit) => unit = "addEventListener";
+  [@mel.scope "window"] external unlisten: (string, unit => unit) => unit = "removeEventListener";
+};
+
+[@melange_only]
+module Decode = {
+  [@mel.scope ("Object", "prototype", "hasOwnProperty")]
+  external hasOwn: (Js.Dict.t(Js.Json.t), string) => bool = "call";
+  [@mel.scope "Number"] external safeInteger: float => bool = "isSafeInteger";
+  /* int_of_float truncates to 32 bits, which could turn a bad seat or seed into zero. */
+  external checkedInt: float => int = "%identity";
+  let fail = Js.Exn.raiseError;
+  let invitePattern = Js.Re.fromString("^[a-zA-Z0-9_-]{24}$");
+  let validInvite = code => invitePattern->Js.Re.test(~str=code);
+
+  let object_ = (label, value) =>
+    switch (Js.Json.decodeObject(value)) {
+    | Some(dict) => (label, dict)
+    | None => fail(label ++ " must be an object")
+    };
+  let required = ((label, dict), name) => {
+    if (!hasOwn(dict, name)) {
+      fail(label ++ " is missing " ++ name);
+    };
+    Js.Dict.unsafeGet(dict, name);
+  };
+  let field = ((label, _) as data, name, decode) =>
+    decode(label ++ "." ++ name, required(data, name));
+  let integer = (minimum, label, value) =>
+    switch (Js.Json.decodeNumber(value)) {
+    | Some(n) when safeInteger(n) && n >= float_of_int(minimum) => checkedInt(n)
+    | _ => fail(label ++ " must be an integer >= " ++ string_of_int(minimum))
+    };
+  let boolean = (label, value) =>
+    switch (Js.Json.decodeBoolean(value)) {
+    | Some(b) => b
+    | None => fail(label ++ " must be a boolean")
+    };
+  let text = (maximum, label, value) =>
+    switch (Js.Json.decodeString(value)) {
+    | Some(s) when String.length(s) <= maximum => s
+    | _ => fail(label ++ " must be a string of at most " ++ string_of_int(maximum) ++ " characters")
+    };
+  let array = (decode, label, value) =>
+    switch (Js.Json.decodeArray(value)) {
+    | None => fail(label ++ " must be an array")
+    | Some(items) => items->Js.Array.mapi(~f=(item, index) =>
+        decode(label ++ "[" ++ string_of_int(index) ++ "]", item))
+    };
+  let suit = (label, value) => {
+    let name = text(8, label, value);
+    switch (name) {
+    | "clubs" | "diamonds" | "hearts" | "spades" => name
+    | _ => fail(label ++ " has an unknown suit")
+    };
+  };
+  let street = (label, value) => {
+    let name = text(8, label, value);
+    switch (name) {
+    | "lobby" | "preflop" | "flop" | "turn" | "river" | "showdown" => name
+    | _ => fail(label ++ " has an unknown street")
+    };
+  };
+  let card = (label, value): rawCard => {
+    let data = object_(label, value);
+    let rank = field(data, "rank", integer(2));
+    let suit = field(data, "suit", suit);
+    if (rank > 14) {
+      fail(label ++ ".rank must be at most 14");
+    };
+    {rank, suit};
+  };
+  let seat = (label, value) => {
+    let result = integer(0, label, value);
+    if (result > 5) {
+      fail(label ++ " must be a seat from 0 to 5");
+    };
+    result;
+  };
+  let player = (label, value): rawPlayer => {
+    let data = object_(label, value);
+    let holeCards = field(data, "holeCards", array(card));
+    let holeCardCount = field(data, "holeCardCount", integer(0));
+    let visible = Array.length(holeCards);
+    if (holeCardCount > 2 || visible != 0 && visible != holeCardCount) {
+      fail(label ++ " has inconsistent hidden card data");
+    };
+    {
+      id: field(data, "id", seat),
+      name: field(data, "name", text(32)),
+      chips: field(data, "chips", integer(0)),
+      holeCards,
+      holeCardCount,
+      folded: field(data, "folded", boolean),
+      allIn: field(data, "allIn", boolean),
+      busted: field(data, "busted", boolean),
+      committed: field(data, "committed", integer(0)),
+      streetCommitted: field(data, "streetCommitted", integer(0)),
+      hasActed: field(data, "hasActed", boolean),
+      canRaise: field(data, "canRaise", boolean),
+      lastAction: field(data, "lastAction", text(80)),
+    };
+  };
+  let game = value: rawGame => {
+    let data = object_("state.game", value);
+    let players = field(data, "players", array(player));
+    if (Array.length(players) != 6) {
+      fail("state.game.players must contain six seats");
+    };
+    let current = required(data, "currentPlayer");
+    let deck = field(data, "deck", array(card));
+    let nextCard = field(data, "nextCard", integer(0));
+    let rngSeed = field(data, "rngSeed", integer(0));
+    if (Array.length(deck) != 0 || nextCard != 0 || rngSeed != 0) {
+      fail("state.game exposed private deck or RNG state");
+    };
+    let board = field(data, "board", array(card));
+    if (Array.length(board) > 5) {
+      fail("state.game.board has too many cards");
+    };
+    {
+      players,
+      dealer: field(data, "dealer", seat),
+      smallBlind: field(data, "smallBlind", seat),
+      bigBlind: field(data, "bigBlind", seat),
+      currentPlayer: switch (Js.Json.decodeNull(current)) {
+        | Some(_) => -1
+        | None => seat("state.game.currentPlayer", current)
+      },
+      currentBet: field(data, "currentBet", integer(0)),
+      minRaise: field(data, "minRaise", integer(0)),
+      street: field(data, "street", street),
+      board,
+      deck,
+      nextCard,
+      handNumber: field(data, "handNumber", integer(0)),
+      handOver: field(data, "handOver", boolean),
+      history: field(data, "history", array(text(180))),
+      result: field(data, "result", text(512)),
+      rngSeed,
+    };
+  };
+
+  let probability = (label, value) =>
+    switch (Js.Json.decodeNumber(value)) {
+    | Some(n) when n >= 0.0 && n <= 1.0 => n
+    | _ => fail(label ++ " must be a probability")
+    };
+  let probabilities = (label, value) => {
+    let (_, data) = object_(label, value);
+    let entries = Js.Dict.entries(data);
+    if (Array.length(entries) == 0) {
+      fail(label ++ " must not be empty");
+    };
+    entries->Js.Array.map(~f=((action, number)) => {
+      if (String.length(action) == 0 || String.length(action) > 16) {
+        fail(label ++ " has an invalid action name");
+      };
+      {action, value: probability(label ++ "." ++ action, number)};
+    });
+  };
+  let model = (label, value) => {
+    let result = text(128, label, value);
+    if (result == "") {
+      fail(label ++ " must not be empty");
+    };
+    result;
+  };
+  let room = message: room =>
+    if (hasOwn(message, "room")) {
+      let data = object_("room", Js.Dict.unsafeGet(message, "room"));
+      let code = field(data, "code", text(24));
+      let players = field(data, "players", integer(1));
+      if (!validInvite(code) || players > 6) {
+        fail("Invalid private table");
+      };
+      {
+        invite: Browser.origin ++ Browser.pathname ++ "#table=" ++ code,
+        host: field(data, "host", boolean),
+        players,
+        canDeal: field(data, "canDeal", boolean),
+      };
+    } else {
+      solo;
+    };
+  let status = data: status => {
+    let opponentMode = field(data, "opponentMode", text(8));
+    if (opponentMode != "jev" && opponentMode != "local") {
+      fail("status.opponentMode is unknown");
+    };
+    {
+      available: field(data, "available", boolean),
+      model: field(data, "model", model),
+      opponentMode,
+    };
+  };
+  let jevDecision = data: decisionEvent => {
+    let decision = field(data, "decision", object_);
+    if (Js.Json.decodeString(required(decision, "source")) != Some("model")) {
+      fail("jevDecision.decision.source must be model");
+    };
+    {
+      seat: field(data, "seat", seat),
+      handNumber: field(data, "handNumber", integer(1)),
+      street: field(data, "street", street),
+      actionLabel: field(data, "actionLabel", text(80)),
+      model: field(decision, "model", model),
+      confidence: field(decision, "confidence", probability),
+      probabilities: field(decision, "probabilities", probabilities),
+    };
+  };
+
+  type message =
+    | State(snapshot)
+    | Status(status)
+    | Thinking(int)
+    | JevDecision(decisionEvent)
+    | ServerError(string);
+
+  let message = payload => {
+    let ((_, dict) as envelope) = object_("stream message", Js.Json.parseExn(payload));
+    if (field(envelope, "version", integer(1)) != 1) {
+      fail("Unsupported poker stream protocol version");
+    };
+    let kind = field(envelope, "type", text(16));
+    let data = (kind, dict);
+    switch (kind) {
+    | "state" =>
+      let table = game(required(envelope, "game"));
+      State({table, room: room(dict)});
+    | "status" => Status(status(data))
+    | "thinking" =>
+      ignore(field(data, "street", street));
+      ignore(field(data, "model", model));
+      ignore(field(data, "handNumber", integer(1)));
+      Thinking(field(data, "seat", seat));
+    | "jevDecision" => JevDecision(jevDecision(data))
+    | "error" => ServerError(field(data, "message", text(512)))
+    | _ => fail("Unknown poker stream message type: " ++ kind)
+    };
+  };
+};
+
+[@melange_only]
+let rawConnect = (path, onOpen, onState, onStatus, onThinking, onDecision, onServerError, onDisconnected): t => {
+  let closed = ref(false);
+  let disconnectReported = ref(false);
+  let disconnected = message =>
+    if (!disconnectReported^) {
+      disconnectReported := true;
+      onDisconnected(message);
+    };
+  let socket =
+    try {
+      let protocol = Browser.protocol == "https:" ? "wss://" : "ws://";
+      Some(Browser.connect(protocol ++ Browser.host ++ path));
+    } {
+    | _ => None
+    };
+  switch (socket) {
+  | None =>
+    disconnected("Unable to connect to the table stream. Reload to retry.");
+    {sendJson: _ => (), close: () => closed := true};
+  | Some(socket) =>
+    let ready = () => !closed^ && Browser.readyState(socket) == Browser.openState;
+    let sendJson = text => if (ready()) {Browser.send(socket, text)};
+    let joinInvite = () => {
+      /* Keep the capability out of request URLs, access logs and referrers. */
+      if (ready() && Js.String.startsWith(~prefix="#table=", Browser.hash)) {
+        let code = Js.String.slice(~start=7, Browser.hash);
+        Browser.replaceState(Browser.state, "", Browser.pathname ++ Browser.search);
+        if (Decode.validInvite(code)) {
+          sendJson(intent("join", [|("code", Js.Json.string(code))|]));
+        } else {
+          onServerError("Invalid table link. Ask the host for a new invite.");
+        };
+      };
+    };
+    let cleanup = () => {
+      Browser.unlisten("hashchange", joinInvite);
+      closed := true;
+    };
+    Browser.onOpen(socket, () => {
+      if (!closed^) {
+        onOpen();
+        /* An invite followed from the same lobby only changes the hash. */
+        Browser.listen("hashchange", joinInvite);
+        joinInvite();
+      };
+    });
+    Browser.onMessage(socket, event => {
+      if (!closed^) {
+        switch (Browser.data(event)->Js.Json.decodeString) {
+        | None => ()
+        | Some(payload) =>
+          try {
+            switch (Decode.message(payload)) {
+            | State(snapshot) => onState(snapshot)
+            | Status(status) => onStatus(status)
+            | Thinking(seat) => onThinking(seat)
+            | JevDecision(decision) => onDecision(decision)
+            | ServerError(message) => onServerError(message)
+            };
+          } {
+          | error =>
+            let reason = switch (Js.Exn.asJsExn(error)) {
+            | Some(err) => Js.Exn.message(err)
+            | None => None
+            };
+            let detail = switch (reason) {
+            | Some(message) when message != "" => message
+            | _ => "invalid message"
+            };
+            onServerError("Table stream parse error: " ++ detail);
+          }
+        };
+      };
+    });
+    Browser.onError(socket, () => disconnected("Table stream error. Reload to reconnect."));
+    Browser.onClose(socket, () => {
+      cleanup();
+      disconnected("Disconnected from the table. Reload to reconnect.");
+    });
+    let close = () => {
+      cleanup();
+      disconnectReported := true;
+      try (Browser.close(socket)) {
+      | _ => ()
+      };
+    };
+    {sendJson, close};
+  };
+};
+
+[@native_only]
+let rawConnect = (_path, _onOpen, _onState, _onStatus, _onThinking, _onDecision, _onServerError, _onDisconnected) => {
+  {sendJson: _ => (), close: () => ()};
+};
+
+let suitOfString =
+  fun
+  | "diamonds" => Diamonds
+  | "hearts" => Hearts
+  | "spades" => Spades
+  | _ => Clubs;
+
+let streetOfString =
+  fun
+  | "preflop" => Preflop
+  | "flop" => Flop
+  | "turn" => Turn
+  | "river" => River
+  | "showdown" => Showdown
+  | _ => Lobby;
+
+let cardOfRaw = (card: rawCard): card => {rank: card.rank, suit: suitOfString(card.suit)};
+
+let playerOfRaw = (player: rawPlayer): player => {
+  let visibleCards = player.holeCards->Js.Array.map(~f=cardOfRaw);
+  /* Empty hidden holeCards plus a count represents card backs only. These
+     generic local placeholders are never shown face-up and contain no server
+     card information. */
+  let holeCards =
+    if (Array.length(visibleCards) == 0 && player.holeCardCount > 0) {
+      Array.init(player.holeCardCount, _ => ({rank: 2, suit: Clubs} : card));
+    } else {
+      visibleCards;
+    };
+  {
+    id: player.id,
+    name: player.name,
+    chips: player.chips,
+    holeCards,
+    folded: player.folded,
+    allIn: player.allIn,
+    busted: player.busted,
+    committed: player.committed,
+    streetCommitted: player.streetCommitted,
+    hasActed: player.hasActed,
+    canRaise: player.canRaise,
+    lastAction: player.lastAction,
+  };
+};
+
+let gameOfRaw = (game: rawGame): game => {
+  players: game.players->Js.Array.map(~f=playerOfRaw),
+  dealer: game.dealer,
+  smallBlind: game.smallBlind,
+  bigBlind: game.bigBlind,
+  currentPlayer: game.currentPlayer < 0 ? None : Some(game.currentPlayer),
+  currentBet: game.currentBet,
+  minRaise: game.minRaise,
+  street: streetOfString(game.street),
+  board: game.board->Js.Array.map(~f=cardOfRaw),
+  deck: [||],
+  nextCard: 0,
+  handNumber: game.handNumber,
+  handOver: game.handOver,
+  history: game.history,
+  result: game.result,
+  rngSeed: 0,
+};
+
+let decisionOfRaw = (event: decisionEvent): jevDecision => {
+  seat: event.seat,
+  handNumber: event.handNumber,
+  street: streetOfString(event.street),
+  actionLabel: event.actionLabel,
+  decision: {
+    model: event.model,
+    confidence: event.confidence,
+    probabilities: event.probabilities,
+  },
+};
+
+let connect = (~onOpen, ~onState, ~onStatus, ~onThinking, ~onDecision, ~onServerError, ~onDisconnected) =>
+  rawConnect(
+    UniversalRouter.publicPath("/api/poker/stream"),
+    onOpen,
+    (raw: snapshot) => onState(gameOfRaw(raw.table), raw.room),
+    onStatus,
+    onThinking,
+    raw => onDecision(decisionOfRaw(raw)),
+    onServerError,
+    onDisconnected,
+  );
+
+let host = connection => connection.sendJson(intent("host", [||]));
+let leave = connection => connection.sendJson(intent("leave", [||]));
+let deal = connection => connection.sendJson(intent("deal", [||]));
+let restart = connection => connection.sendJson(intent("restart", [||]));
+let selectMode = (connection, mode) =>
+  connection.sendJson(intent("mode", [|("mode", Js.Json.string(mode))|]));
+
+let act = (connection, action) => {
+  let (kind, amount) =
+    switch (action) {
+    | Fold => ("fold", None)
+    | Check => ("check", None)
+    | Call => ("call", None)
+    | Bet(amount) => ("bet", Some(amount))
+    | RaiseTo(amount) => ("raise", Some(amount))
+    | AllIn => ("all_in", None)
+    };
+  let fields =
+    switch (amount) {
+    | Some(value) => [|("kind", Js.Json.string(kind)), ("amount", Js.Json.number(float_of_int(value)))|]
+    | None => [|("kind", Js.Json.string(kind))|]
+    };
+  connection.sendJson(intent("action", [|("action", jsonObject(fields))|]));
+};
+
+let streetName = street =>
+  switch (street) {
+  | Preflop => "preflop"
+  | Flop => "flop"
+  | Turn => "turn"
+  | River => "river"
+  | Lobby => "lobby"
+  | Showdown => "showdown"
+  };
