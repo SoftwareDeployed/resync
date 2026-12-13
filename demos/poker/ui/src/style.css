@@ -85,6 +85,8 @@ main { width: min(1480px, calc(100% - 48px)); margin: 0 auto; }
 .table-stage { min-width: 740px; width: 100%; padding: 94px 90px 104px; }
 .table-felt {
   --avatar-size: 72px;
+  --seat-inset-x: 6.699%;
+  --seat-inset-y: 25%;
   position: relative;
   width: 100%;
   aspect-ratio: 1.74 / 1;
@@ -110,29 +112,6 @@ main { width: min(1480px, calc(100% - 48px)); margin: 0 auto; }
 .felt-line { position: absolute; inset: 12px; border: 1px solid rgba(191, 216, 192, .15); border-radius: 50%; pointer-events: none; }
 .board-area { position: absolute; left: 50%; top: 48%; transform: translate(-50%, -50%); display: flex; flex-direction: column; align-items: center; gap: 11px; }
 .board-label { color: rgba(206, 225, 210, .52); font-size: 8px; letter-spacing: .2em; font-weight: 700; }
-.board-cards { display: flex; gap: 7px; }
-.playing-card {
-  position: relative;
-  flex: 0 0 auto;
-  width: 58px;
-  height: 80px;
-  border: 1px solid #d8ded7;
-  border-radius: 7px;
-  background: linear-gradient(145deg, #fff 0%, #edf0e9 100%);
-  box-shadow: 0 5px 12px rgba(0,0,0,.25);
-  color: #17221c;
-}
-.card-rank { position: absolute; left: 7px; top: 5px; font-family: Georgia, serif; font-size: 22px; font-weight: 700; line-height: 1; }
-.card-suit { position: absolute; right: 7px; bottom: 6px; display: grid; place-items: center; width: 23px; height: 23px; border: 1px solid currentColor; border-radius: 6px; font-size: 12px; font-weight: 800; }
-.card-red { color: #a83338; }
-.card-black { color: #17221c; }
-.card-placeholder { border-color: rgba(183, 209, 190, .13); background: rgba(4, 24, 16, .22); box-shadow: none; }
-.card-back { overflow: hidden; border: 3px solid #e0e4dc; background: repeating-linear-gradient(45deg, #233c33 0 4px, #172b24 4px 8px); }
-.card-back::before { content: ""; position: absolute; inset: 4px; border: 1px solid #809488; border-radius: 3px; }
-.card-back-mark { position: absolute; inset: 0; display: grid; place-items: center; color: #a7b9ad; font-family: Georgia, serif; font-size: 20px; }
-.playing-card-compact { width: 38px; height: 52px; border-radius: 5px; }
-.playing-card-compact .card-rank { left: 4px; top: 4px; font-size: 15px; }
-.playing-card-compact .card-suit { width: 15px; height: 15px; right: 4px; bottom: 4px; border-radius: 3px; font-size: 8px; }
 .pot-display { display: flex; align-items: center; gap: 8px; padding: 5px 12px; border: 1px solid rgba(215, 187, 118, .24); border-radius: 99px; background: rgba(4, 20, 13, .55); }
 .pot-display span { color: #b9c8bb; font-size: 8px; letter-spacing: .12em; }
 .pot-display strong { color: #f2c66d; font-size: 14px; font-variant-numeric: tabular-nums; }
@@ -140,12 +119,14 @@ main { width: min(1480px, calc(100% - 48px)); margin: 0 auto; }
 /* The seat box is exactly avatar-sized. Its percentage anchor is on the
    ellipse and translate(-50%, -50%) puts the avatar center on that anchor. */
 .seat { position: absolute; z-index: 3; width: var(--avatar-size); height: var(--avatar-size); transform: translate(-50%, -50%); }
+/* The engine advances by +1. From the bottom, clockwise goes left first.
+   Portrait tables adjust only the insets so the deal and betting agree. */
 .seat-0 { left: 50%; top: 100%; }
-.seat-1 { left: 93.301%; top: 75%; }
-.seat-2 { left: 93.301%; top: 25%; }
+.seat-1, .seat-2 { left: var(--seat-inset-x); }
+.seat-2, .seat-4 { top: var(--seat-inset-y); }
 .seat-3 { left: 50%; top: 0; }
-.seat-4 { left: 6.699%; top: 25%; }
-.seat-5 { left: 6.699%; top: 75%; }
+.seat-4, .seat-5 { left: calc(100% - var(--seat-inset-x)); }
+.seat-1, .seat-5 { top: calc(100% - var(--seat-inset-y)); }
 .avatar {
   width: 100%;
   height: 100%;
@@ -230,7 +211,29 @@ main { width: min(1480px, calc(100% - 48px)); margin: 0 auto; }
 .action-buttons .fold-action { border-color: #58383a; color: #e7b3b2; background: #271a1a; }
 .action-buttons .raise-action, .hand-flow-actions .primary-action { border-color: #a38649; background: #d5b566; color: #192016; }
 .action-buttons .allin-action { border-color: #745443; color: #edc4a3; }
-.hand-flow-actions { display: flex; gap: 10px; }
+.hand-flow-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.invite-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; margin-bottom: 12px; }
+.invite-row input, .invite-row button {
+  min-width: 0; padding: 12px; border: 1px solid #3b4b41; border-radius: 8px;
+  background: #0b120e; color: #c8d5cb; font-size: 12px;
+}
+.invite-row button { background: #22332a; color: #f2c66d; font-weight: 700; }
+.invite-row button:hover { border-color: #a38649; }
+.invite-row span { grid-column: 1 / -1; font-size: 12px; color: #a8d6bd; }
+/* Surface the choice and the invite before the empty table, including on
+   phones. In play the action dock returns to the player's side of the felt. */
+.in-lobby { display: flex; flex-direction: column; }
+.in-lobby .table-toolbar, .in-lobby .your-stack { display: none; }
+.in-lobby .action-dock { order: -2; display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
+.in-lobby .action-topline { margin: 0 auto 0 0; }
+.in-lobby .status-bar { order: -1; margin: 12px 0; }
+.in-lobby .invite-row { flex: 1 1 270px; margin: 0; }
+@media (max-width: 700px) {
+  .in-lobby .action-dock { display: grid; grid-template-columns: minmax(0, 1fr); padding: 14px; gap: 10px; }
+  .in-lobby .hand-flow-actions { flex-flow: row wrap; gap: 8px; }
+  .in-lobby .hand-flow-actions button { flex: 1 1 115px; min-width: 0; padding-inline: 5px; }
+  .in-lobby .status-bar { justify-content: flex-start; line-height: 1.45; }
+}
 .hand-flow-actions button { min-width: 160px; }
 .bet-sizing { margin: 0 0 15px; padding: 12px 13px; border-radius: 10px; background: #0d1511; }
 .sizing-heading { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 7px; font-size: 11px; }
@@ -297,20 +300,6 @@ main { width: min(1480px, calc(100% - 48px)); margin: 0 auto; }
   white-space: nowrap;
 }
 .sound-toggle[aria-pressed="true"] { border-color: #8d7647; color: #f2c66d; }
-.suit-icon { display: block; width: 100%; height: 100%; }
-.card-suit { border: 0; }
-.card-deal-in { animation: card-deal-in .65s cubic-bezier(.2,.75,.25,1) both; }
-.board-cards .card-deal-in:nth-child(2) { animation-delay: 90ms; }
-.board-cards .card-deal-in:nth-child(3) { animation-delay: 180ms; }
-.board-cards .card-deal-in:nth-child(4) { animation-delay: 270ms; }
-.board-cards .card-deal-in:nth-child(5) { animation-delay: 360ms; }
-.seat-cards .card-deal-in:nth-child(1) { animation-delay: var(--seat-deal-delay, 0ms); }
-.seat-cards .card-deal-in:nth-child(2) { animation-delay: calc(var(--seat-deal-delay, 0ms) + 70ms); }
-.seat-1 { --seat-deal-delay: 60ms; }
-.seat-2 { --seat-deal-delay: 120ms; }
-.seat-3 { --seat-deal-delay: 180ms; }
-.seat-4 { --seat-deal-delay: 240ms; }
-.seat-5 { --seat-deal-delay: 300ms; }
 .avatar { position: relative; }
 .seat-active .avatar::after {
   content: "";
@@ -355,10 +344,6 @@ main { width: min(1480px, calc(100% - 48px)); margin: 0 auto; }
   font-size: 12px;
   font-weight: 700;
 }
-@keyframes card-deal-in {
-  from { opacity: 0; transform: translateY(-28px) scale(.82) rotate(-8deg); }
-  to { opacity: 1; transform: translateY(0) scale(1) rotate(0); }
-}
 @keyframes active-player-ring {
   0%, 100% { opacity: .35; transform: scale(.98); }
   50% { opacity: .9; transform: scale(1.04); }
@@ -396,11 +381,6 @@ main { width: min(1480px, calc(100% - 48px)); margin: 0 auto; }
   .table-stage { min-width: 680px; padding: 77px 70px 88px; }
   .table-felt { --avatar-size: 62px; }
   .table-felt::before { inset: -3px; border-width: 6px; }
-  .playing-card { width: 49px; height: 68px; }
-  .playing-card-compact { width: 34px; height: 47px; }
-  .card-rank { font-size: 19px; }
-  .playing-card-compact .card-rank { font-size: 14px; }
-  .board-cards { gap: 5px; }
   .seat-panel { width: 108px; padding: 5px 6px; }
   .room-rail { grid-template-columns: 1fr; }
   .action-buttons { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -413,7 +393,9 @@ main { width: min(1480px, calc(100% - 48px)); margin: 0 auto; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
-  .card-deal-in, .last-action, .felted-overlay, .felted-dialog { animation: none !important; }
+  /* A nonzero transition on inherited visibility leaves SVG artwork on the
+     felt for a frame after its parent card has already disappeared. */
+  *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
+  .last-action, .felted-overlay, .felted-dialog { animation: none !important; }
   .seat-active .avatar::after { animation: none !important; opacity: .8; transform: none; }
 }

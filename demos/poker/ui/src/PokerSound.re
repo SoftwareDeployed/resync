@@ -15,16 +15,67 @@ let cueName = cue =>
   };
 
 [@melange_only]
-let sound = [%raw "(function() {\n  let enabled = false;\n  const audioByCue = Object.create(null);\n  const filesByCue = {\n    shuffle: 'card-shuffle.ogg',\n    deal: 'card-slide-6.ogg',\n    fold: 'card-slide-1.ogg',\n    chips: 'chips-collide-1.ogg',\n    win: 'chips-collide-2.ogg'\n  };\n  return {\n    setEnabled: function(nextEnabled) {\n      enabled = nextEnabled;\n      if (!enabled) {\n        Object.keys(audioByCue).forEach(function(key) {\n          const audio = audioByCue[key];\n          try {\n            audio.pause();\n            audio.currentTime = 0;\n          } catch (_) {}\n        });\n      }\n    },\n    playNamed: function(cue) {\n      if (!enabled) return;\n      try {\n        let audio = audioByCue[cue];\n        if (!audio) {\n          audio = new Audio('/static/sounds/' + filesByCue[cue]);\n          audio.preload = 'auto';\n          audioByCue[cue] = audio;\n        }\n        try {\n          audio.pause();\n          audio.currentTime = 0;\n        } catch (_) {}\n        try {\n          const playback = audio.play();\n          if (playback && typeof playback.catch === 'function') {\n            playback.catch(function() {});\n          }\n        } catch (_) {}\n      } catch (_) {}\n    }\n  };\n})()"];
+module Audio = {
+  type t;
+  [@mel.new] external make: string => t = "Audio";
+  [@mel.set] external setPreload: (t, string) => unit = "preload";
+  [@mel.set] external setTime: (t, float) => unit = "currentTime";
+  [@mel.send] external pause: t => unit = "pause";
+  [@mel.send] external play: t => Js.Promise.t(unit) = "play";
+
+  let enabled = ref(false);
+  let cache: Js.Dict.t(t) = Js.Dict.empty();
+  let file = fun
+    | "shuffle" => "card-shuffle.ogg"
+    | "deal" => "card-slide-6.ogg"
+    | "fold" => "card-slide-1.ogg"
+    | "chips" => "chips-collide-1.ogg"
+    | "win" => "chips-collide-2.ogg"
+    | _ => invalid_arg("Unknown sound cue");
+
+  let get = cue =>
+    switch (Js.Dict.get(cache, cue)) {
+    | Some(audio) => audio
+    | None =>
+      let audio = make(UniversalRouter.publicPath("/static/sounds/") ++ file(cue));
+      setPreload(audio, "auto");
+      Js.Dict.set(cache, cue, audio);
+      audio;
+    };
+
+  let reset = audio =>
+    try {
+      pause(audio);
+      setTime(audio, 0.0);
+    } {
+    | _ => ()
+    };
+};
 
 [@melange_only]
-let setEnabled : bool => unit = nextEnabled => sound##setEnabled(nextEnabled);
+let setEnabled = nextEnabled => {
+  Audio.enabled := nextEnabled;
+  if (!nextEnabled) {
+    Audio.cache->Js.Dict.values->Js.Array.forEach(~f=Audio.reset);
+  };
+};
 
 [@native_only]
 let setEnabled = _enabled => ();
 
 [@melange_only]
-let playNamed : string => unit = cue => sound##playNamed(cue);
+let playNamed = cue =>
+  if (Audio.enabled^) {
+    try {
+      let audio = Audio.get(cue);
+      Audio.reset(audio);
+      Audio.play(audio)
+      |> Js.Promise.catch(_ => Js.Promise.resolve())
+      |> ignore;
+    } {
+    | _ => ()
+    };
+  };
 
 [@native_only]
 let playNamed = _cue => ();

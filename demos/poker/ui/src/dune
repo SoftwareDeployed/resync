@@ -12,7 +12,6 @@
    melange.ppx
    melange-json.ppx
    reason-react-ppx))
- (runtime_deps style.css)
  (libraries
   poker_js
   universal_reason_react_router_js
@@ -21,23 +20,41 @@
   melange.js
   reason-react))
 
+; The server-rendered page loads the CSS separately. Use an ordered CSS
+; entry point and let esbuild inject the generated client manifest.
+(rule
+ (target bootstrap.js)
+ (deps (alias_rec melange))
+ (action
+  (with-stdout-to %{target}
+   (run %{bin:server-reason-react.extract_client_components} app))))
+
+(rule
+ (target bundle-flags)
+ (enabled_if (= %{env:DEMO_ENV=production} development))
+ (action (write-file %{target} "--tree-shaking=false\n--define:__DEV__=true")))
+
+(rule
+ (target bundle-flags)
+ (enabled_if (<> %{env:DEMO_ENV=production} development))
+ (action (write-file %{target} "--minify\n--define:__DEV__=false")))
+
 (rule
  (targets .build_stamp Index.re.js Index.re.css)
  (deps
   (package resync)
-  (alias_rec melange)
-  (:script ../build.mjs)
-  (:entrypoints app/demos/poker/ui/src/Index.re.js)
-  (source_tree ../../../../node_modules)
-  (file ../package.json)
-  (source_tree ../../../../_opam/lib/server-reason-react/esbuild-plugin)
+  (:entry app/demos/poker/ui/src/Index.re.js)
+  Index.css style.css cards.css play.css bootstrap.js
   (universe))
  (action
   (progn
-   (run node %{script} %{entrypoints} --output=app --extract=true --env=%{env:DEMO_ENV='production'})
-   (with-stdout-to
-    .build_stamp
-    (system "date +%s")))))
+   (run pnpm --config.verify-deps-before-run=false exec esbuild %{entry} Index.re=Index.css
+    --bundle --outdir=. --inject:./bootstrap.js --platform=browser --format=esm
+    --public-path=/static/ --loader:.svg=file --loader:.woff=dataurl
+    --loader:.woff2=dataurl --loader:.ttf=dataurl --loader:.eot=dataurl
+    "--define:process.env.NODE_ENV=\"%{env:DEMO_ENV=production}\""
+    %{read-lines:bundle-flags})
+   (with-stdout-to .build_stamp (system "date +%s")))))
 
 (alias
  (name app)

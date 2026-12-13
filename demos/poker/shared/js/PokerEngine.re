@@ -58,6 +58,17 @@ let addHistory = (game: game, entry) => {
 let potTotal = (game: game) =>
   game.players->Js.Array.reduce(~f=(total, player) => total + player.committed, ~init=0);
 
+/* Public accounting works for redacted snapshots as well as native games.
+   Folded hands stay dealt; vacant seats contribute no cards. */
+let pileCounts = (game: game) =>
+  game.players->Js.Array.reduce(
+    ~init=(Array.length(game.board), 0),
+    ~f=((dealt, mucked), player) => {
+      let held = Array.length(player.holeCards);
+      (dealt + held, player.folded ? mucked + held : mucked);
+    },
+  );
+
 let chipTotal = (game: game) =>
   game.players->Js.Array.reduce(
     ~f=(total, player) => total + player.chips + player.committed,
@@ -532,10 +543,12 @@ let applyAction = (game: game, index: int, action: action): result(game, string)
   };
 };
 
-let startHand = (game: game): result(game, string) => {
+/* Solo play stops if the human busts. At a shared table nobody has to
+   occupy the engine's seat zero, and the host can watch after busting. */
+let dealHand = (~requireSeatZero, game: game): result(game, string) => {
   if (!game.handOver && game.handNumber > 0) {
     Error("Finish this hand before dealing another.");
-  } else if (game.players[humanIndex].chips <= 0) {
+  } else if (requireSeatZero && game.players[humanIndex].chips <= 0) {
     Error("You are out of chips. Restart the table to play again.");
   } else if (fundedCount(game) < 2) {
     Error("At least two funded players are needed. Restart the table.");
@@ -644,5 +657,7 @@ let startHand = (game: game): result(game, string) => {
     Ok(progress(withBig->addHistory(blindHistory)));
   };
 };
+
+let startHand = game => dealHand(~requireSeatZero=true, game);
 
 let restart = (~seed=731_927, ()) => createGame(~seed, ());

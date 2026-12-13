@@ -1,0 +1,164 @@
+/* River Room: poker-size paper, printed on both sides. Keep every resting
+   position in CSS; motion goes from the real pack to those same positions. */
+.table-stage { padding-block: 108px; }
+.table-felt {
+  container-type: inline-size;
+  min-height: 436px;
+  --pocket: clamp(38px, 5.3cqw, 46px);
+  --hero: clamp(54px, 7.6cqw, 70px);
+}
+.board-cards { display: flex; gap: clamp(5px, 1cqw, 9px); }
+.playing-card, .card-pack, .muck-pile {
+  --width: clamp(56px, 9.4cqw, 78px);
+  position: relative;
+  flex: none;
+  width: var(--width);
+  aspect-ratio: 5 / 7;
+  border-radius: 9% / 6.43%;
+  pointer-events: none;
+}
+.card-placeholder {
+  box-shadow: inset 0 1px 3px #001d153d;
+  border: 1px solid #bbdac62b;
+  background: #061c162e;
+}
+.card-black { color: #101827; }
+.card-red { color: #d21736; }
+.card-flip, .card-face, .card-back {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+}
+/* Rotate one clipped sheet, including its edge and shadow. Never leave
+   an independently composited SVG or a flat outline behind on the felt. */
+.card-flip, .card-pack > .card-back, .muck-card {
+  background: linear-gradient(138deg, #fff 18%, #fffefa 58%, #f3f1ec);
+}
+.card-flip {
+  overflow: hidden;
+  contain: paint;
+  box-shadow: 0 1px 0 #c4bfb8, 0 2px 3px #01140d73, 0 6px 12px #01140d45,
+    inset 0 0 0 .7px #0f130f35;
+}
+.card-flip .card-face { display: var(--face-display, block); }
+.card-flip .card-back { display: var(--back-display, none); }
+.card-hidden .card-flip, .seat-folded .card-flip {
+  --face-display: none;
+  --back-display: grid;
+}
+.card-rank {
+  stroke: currentColor;
+  stroke-width: 6.3;
+  stroke-linejoin: round;
+  fill: none;
+}
+.court { stroke: #101928; stroke-linejoin: round; stroke-width: 2.7; }
+.card-back { display: grid; place-items: center; }
+.card-back::before, .card-back::after {
+  content: "";
+  position: absolute;
+  inset: 5% 7%;
+  border-radius: 6% / 4.3%;
+}
+.card-back::before {
+  background:
+    repeating-linear-gradient(48deg, #c5e0fa7a 0 .7px, transparent .9px 5px),
+    repeating-linear-gradient(-48deg, #c5e0fa7a 0 .7px, transparent .9px 5px),
+    #1a4079;
+  box-shadow: inset 0 0 0 1px #173767;
+}
+.card-back::after { inset: 9% 12%; border: .8px solid #ffe9b9d6; }
+.card-back svg { position: relative; width: 73%; z-index: 1; }
+/* The foot of the stock stays on the felt. Each of the 52 sheets accounts
+   for .55% of a card's height; the top sinks as the edge is used up. */
+.card-pack, .muck-pile {
+  --width: var(--pocket);
+  position: absolute;
+  top: var(--pile-top, 74px);
+  transform: translate(-50%, -50%);
+}
+.card-pack {
+  left: var(--pile-inset, 33%);
+  transform: translate(-50%, -50%) rotate(-11deg);
+}
+.card-pack::before {
+  content: "";
+  position: absolute;
+  inset: 16% 0 -28.6%;
+  border-radius: inherit;
+  background:
+    linear-gradient(90deg, #4c3f284a, transparent 12% 84%, #60513666),
+    repeating-linear-gradient(#f8f4e6 0 1px, #b6b1a7 1.2px, #e5e1d5 2px);
+  box-shadow: 0 1px 1px #001a11ab, 1px 5px 9px #0006;
+}
+.pack-step { display: block; height: .55%; }
+.card-pack > .card-back {
+  position: relative;
+  box-shadow: 0 1px 0 #796f5e99, inset 0 0 0 .5px #aeaba1;
+}
+
+/* A loose pile, not a second squared deck. Each landing spot remains
+   stable as more backs are laid over it. No rank or suit is rendered. */
+.muck-pile { left: calc(100% - var(--pile-inset, 33%)); }
+.muck-card {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  rotate: 9deg;
+  box-shadow: 0 1px #aaa494, 0 2px 4px #001a1180, inset 0 0 0 .5px #aaa798;
+}
+.muck-card:nth-child(2)  { translate: 10% -2%; rotate: -8deg; }
+.muck-card:nth-child(3)  { translate: -14% 2%; rotate: 19deg; }
+.muck-card:nth-child(4)  { translate: 17% 4%; rotate: 5deg; }
+.muck-card:nth-child(5)  { translate: -5% -8%; rotate: -17deg; }
+.muck-card:nth-child(6)  { translate: 8% -7%; rotate: 14deg; }
+.muck-card:nth-child(7)  { translate: -19% -5%; rotate: -4deg; }
+.muck-card:nth-child(8)  { translate: 2% -12%; rotate: -13deg; }
+.muck-card:nth-child(9)  { translate: 14% -13%; rotate: 23deg; }
+.muck-card:nth-child(10) { translate: -5% -15%; rotate: 7deg; }
+.seat-cards { gap: 0; }
+.playing-card-compact { --width: var(--pocket); rotate: -8deg; }
+.playing-card-compact + .playing-card-compact { margin-left: calc(-.18 * var(--width)); rotate: 7deg; }
+.seat-0 .playing-card { --width: var(--hero); rotate: -6deg; }
+.seat-0 .playing-card + .playing-card { margin-left: calc(-.10 * var(--width)); rotate: 5deg; }
+.seat-folded .playing-card { visibility: hidden; }
+
+/* A portrait felt fits the whole deal, including the two far hands, on a
+   phone. Preserve the seating order, action controls and player labels. */
+@media (max-width: 790px) {
+  .table-stage { min-width: 0; padding: 88px 16px; }
+  .table-felt {
+    --avatar-size: 50px;
+    --seat-inset-x: 10%;
+    --seat-inset-y: 17%;
+    --hero: clamp(50px, 16cqw, 60px);
+    --pocket: clamp(32px, 10cqw, 39px);
+    min-height: 510px;
+    border-radius: 46% / 27%;
+  }
+  .table-felt::before, .felt-line { border-radius: inherit; }
+  .board-cards { gap: clamp(3px, 1.5cqw, 7px); }
+  .board-cards .playing-card { --width: clamp(42px, 17cqw, 65px); }
+  .table-felt { --pile-inset: 34%; --pile-top: 134px; }
+  .seat-panel { width: clamp(77px, 29cqw, 108px); padding: 5px 3px; }
+  .seat-0 .seat-panel, .seat-3 .seat-panel { width: 108px; }
+  .seat-bet { scale: .8; transform-origin: 50% 0; left: 100%; }
+  .seat-4 .seat-bet, .seat-5 .seat-bet { right: 100%; }
+  .seat-0 .seat-bet, .seat-3 .seat-bet { left: calc(100% - 5px); }
+  .blind-badge { left: -5px; }
+  .dealer-button { right: -4px; }
+}
+@media (max-width: 520px) {
+  .room-header, .brand-lockup { gap: 10px; }
+  .room-meta > span { display: none; }
+  .room-header h1, .room-header .eyebrow { white-space: nowrap; }
+}
+@media (max-width: 430px) {
+  .seat-1 .seat-bet, .seat-5 .seat-bet { top: -33%; }
+  .seat-2 .seat-bet, .seat-4 .seat-bet { top: 39%; }
+  .seat-0 .seat-bet, .seat-3 .seat-bet { left: calc(100% - 6px); }
+  .seat-3 .seat-bet { top: 100%; }
+}

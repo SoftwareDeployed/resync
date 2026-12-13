@@ -1,16 +1,6 @@
 open PokerTypes;
 
 [@melange_only]
-module Style = {
-  [%%raw "import \"./style.css\""];
-};
-
-[@native_only]
-module Style = {
-  let _css = ();
-};
-
-[@melange_only]
 let inputValue = event => React.Event.Form.target(event)##value;
 
 [@native_only]
@@ -21,6 +11,38 @@ let rangeStep = 1.0;
 
 [@native_only]
 let rangeStep = "1";
+
+[@melange_only]
+module Invite = {
+  type clipboard;
+  type input;
+  [@mel.scope "navigator"] external clipboard: Js.Nullable.t(clipboard) = "clipboard";
+  [@mel.send] external writeText: (clipboard, string) => Js.Promise.t(unit) = "writeText";
+  [@mel.scope "document"] external getInput: string => Js.Null.t(input) = "getElementById";
+  [@mel.send] external select: input => unit = "select";
+};
+
+[@melange_only]
+let copyInvite = (url, report) => {
+  let manual = () => {
+    switch (Invite.getInput("table-invite")->Js.Null.toOption) {
+    | Some(field) => Invite.select(field)
+    | None => ()
+    };
+    report("Link selected. Copy it to share.");
+  };
+  switch (Invite.clipboard->Js.Nullable.toOption) {
+  | None => manual()
+  | Some(clipboard) =>
+    Invite.writeText(clipboard, url)
+    |> Js.Promise.then_(() => Js.Promise.resolve(report("Link copied")))
+    |> Js.Promise.catch(_ => Js.Promise.resolve(manual()))
+    |> ignore
+  };
+};
+
+[@native_only]
+let copyInvite = (_url, _report) => ();
 
 let clamp = (low, high, value) => max(low, min(high, value));
 
@@ -52,6 +74,10 @@ let percent = value => string_of_int(int_of_float(value *. 100.0 +. 0.5));
 [@react.component]
 let make = () => {
   let (game, setGame) = React.useState(() => PokerEngine.createGame());
+  PokerCard.useMotion(game);
+  let (room, setRoom) = React.useState(() => PokerStreamClient.solo);
+  let shared = room.players > 0;
+  let (copyStatus, setCopyStatus) = React.useState(() => "");
   let (betTarget, setBetTarget) = React.useState(() => PokerEngine.bigBlindAmount);
   let (message, setMessage) = React.useState(() => "");
   let (opponentMode, setOpponentMode) = React.useState(() => JevMode);
@@ -135,8 +161,15 @@ let make = () => {
           setConnectionState(_ => Connected);
           setMessage(_ => "");
         },
-        ~onState=next => {
+        ~onState=(next, nextRoom: PokerStreamClient.room) => {
           let current = gameRef.current;
+          setRoom(_ => nextRoom);
+          if (nextRoom.players > 0 || next.handNumber == 0) {
+            setMessage(_ => "");
+          };
+          if (nextRoom.players == 0 || next.handNumber > 0) {
+            setCopyStatus(_ => "");
+          };
           playStreamedTransition(current, next);
           gameRef.current = next;
           setGame(_ => next);
@@ -221,7 +254,15 @@ let make = () => {
     | Connecting => "Connecting to the table stream..."
     | Connected =>
       if (game.handNumber == 0) {
-        "Welcome in. Deal the first hand when you are ready.";
+        if (!shared) {
+          "Deal to play against five computer opponents, or start a private table.";
+        } else if (room.players == 1) {
+          "Share your invite link. You need one more player to deal.";
+        } else if (room.host) {
+          "Deal when everyone is seated. New players can only join in the lobby.";
+        } else {
+          "You're seated. Waiting for the host to deal.";
+        };
       } else if (game.handOver) {
         game.result;
       } else {
@@ -233,7 +274,7 @@ let make = () => {
           game.players[index].name
           ++ (
             switch (opponentMode, jevStatus) {
-            | (JevMode, Available(_)) => " is thinking with Jev"
+            | (JevMode, Available(_)) when !shared => " is thinking with Jev"
             | _ => " is considering the action"
             }
           )
@@ -248,9 +289,9 @@ let make = () => {
     | Connecting => "Connecting to table..."
     | Connected =>
       switch (opponentMode, jevStatus) {
+      | (_, Unavailable) => "Jev is not configured on this server. Opponents use local rules."
       | (LocalMode, _) => "Local opponents"
       | (JevMode, Checking) => "Checking Jev availability..."
-      | (JevMode, Unavailable) => "Jev unavailable | local fallback"
       | (JevMode, Available(_)) =>
         switch (game.currentPlayer, thinkingSeat) {
         | (Some(index), Some(thinking)) when index != PokerEngine.humanIndex && thinking == index && !game.handOver =>
@@ -286,7 +327,15 @@ let make = () => {
     && game.handOver
     && game.players[PokerEngine.humanIndex].chips > 0
     && PokerEngine.fundedCount(game) >= 2;
-  let felted = game.handOver && game.players[PokerEngine.humanIndex].chips <= 0;
+  let felted = !shared && game.handOver && game.players[PokerEngine.humanIndex].chips <= 0;
+  let roomLabel = string_of_int(room.players) ++ (room.players == 1 ? " player" : " players") ++ " at the table";
+  let privateTurn =
+    game.handNumber == 0
+      ? roomLabel
+      : game.handOver
+      ? (room.canDeal ? "Hand complete" : "Game over")
+      : game.players[0].busted ? "Out of chips. Watching the hand."
+      : game.currentPlayer == Some(0) ? "Choose a legal action" : "Waiting for another player";
 
   <div className="poker-app">
     <header className="room-header">
@@ -313,8 +362,8 @@ let make = () => {
     </header>
 
     <main>
-      <section className="game-layout" ariaLabel="Six-handed Texas Hold'em poker room">
-        <div className="table-column">
+      <section className="game-layout" ariaLabel="Texas Hold'em poker room">
+        <div className={game.handNumber == 0 ? "table-column in-lobby" : "table-column"}>
           <div className="table-toolbar">
             <div>
               <span className="eyebrow"> {React.string("HAND " ++ string_of_int(game.handNumber))} </span>
@@ -326,16 +375,19 @@ let make = () => {
             </div>
           </div>
 
-          <div className="table-scroll" tabIndex=0 ariaLabel="Poker table; scroll horizontally on small screens">
+          <div className="table-scroll" role="group" ariaLabel="Poker table">
             <div className="table-stage">
               <div className="table-felt">
                 <div className="felt-line" ariaHidden={true} />
+                {game.handNumber == 0
+                   ? <div className="card-pack" ariaHidden={true}> <PokerCard.Back pack=true /> </div>
+                   : <PokerCard.Piles key={string_of_int(game.handNumber)} game />}
                 <div className="board-area">
                   <span className="board-label"> {React.string("COMMUNITY CARDS")} </span>
                   <div className="board-cards">
                     {Array.init(5, index =>
                        <PokerCard
-                         key={string_of_int(game.handNumber) ++ PokerEngine.streetName(game.street) ++ string_of_int(index)}
+                         key={string_of_int(game.handNumber) ++ "-" ++ string_of_int(index)}
                          card={index < Array.length(game.board) ? Some(game.board[index]) : None}
                        />
                      )->React.array}
@@ -358,19 +410,53 @@ let make = () => {
           <section className="action-dock" ariaLabel="Poker actions">
             <div className="action-topline">
               <div>
-                <span className="eyebrow"> {React.string("YOUR DECISION")} </span>
-                <strong> {React.string(game.handOver ? "Hand complete" : game.currentPlayer == Some(0) ? "Choose a legal action" : "Opponents are playing")} </strong>
+                <span className="eyebrow">
+                  {React.string(shared ? "PRIVATE TABLE" : game.handNumber == 0 ? "TEXAS HOLD'EM" : "YOUR DECISION")}
+                </span>
+                <strong>
+                  {React.string(shared ? privateTurn : game.handNumber == 0 ? "Choose how to play" :
+                     game.handOver ? "Hand complete" : game.currentPlayer == Some(0) ? "Choose a legal action" : "Opponents are playing")}
+                </strong>
               </div>
               <span className="your-stack"> {React.string("Your stack " ++ string_of_int(game.players[0].chips))} </span>
             </div>
 
-            {game.handNumber == 0
+            {shared && game.handNumber == 0 && room.host && room.players < PokerEngine.playerCount
+               ? <div className="invite-row">
+                   <input id="table-invite" ariaLabel="Private table invite link" readOnly=true value={room.invite} />
+                   <button type_="button" onClick={_ => copyInvite(room.invite, text => setCopyStatus(_ => text))}>
+                     {React.string("Copy invite link")}
+                   </button>
+                   {copyStatus == "" ? React.null : <span role="status"> {React.string(copyStatus)} </span>}
+                 </div>
+               : React.null}
+            {shared && (game.handNumber == 0 || game.handOver)
+               ? <div className="hand-flow-actions">
+                   {room.host
+                      ? <>
+                          {game.handNumber == 0 || room.canDeal
+                             ? <button className="primary-action" type_="button" disabled={!isConnected || !room.canDeal} onClick={_ => deal()}>
+                                 {React.string(game.handNumber == 0 ? "Deal first hand" : "Deal next hand")}
+                               </button>
+                             : React.null}
+                          {game.handOver
+                             ? <button type_="button" disabled={!isConnected} onClick={_ => restart()}>
+                                 {React.string("Reopen lobby")}
+                               </button>
+                             : React.null}
+                        </>
+                      : <span className="next-hand-status"> {React.string("The host controls the deal.")} </span>}
+                   <button type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerStreamClient.leave)}>
+                     {React.string("Leave table")}
+                   </button>
+                 </div>
+               : game.handNumber == 0
                ? <div className="hand-flow-actions">
                    <button className="primary-action" type_="button" onClick={_ => deal()} disabled={!canDealFirst}>
                      {React.string("Deal first hand")}
                    </button>
-                   <button className="secondary-action" type_="button" disabled={!isConnected} onClick={_ => restart()}>
-                     {React.string("Restart table")}
+                   <button className="secondary-action" type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerStreamClient.host)}>
+                     {React.string("Play with friends")}
                    </button>
                  </div>
                : game.handOver
@@ -434,6 +520,24 @@ let make = () => {
         </div>
 
         <aside className="room-rail" ariaLabel="Hand information">
+          {shared ?
+          <section className="rail-card opponent-card" ariaLabel="Private table">
+            <div className="opponent-heading">
+              <span className="eyebrow"> {React.string("PRIVATE TABLE")} </span>
+              <span className="your-stack"> {React.string(room.host ? "Host" : "Guest")} </span>
+            </div>
+            <h2> {React.string("You're " ++ game.players[0].name)} </h2>
+            <p>
+              {React.string(roomLabel ++ ". " ++
+                (game.handNumber == 0 ? "Only people with the invite link can join. No computer opponents."
+                : "Reopening the lobby resets all play chips."))}
+            </p>
+            {game.handNumber > 0 && !game.handOver
+               ? <button className="sound-toggle" type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerStreamClient.leave)}>
+                   {React.string("Leave table")}
+                 </button>
+               : React.null}
+          </section> :
           <section className="rail-card opponent-card" ariaLabel="Opponent engine">
             <div className="opponent-heading">
               <span className="eyebrow"> {React.string("OPPONENTS")} </span>
@@ -460,7 +564,8 @@ let make = () => {
             {opponentMode == JevMode && configuredModel != ""
                ? <span className="configured-model"> {React.string("Configured: " ++ configuredModel)} </span>
                : React.null}
-          </section>
+          </section>}
+          {shared || jevStatus == Unavailable ? React.null :
           <section className="rail-card jev-log-card" ariaLabelledby="jev-log-title">
             <div className="rail-heading">
               <h2 id="jev-log-title"> {React.string("Jev decision log")} </h2>
@@ -517,7 +622,7 @@ let make = () => {
                       </li>;
                     })->React.array}
                  </ol>}
-          </section>
+          </section>}
           <section className="rail-card result-card">
             <span className="eyebrow"> {React.string("TABLE STATUS")} </span>
             <h2> {React.string(game.handOver ? "Result" : PokerEngine.streetName(game.street))} </h2>
@@ -540,7 +645,11 @@ let make = () => {
             </ol>
           </section>
           <p className="fair-play-note">
-            {React.string("Play chips only. Jev receives only the acting opponent's two cards and public table state. Local rules remain available; no accounts, wagers, or tracking.")}
+            {React.string(
+               shared || jevStatus == Unavailable
+                 ? "Play chips only. No cards are sent to Jev. No accounts, wagers, or tracking."
+                 : "Play chips only. Jev receives only the acting opponent's two cards and public table state. Local rules remain available; no accounts, wagers, or tracking.",
+             )}
           </p>
         </aside>
       </section>

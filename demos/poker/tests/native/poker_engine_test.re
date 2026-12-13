@@ -285,6 +285,36 @@ let automaticAllInRunout = () => {
   Alcotest.check(Alcotest.int, "automatic runout conserves chips", PokerEngine.chipTotal(game), PokerEngine.chipTotal(completed));
 };
 
+let pileAccounting = () => {
+  let check = (game: game, stock, muck) => {
+    let public = {...game, deck: [||], nextCard: 0, rngSeed: 0};
+    let (dealt, mucked) = PokerEngine.pileCounts(public);
+    Alcotest.check(Alcotest.int, "public count follows native deck cursor", game.nextCard, dealt);
+    Alcotest.check(Alcotest.int, "remaining stock", stock, 52 - dealt);
+    Alcotest.check(Alcotest.int, "face-down muck", muck, mucked);
+  };
+  let lobby = PokerEngine.createGame(~seed=42, ());
+  check(lobby, 52, 0);
+  let deal = getOk(PokerEngine.startHand(lobby));
+  check(deal, 40, 0);
+  let one = getOk(PokerEngine.applyAction(deal, 3, Fold));
+  check(one, 40, 2);
+  let two = getOk(PokerEngine.applyAction(one, 4, Fold));
+  check(two, 40, 4);
+  let three = getOk(PokerEngine.applyAction(two, 5, Fold));
+  let called = getOk(PokerEngine.applyAction(three, 0, Call));
+  let headsUp = getOk(PokerEngine.applyAction(called, 1, Fold));
+  let flop = getOk(PokerEngine.applyAction(headsUp, 2, Check));
+  check(flop, 37, 8);
+  let done_ = getOk(PokerEngine.applyAction(flop, 2, Fold));
+  check(done_, 37, 10);
+  check(getOk(PokerEngine.startHand(done_)), 40, 0);
+  let short = PokerEngine.mapPlayers(lobby, (i, player) =>
+    i < 2 ? player : {...player, chips: 0}
+  );
+  check(getOk(PokerEngine.startHand({...lobby, players: short})), 48, 0);
+};
+
 let sixHandedFoldWinAndNextHand = () => {
   let dealt = getOk(PokerEngine.startHand(PokerEngine.createGame(~seed=42, ())));
   Alcotest.check(Alcotest.bool, "six-handed action starts left of big blind", true, dealt.currentPlayer == Some(3));
@@ -431,7 +461,10 @@ let () =
         Alcotest.test_case("wheel and straight ordering", `Quick, evaluatorOrdersWheelAndPairs),
         Alcotest.test_case("full houses and equal hands", `Quick, evaluatorHandlesFullHousesAndTies),
       ]),
-      ("deck", [Alcotest.test_case("shuffle contains every card once", `Quick, shuffledDeckHasEveryCardOnce)]),
+      ("deck", [
+        Alcotest.test_case("shuffle contains every card once", `Quick, shuffledDeckHasEveryCardOnce),
+        Alcotest.test_case("public stock and muck track deals and folds", `Quick, pileAccounting),
+      ]),
       ("game transitions", [
         Alcotest.test_case("deterministic deal and chip conservation", `Quick, deterministicDealAndConservation),
         Alcotest.test_case("calls and raises update contributions", `Quick, bettingTransitions),

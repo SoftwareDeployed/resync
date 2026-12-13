@@ -6,6 +6,12 @@ The repository currently ships with ecommerce, todo, todo-multiplayer, and poker
 
 Note: parts of this README and `docs/` are AI-generated drafts. Human review and editing are required before treating them as finalized documentation.
 
+## Core principles
+
+**Write Resync in ReasonML, not JavaScript.** Author code in `.re` and interfaces in `.rei`.
+Melange generates JavaScript for the browser and Workers. Use typed bindings
+for platform APIs. See the [Resync core principles](docs/DRAFT-PRINCIPALS.md).
+
 ## Status
 
 This project is still a prototype.
@@ -42,7 +48,7 @@ demos/
   poker/
     server/                Deterministic SSR lobby, native Dream server, and Jev API
     shared/                Hold'em engine, evaluator, and computer rules
-    ui/                    Responsive six-handed single-player table
+    ui/                    Responsive six-seat solo and private tables
 ```
 
 ## What is in the store package?
@@ -231,7 +237,7 @@ http://localhost:8080
 
 ### Poker demo
 
-River Room is a six-handed single-player Texas Hold'em game with five computer opponents. Opponents can use TypeSafe Jev decision models or deterministic local rules. The SSR lobby is deterministic; shuffling starts only after an explicit deal action in the browser. No database is needed, and all chips are play chips only.
+River Room is a six-seat Texas Hold'em demo. Play solo against five computer opponents, or use **Play with friends** to invite up to five people to a private table. The native Dream server shuffles, deals and applies actions over WebSockets. Only solo tables can use Jev. No database is needed. Chips have no cash value.
 
 Run the demo (requires two terminals):
 
@@ -254,7 +260,7 @@ pnpm poker:serve
 
 Jev is the default opponent mode when configured. Set `TYPESAFE_API_KEY` in the native server's untracked environment and optionally set `JEV_MODEL` (default `jev-latest`). The browser only learns availability, the configured model name, and metadata from actual model answers; it never receives the API key. Each upstream request contains only the acting opponent's two hole cards plus public cards, betting/stack state, position, personality, public action history, and legal options. It never contains the deck, future cards, human hole cards, or another opponent's hole cards. With no key or on a request failure, the table clearly falls back once to local rules without retrying the paid request. The **Local** selector always works.
 
-Open http://localhost:8090. Run the focused native engine suite with `pnpm poker:test:unit`.
+Open http://localhost:8090. Run the engine, Jev and protocol suites with `pnpm poker:test:unit`.
 
 ### Todo multiplayer demo
 
@@ -307,7 +313,7 @@ http://localhost:8898
 | `poker:dune:watch` | Dune build watch for poker |
 | `poker:serve` | Run the poker server after a build |
 | `poker:watch` | Run poker server, restart on .build_stamp changes |
-| `poker:test:unit` | Run native Alcotest poker engine tests |
+| `poker:test:unit` | Run native poker engine, Jev and protocol tests |
 | `todo-mp:schema:generate` | Generate todo-multiplayer realtime SQL artifacts |
 | `todo-mp:db:init` | Apply todo-multiplayer schema and generated realtime triggers |
 | `todo-mp:dune:watch` | Dune build watch for todo-multiplayer |
@@ -358,7 +364,7 @@ The poker demo uses:
 
 ## Demo behavior
 
-- the poker server renders only the deterministic lobby; explicit browser actions deal and play complete local hands with side pots, split-pot settlement, busted seats, and table restart
+- the server renders the lobby and runs each game in memory; seats are tied to sockets, so closing a table or restarting the process ends that game
 - inventory is rendered on the server and hydrated in the browser
 - inventory realtime updates come from PostgreSQL notifications over websockets
 - sold-out equipment shows a disabled “Out of stock” button on the listing and item pages; restocking re-enables Add to cart through realtime updates

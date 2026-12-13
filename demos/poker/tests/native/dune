@@ -35,3 +35,11 @@
 (alias
  (name poker-engine-tests)
  (deps poker_engine_test.exe jev_decision_test.exe poker_protocol_test.exe))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (run %{exe:poker_engine_test.exe})
+   (run %{exe:jev_decision_test.exe})
+   (run %{exe:poker_protocol_test.exe}))))

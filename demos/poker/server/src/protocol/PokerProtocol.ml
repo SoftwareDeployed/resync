@@ -6,6 +6,9 @@ let max_intent_bytes = 4096
 type opponent_mode = Jev | Local
 
 type intent =
+  | Host
+  | Join of string
+  | Leave
   | Deal
   | Restart
   | Set_mode of opponent_mode
@@ -78,7 +81,9 @@ let native_snapshot game = Yojson.Safe.to_string (game_json ~public:false game)
 let envelope kind fields = `Assoc (("version", `Int protocol_version) :: ("type", `String kind) :: fields)
 let message json = Yojson.Safe.to_string json
 
-let state_message game = message (envelope "state" [ ("game", public_game_json game) ])
+let state_message ?room game =
+  let fields = [ ("game", public_game_json game) ] in
+  message (envelope "state" (match room with None -> fields | Some data -> ("room", data) :: fields))
 
 let mode_name = function Jev -> "jev" | Local -> "local"
 
@@ -245,6 +250,14 @@ let parse_intent body =
            | Ok _ ->
                (match string_field "type" fields with
                 | Error error -> Error error
+                | Ok "host" when exact_fields [ "version"; "type" ] fields -> Ok Host
+                | Ok "leave" when exact_fields [ "version"; "type" ] fields -> Ok Leave
+                | Ok "join" when exact_fields [ "version"; "type"; "code" ] fields ->
+                    (match string_field "code" fields with
+                     | Ok code when String.length code = 24 &&
+                         String.for_all (function 'A'..'Z' | 'a'..'z' | '0'..'9' | '-' | '_' -> true | _ -> false) code ->
+                         Ok (Join code)
+                     | _ -> invalid "invalid table link")
                 | Ok "deal" ->
                     if exact_fields [ "version"; "type" ] fields then Ok Deal else invalid "deal has unknown fields"
                 | Ok "restart" ->

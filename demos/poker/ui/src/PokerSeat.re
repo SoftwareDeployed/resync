@@ -1,6 +1,13 @@
 open PokerTypes;
 
-let initials = name => String.sub(name, 0, min(1, String.length(name)));
+let initials = name => {
+  let prefix = "Player ";
+  let start = String.length(prefix);
+  let length = String.length(name);
+  length > start && String.sub(name, 0, start) == prefix
+    ? String.sub(name, start, length - start)
+    : String.sub(name, 0, min(1, length));
+};
 
 [@react.component]
 let make = (~game: game, ~index: int) => {
@@ -26,6 +33,9 @@ let make = (~game: game, ~index: int) => {
     ++ (active ? ", active turn" : "")
     ++ (player.busted ? ", busted" : "");
 
+  /* Keep all six anchors in the DOM so the dealing animation can skip
+     empty seats without changing the button's clockwise index. */
+  player.name == "" ? <div className=classes ariaHidden={true} /> :
   <div className=classes role="group" ariaLabel=label>
     <div className="avatar" ariaHidden={true}>
       <span> {React.string(initials(player.name))} </span>
@@ -39,7 +49,7 @@ let make = (~game: game, ~index: int) => {
     {game.handNumber > 0 && game.bigBlind == index && !player.busted
        ? <span className="blind-badge blind-badge-bb"> {React.string("BB")} </span>
        : React.null}
-    <div className="seat-cards">
+    <div className="seat-cards" ariaHidden={player.folded}>
       {hasCards
          ? Array.init(Array.length(player.holeCards), cardIndex =>
              <PokerCard

@@ -194,22 +194,49 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
               else Lwt.return_unit)
         end
       in
-      let handle_intent = function
-        | PokerProtocol.Deal ->
+      (* Private tables share the native engine, never the solo driver,
+         opponent scheduler or Jev requests. A socket owns exactly one seat. *)
+      let membership = ref None in
+      let leave () =
+        Option.iter PokerRoom.leave !membership;
+        membership := None
+      in
+      let enter open_room =
+        if (!game).handNumber <> 0 then send_error "Return to the lobby before changing tables."
+        else
+          match open_room () with
+          | Error message -> send_error message
+          | Ok member -> invalidate_work (); membership := Some member
+      in
+      let handle_intent intent =
+        match !membership, intent with
+        | Some _, PokerProtocol.Leave ->
+            leave ();
+            send_status ();
+            enqueue (PokerProtocol.state_message !game)
+        | Some member, intent ->
+            (match PokerRoom.handle member intent with
+             | Ok () -> ()
+             | Error message -> send_error message)
+        | None, PokerProtocol.Host ->
+            enter (fun () -> PokerRoom.host ~code:(Dream.to_base64url (Dream.random 18)) ~send:enqueue)
+        | None, PokerProtocol.Join code -> enter (fun () -> PokerRoom.join ~code ~send:enqueue)
+        | None, PokerProtocol.Leave -> send_error "You are not at a private table."
+        | None, PokerProtocol.Deal ->
             (match PokerEngine.startHand !game with
              | Ok next -> commit next
              | Error message -> send_error message)
-        | PokerProtocol.Restart ->
+        | None, PokerProtocol.Restart ->
             let next = PokerEngine.restart ~seed:((!game).rngSeed + 97) () in
             commit next
-        | PokerProtocol.Set_mode mode ->
+        | None, PokerProtocol.Set_mode mode ->
             if mode <> !opponent_mode then begin
               opponent_mode := mode;
               invalidate_work ();
               send_status ();
               drive ()
             end
-        | PokerProtocol.Act action ->
+        | None, PokerProtocol.Act action ->
             (match PokerEngine.applyAction !game PokerEngine.humanIndex action with
              | Ok next -> commit next
              | Error message -> send_error message)
@@ -221,10 +248,7 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
             (fun _exn -> Lwt.return_none)
         in
         match incoming with
-        | None ->
-            closed := true;
-            invalidate_work ();
-            Lwt.return_unit
+        | None -> Lwt.return_unit
         | Some body ->
             (match PokerProtocol.parse_intent body with
              | Ok intent -> handle_intent intent
@@ -240,4 +264,8 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
       in
       let* () = send_text (PokerProtocol.state_message !game) in
       drive ();
-      receive_loop ())
+      Lwt.finalize receive_loop (fun () ->
+          closed := true;
+          invalidate_work ();
+          leave ();
+          Lwt.return_unit))
