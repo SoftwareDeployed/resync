@@ -197,8 +197,20 @@ main { width: min(1480px, calc(100% - 48px)); margin: 0 auto; }
 .dealer-button { right: -7px; bottom: -3px; width: 23px; height: 23px; border: 2px solid #aeb8ad; background: #f2f1e9; color: #1b251e; }
 .blind-badge { left: -11px; bottom: 1px; min-width: 24px; height: 18px; padding: 0 4px; border: 1px solid #8a764b; border-radius: 9px; background: #332c1d; color: #f2c66d; }
 .blind-badge-bb { bottom: 23px; }
-.seat-bet { position: absolute; left: calc(100% + 7px); top: 50%; transform: translateY(-50%); white-space: nowrap; color: #f2c66d; font-size: 9px; font-weight: 700; }
-.seat-4 .seat-bet, .seat-5 .seat-bet { left: auto; right: calc(100% + 7px); }
+.seat-bet { position: absolute; left: calc(100% + 7px); top: 50%; transform: translateY(-50%); display: flex; align-items: center; gap: 6px; white-space: nowrap; color: #f2c66d; font-size: 9px; font-weight: 700; }
+.seat-bet-amount { font-variant-numeric: tabular-nums; }
+.chip-stack { position: relative; flex: 0 0 42px; width: 42px; height: 28px; }
+.chip-stack-blue { color: #5b8fd9; }
+.chip-stack-green { color: #45a56b; }
+.chip-stack-gold { color: #d5b566; }
+.chip-stack-orange { color: #d77b42; }
+.chip-stack-red { color: #bd4b4b; }
+.poker-chip { position: absolute; left: 0; bottom: 0; width: 26px; height: 26px; filter: drop-shadow(0 2px 2px rgba(0,0,0,.35)); }
+.poker-chip:nth-child(2) { left: 4px; bottom: 2px; }
+.poker-chip:nth-child(3) { left: 8px; bottom: 0; }
+.poker-chip:nth-child(4) { left: 12px; bottom: 2px; }
+.poker-chip:nth-child(5) { left: 16px; bottom: 0; }
+.seat-4 .seat-bet, .seat-5 .seat-bet { left: auto; right: calc(100% + 7px); flex-direction: row-reverse; }
 
 .status-bar { min-height: 45px; display: flex; align-items: center; justify-content: center; gap: 9px; margin: 5px 0 12px; padding: 10px 16px; color: #c6d2c9; font-size: 13px; text-align: center; }
 .status-pip { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: #64756a; }
