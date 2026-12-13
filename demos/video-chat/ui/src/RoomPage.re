@@ -301,11 +301,17 @@ module View = {
         };
 
       let messagesContainerRef = React.useRef(None);
+      /* Navigation precedes the room subscription. Never show the old
+         transcript, or send into it, while the new room is joining. */
+      let inRoom =
+        store.state.is_joined
+        && VideoChatStore.currentRoomMatches(store.state, roomIdValue);
+      let messages = inRoom ? store.state.messages : [||];
 
       let (chatText, setChatText) = React.useState(() => "");
 
       let handleSendMessage = () => {
-        if (chatText != "") {
+        if (inRoom && chatText != "") {
           switch (VideoChatStore.sendMessagePayload(store, chatText)) {
           | Some(payload) =>
             let _ = sendMessageFn(payload);
@@ -321,7 +327,7 @@ module View = {
           scrollToBottom(messagesContainerRef.current);
           None;
         },
-        [|Array.length(store.state.messages)|],
+        [|Array.length(messages)|],
       );
 
       <div id="room-page" className="min-h-screen bg-gray-900 p-4">
@@ -442,6 +448,7 @@ module View = {
                 {React.string("Chat")}
               </h2>
               <div
+                id="chat-messages"
                 ref={ReactDOM.Ref.callbackDomRef(elem => {
                   messagesContainerRef.current = (
                     switch (Js.Nullable.toOption(elem)) {
@@ -451,7 +458,7 @@ module View = {
                   )
                 })}
                 className="flex-1 overflow-y-auto rounded-lg bg-gray-900 p-2">
-                {store.state.messages
+                {messages
                  ->Js.Array.map(
                      ~f=(msg: Model.ChatMessage.t) =>
                        <div key={msg.id} className="mb-2">
@@ -483,6 +490,7 @@ module View = {
                 />
                 <button
                   id="chat-send"
+                  disabled={!inRoom || chatText == ""}
                   onClick={_ => handleSendMessage()}
                   className="rounded-lg bg-blue-600 px-4 py-2 text-white hover:bg-blue-700">
                   {React.string("Send")}

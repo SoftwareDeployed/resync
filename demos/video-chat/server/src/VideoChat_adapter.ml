@@ -108,21 +108,24 @@ let get_room_messages t ~room_id =
   | Some room -> room.messages
   | None -> [||]
 
-let add_message t ~room_id ~sender_id ~text =
+let add_message t ~room_id ~id ~sender_id ~text =
   match Hashtbl.find_opt t.rooms room_id with
   | Some room ->
     (match Hashtbl.find_opt t.peer_rooms sender_id with
     | Some peer_room_id when peer_room_id = room_id ->
-      let id = Printf.sprintf "msg_%f" (Unix.gettimeofday ()) in
-      let sent_at = Unix.gettimeofday () in
-      let msg = { id; sender_id; text; sent_at } in
-      let messages = Array.append room.messages [|msg|] in
-      let messages =
-        if Array.length messages > 100 then
-          Array.sub messages (Array.length messages - 100) 100
-        else messages
-      in
-      Hashtbl.replace t.rooms room_id { messages };
-      Some msg
+      (* A replay can have a new mutation ID, but not a new message ID. *)
+      (match Array.find_opt (fun msg -> msg.id = id) room.messages with
+      | Some msg when msg.sender_id = sender_id && msg.text = text -> Some msg
+      | Some _ -> None
+      | None ->
+        let msg = { id; sender_id; text; sent_at = Unix.gettimeofday () } in
+        let messages = Array.append room.messages [|msg|] in
+        let messages =
+          if Array.length messages > 100 then
+            Array.sub messages (Array.length messages - 100) 100
+          else messages
+        in
+        Hashtbl.replace t.rooms room_id { messages };
+        Some msg)
     | _ -> None)
   | None -> None

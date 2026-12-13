@@ -106,12 +106,9 @@ let wrap_message ~channel msg =
         ] |> Yojson.Basic.to_string)
   | _ -> msg
 
-let broadcast_to_peers broadcast_fn peers except_id msg =
+let broadcast_to_peers broadcast_fn peers msg =
   Lwt_list.iter_s (fun peer_id ->
-    if peer_id <> except_id then
-      broadcast_fn peer_id (fun ~channel _ -> wrap_message ~channel msg)
-    else
-      Lwt.return_unit
+    broadcast_fn peer_id (fun ~channel _ -> wrap_message ~channel msg)
   ) peers
 
 let broadcast_fns : (string, (string -> (channel:string -> string -> string) -> unit Lwt.t)) Hashtbl.t = Hashtbl.create 16
@@ -124,7 +121,8 @@ let handle_mutation broadcast_fn _request ~action_id ~mutation_name:_ action =
     | Some payload ->
       (match (get_string "room_id" payload, get_string "peer_id" payload) with
       | Some room_id, Some peer_id ->
-        let existing_peers = VideoChat_adapter.get_peers adapter ~room_id in
+        let existing_peers = VideoChat_adapter.get_peers adapter ~room_id
+          |> List.filter (fun id -> id <> peer_id) in
         if List.length existing_peers >= 2 then
           Lwt.return (Ack (Error "Room is full (max 2 peers)"))
         else begin
@@ -132,7 +130,7 @@ let handle_mutation broadcast_fn _request ~action_id ~mutation_name:_ action =
           VideoChat_adapter.add_peer adapter ~room_id ~peer_id;
           let join_msg = patch_json "peer_joined"
             (`Assoc [("room_id", `String room_id); ("peer_id", `String peer_id); ("joined_at", `Float (Unix.gettimeofday ()))]) in
-          let* () = broadcast_to_peers broadcast_fn existing_peers peer_id join_msg in
+          let* () = broadcast_to_peers broadcast_fn existing_peers join_msg in
           let all_peers = peer_id :: existing_peers in
           let* () = Lwt_list.iter_s (fun existing_peer_id ->
             let peer_info_msg = patch_json "peer_joined"
@@ -147,36 +145,25 @@ let handle_mutation broadcast_fn _request ~action_id ~mutation_name:_ action =
     (match assoc "payload" action with
     | Some payload ->
       (match (get_string "room_id" payload, get_string "peer_id" payload) with
-      | Some room_id, Some peer_id ->
+      | Some room_id, Some peer_id when VideoChat_adapter.get_room adapter ~peer_id = Some room_id ->
+        (* Include the departing peer so it can clear its confirmed state. *)
+        let peers = VideoChat_adapter.get_peers adapter ~room_id in
         VideoChat_adapter.remove_peer adapter ~room_id ~peer_id;
-        let peers = VideoChat_adapter.get_peers adapter ~room_id in
         let left_msg = patch_json "peer_left"
-        (`Assoc [("room_id", `String room_id); ("peer_id", `String peer_id)]) in
-        let* () = broadcast_to_peers broadcast_fn peers "" left_msg in
+          (`Assoc [("room_id", `String room_id); ("peer_id", `String peer_id)]) in
+        let* () = broadcast_to_peers broadcast_fn peers left_msg in
         Lwt.return (Ack (Ok ()))
       | _ -> Lwt.return (Ack (Ok ())))
     | None -> Lwt.return (Ack (Ok ())))
-  | Some "toggle_video" ->
+  | Some ("toggle_video" | "toggle_audio" as kind) ->
     (match assoc "payload" action with
     | Some payload ->
       (match (get_string "room_id" payload, get_string "peer_id" payload, get_bool "enabled" payload) with
-      | Some room_id, Some peer_id, Some enabled ->
-        let msg = patch_json "toggle_video"
+      | Some room_id, Some peer_id, Some enabled when VideoChat_adapter.get_room adapter ~peer_id = Some room_id ->
+        let msg = patch_json kind
           (`Assoc [("room_id", `String room_id); ("peer_id", `String peer_id); ("enabled", `Bool enabled)]) in
         let peers = VideoChat_adapter.get_peers adapter ~room_id in
-        let* () = broadcast_to_peers broadcast_fn peers peer_id msg in
-        Lwt.return (Ack (Ok ()))
-      | _ -> Lwt.return (Ack (Ok ())))
-    | None -> Lwt.return (Ack (Ok ())))
-  | Some "toggle_audio" ->
-    (match assoc "payload" action with
-    | Some payload ->
-      (match (get_string "room_id" payload, get_string "peer_id" payload, get_bool "enabled" payload) with
-      | Some room_id, Some peer_id, Some enabled ->
-        let msg = patch_json "toggle_audio"
-          (`Assoc [("room_id", `String room_id); ("peer_id", `String peer_id); ("enabled", `Bool enabled)]) in
-        let peers = VideoChat_adapter.get_peers adapter ~room_id in
-        let* () = broadcast_to_peers broadcast_fn peers peer_id msg in
+        let* () = broadcast_to_peers broadcast_fn peers msg in
         Lwt.return (Ack (Ok ()))
       | _ -> Lwt.return (Ack (Ok ())))
     | None -> Lwt.return (Ack (Ok ())))
@@ -187,12 +174,18 @@ let handle_mutation broadcast_fn _request ~action_id ~mutation_name:_ action =
       | Some room_id, Some peer_id, Some text ->
         (match VideoChat_adapter.get_room adapter ~peer_id with
         | Some peer_room_id when peer_room_id = room_id ->
-          (match VideoChat_adapter.add_message adapter ~room_id ~sender_id:peer_id ~text with
+          (* Older clients did not include a message_id. *)
+          let id = match get_string "message_id" payload with
+            | Some id when String.length id = 36 -> id
+            | _ -> action_id
+          in
+          (match VideoChat_adapter.add_message adapter ~room_id ~id ~sender_id:peer_id ~text with
           | Some msg ->
             let chat_patch = `Assoc [
               ("type", `String "patch");
               ("table", `String "chat_messages");
               ("action", `String "INSERT");
+              ("room_id", `String room_id);
               ("data", `Assoc [
                 ("id", `String msg.id);
                 ("sender_id", `String msg.sender_id);
@@ -201,7 +194,9 @@ let handle_mutation broadcast_fn _request ~action_id ~mutation_name:_ action =
               ]);
             ] |> Yojson.Basic.to_string in
             let peers = VideoChat_adapter.get_peers adapter ~room_id in
-            let* () = broadcast_to_peers broadcast_fn peers peer_id chat_patch in
+            (* An ack only retires the pending action. Both stores need the
+               same confirmed insert before they replay pending actions. *)
+            let* () = broadcast_to_peers broadcast_fn peers chat_patch in
             Lwt.return (Ack (Ok ()))
           | None -> Lwt.return (Ack (Error "Failed to add message")))
         | _ -> Lwt.return (Ack (Error "Peer not in room")))
@@ -260,7 +255,7 @@ let handle_disconnect broadcast_fn channel =
       let left_msg = patch_json "peer_left"
         (`Assoc [("room_id", `String room_id); ("peer_id", `String channel)]) in
       Printf.eprintf "[handle_disconnect] calling broadcast_to_peers\n%!";
-      let* () = broadcast_to_peers broadcast_fn peers "" left_msg in
+      let* () = broadcast_to_peers broadcast_fn peers left_msg in
       Printf.eprintf "[handle_disconnect] broadcast_to_peers completed\n%!";
       Lwt.return_unit
     end else
@@ -298,7 +293,10 @@ let () =
        (* Dream responses are one-shot streams: build a fresh shell per
           request, never share a response object across requests. *)
        let shell_body =
-         "<!DOCTYPE html><html><head><meta charset='UTF-8'><title>Video Chat</title><link rel='stylesheet' href='/style.css'></head><body><div id='root'></div><script type='module' src='/app.js'></script></body></html>"
+         Printf.sprintf
+           "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Video Chat</title><link rel='stylesheet' href='%s'></head><body><div id='root'></div><script type='text/plain' id='resync-mount'>%s</script><script type='module' src='%s'></script></body></html>"
+           (UniversalRouter.publicPath "/style.css") (UniversalRouter.mountPath ())
+           (UniversalRouter.publicPath "/app.js")
        in
        let html_shell _request = Dream.html shell_body in
        Server_builder.ui_routes ~doc_root

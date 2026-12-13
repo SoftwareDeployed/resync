@@ -13,3 +13,15 @@
  (module_systems (esm "mjs"))
  (promote (until-clean) (into ./generated))
  (libraries video_chat_browser_test))
+
+; Playwright loads a classic script before the application. Bundle the same
+; ReasonML mock instead of maintaining another implementation in a string.
+(rule
+ (alias video-chat-browser-tests)
+ (target media-capture.js)
+ (mode (promote (until-clean) (into ./generated)))
+ (deps
+  (:mock dist/demos/video-chat/tests/browser/MediaCaptureMock.mjs))
+ (action
+  (run pnpm --config.verify-deps-before-run=false exec esbuild %{mock}
+   --bundle --platform=browser --format=iife --outfile=%{target})))
