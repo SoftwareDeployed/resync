@@ -97,17 +97,23 @@ let origin_validation () =
 let private_room_intents () =
   let parse text = PokerProtocol.parse_intent text in
   let check = Alcotest.check Alcotest.bool in
+  check "time" true (parse {|{"version":1,"type":"time","turn":4}|} = Ok (PokerProtocol.Time 4));
+  check "resume" true (parse {|{"version":1,"type":"resume"}|} = Ok PokerProtocol.Resume);
   check "host" true (parse {|{"version":1,"type":"host"}|} = Ok PokerProtocol.Host);
   check "leave" true (parse {|{"version":1,"type":"leave"}|} = Ok PokerProtocol.Leave);
   check "join" true
     (parse {|{"version":1,"type":"join","code":"abcdefghijklmnopqrstuv_-"}|}
      = Ok (PokerProtocol.Join "abcdefghijklmnopqrstuv_-"));
   Array.iter (fun text -> check "reject forged seat or invalid link" true (Result.is_error (parse text)))
-    [| {|{"version":1,"type":"host","seat":3}|};
+    [| {|{"version":1,"type":"time","turn":4,"amount":30000}|};
+       {|{"version":1,"type":"resume","seat":3}|};
+       {|{"version":1,"type":"host","seat":3}|};
        {|{"version":1,"type":"join","code":"abcdefghijklmnopqrstuv_-","seat":0}|};
        {|{"version":1,"type":"join","code":"../abcdefghijklmnopqrstu"}|};
        {|{"version":1,"type":"join","code":"too-short"}|};
        {|{"version":1,"type":"action","seat":3,"action":{"kind":"call"}}|} |]
+
+let test_clock () = PokerClock.create (fun () -> 0)
 
 let heads_up_privacy () =
   let first = ref `Null and other = ref `Null in
@@ -115,14 +121,14 @@ let heads_up_privacy () =
   let code = String.make 24 'a' in
   let timers = Queue.create () in
   let after_hand callback = Queue.add callback timers in
-  let host = get_ok (PokerRoom.host ~after_hand ~code ~send:(receive first)) in
+  let host = get_ok (PokerRoom.host ~clock:(test_clock ()) ~after_hand ~code ~send:(receive first)) in
   let rejected label result = Alcotest.check Alcotest.bool label true (Result.is_error result) in
   rejected "no phantom opponents" (PokerRoom.handle host Deal);
-  let guest = get_ok (PokerRoom.join ~code ~send:(receive other)) in
+  let guest = get_ok (PokerRoom.join ~clock:(test_clock ()) ~code ~send:(receive other)) in
   rejected "guests cannot deal" (PokerRoom.handle guest Deal);
   rejected "no Jev at a private table" (PokerRoom.handle host (Set_mode Jev));
   get_ok (PokerRoom.handle host Deal);
-  rejected "no late seats" (PokerRoom.join ~code ~send:ignore);
+  rejected "no late seats" (PokerRoom.join ~clock:(test_clock ()) ~code ~send:ignore);
   rejected "no mid-hand reset" (PokerRoom.handle host Restart);
   rejected "out of turn" (PokerRoom.handle guest (Act Fold));
   let open Yojson.Safe.Util in
@@ -167,15 +173,15 @@ let heads_up_privacy () =
   Queue.take timers ();
   check "remaining host can invite again" 0 (field "handNumber" first |> to_int);
   PokerRoom.leave host;
-  rejected "empty room expires" (PokerRoom.join ~code ~send:ignore)
+  rejected "empty room expires" (PokerRoom.join ~clock:(test_clock ()) ~code ~send:ignore)
 
 let full_table_and_disconnect () =
   let code = String.make 24 'b' in
   let timers = Queue.create () in
   let after_hand callback = Queue.add callback timers in
-  let host = get_ok (PokerRoom.host ~after_hand ~code ~send:ignore) in
-  let guests = Array.init 5 (fun _ -> get_ok (PokerRoom.join ~code ~send:ignore)) in
-  Alcotest.check Alcotest.bool "no seventh player" true (Result.is_error (PokerRoom.join ~code ~send:ignore));
+  let host = get_ok (PokerRoom.host ~clock:(test_clock ()) ~after_hand ~code ~send:ignore) in
+  let guests = Array.init 5 (fun _ -> get_ok (PokerRoom.join ~clock:(test_clock ()) ~code ~send:ignore)) in
+  Alcotest.check Alcotest.bool "no seventh player" true (Result.is_error (PokerRoom.join ~clock:(test_clock ()) ~code ~send:ignore));
   get_ok (PokerRoom.handle host Deal);
   let t = host.table in
   let check = Alcotest.check Alcotest.int in
@@ -197,6 +203,121 @@ let full_table_and_disconnect () =
   check "vacated hands removed" 0 (Array.length t.game.players.(0).holeCards);
   Array.iteri (fun i guest -> if i > 0 then PokerRoom.leave guest) guests
 
+let clock_bank () =
+  let now = ref 0 in
+  let c = PokerClock.create (fun () -> !now) in
+  let check = Alcotest.check Alcotest.bool in
+  let amount = Alcotest.check Alcotest.int in
+  let start () = PokerClock.observe c ~playing:true ~acting:true in
+  let finish () = PokerClock.finish_turn c in
+  let extend n = PokerClock.extend c n in
+  start ();
+  check "30 seconds at the start" true (PokerClock.due c = `Wait 30000);
+  now := 19999;
+  check "too early" false (extend 1);
+  now := 20000;
+  check "one grant" true (extend 1);
+  check "no double tap" false (extend 1);
+  now := 26000;
+  finish ();
+  amount "unused time stays banked" 30000 c.bank;
+  start ();
+  now := 46000;
+  check "old turn request" false (extend 1);
+  check "new turn" true (extend 2);
+  now := 59000;
+  finish ();
+  amount "only overrun charged" 27000 c.bank;
+  start ();
+  List.iter (fun ms -> now := ms; check "can use remaining time" true (extend 3))
+    [79000; 89000; 99000];
+  now := 110000;
+  check "balance limits grant" false (extend 3);
+  check "only six seconds left" true (PokerClock.due c = `Wait 6000);
+  now := 116000;
+  check "late" false (extend 3);
+  check "must fold" true (PokerClock.due c = `Fold);
+  finish ();
+  amount "bank exhausted" 0 c.bank;
+  now := 190999;
+  PokerClock.accrue c !now;
+  amount "cooldown plus one refill interval" 0 c.bank;
+  now := 191000;
+  PokerClock.accrue c !now;
+  amount "one second restored" 1000 c.bank;
+  PokerClock.observe c ~playing:false ~acting:false;
+  now := 300000;
+  start ();
+  amount "no refill outside active play" 1000 c.bank;
+  finish ();
+  now := 599999;
+  check "passive updates do not renew lease" true (PokerClock.due c = `Wait 1);
+  now := 600000;
+  check "ten minute idle deadline" true (PokerClock.due c = `Disconnect);
+  let lobby = PokerClock.create (fun () -> !now) in
+  now := 610000;
+  PokerClock.activity lobby;
+  now := 1200000;
+  check "player activity renews lease" true (PokerClock.due lobby = `Wait 10000);
+  now := 1210000;
+  check "idle lobby expires too" true (PokerClock.due lobby = `Disconnect)
+
+let timeouts () =
+  let now = ref 0 and timers = Queue.create () in
+  let after_hand f = Queue.add f timers in
+  let clock () = PokerClock.create (fun () -> !now) in
+  let a = clock () and b = clock () in
+  let first = ref `Null and other = ref `Null in
+  let receive latest data = latest := Yojson.Safe.from_string data in
+  let code = String.make 24 'z' in
+  let host = get_ok (PokerRoom.host ~clock:a ~after_hand ~code ~send:(receive first)) in
+  let guest = get_ok (PokerRoom.join ~clock:b ~code ~send:(receive other)) in
+  let open Yojson.Safe.Util in
+  let check = Alcotest.check Alcotest.bool in
+  let int = Alcotest.check Alcotest.int in
+  let field json key = member key (member "clock" !json) in
+  let act member action = get_ok (PokerRoom.handle member action) in
+  act host Deal;
+  int "private turn number" 1 (field first "turn" |> to_int);
+  int "opponents see countdown" 30000 (field other "remainingMs" |> to_int);
+  check "no opponent bank or alert token" true
+    (field other "bankMs" = `Null && field other "turn" = `Null);
+  now := 23000;
+  check "cannot extend another player's turn" true (Result.is_error (PokerRoom.handle guest (Time 1)));
+  act host (Time 1);
+  int "observer follows extension" 17000 (field other "remainingMs" |> to_int);
+  now := 40000;
+  get_ok (PokerRoom.timeout host);
+  check "fold on expiry" true (host.table.game.handOver && host.table.game.players.(0).folded);
+  int "charge only extension" 20000 a.bank;
+  check "owner marked away" true (member "sittingOut" !first = `List [`Int 0]);
+  check "observer gets relative seat" true (member "sittingOut" !other = `List [`Int 3]);
+  Queue.take timers ();
+  int "next hand still starts" 2 host.table.game.handNumber;
+  act guest (Act Call);
+  check "instant fold instead of waiting" true
+    (host.table.game.handOver && host.table.game.players.(0).folded && a.turn = None);
+  act host Resume;
+  check "return does not un-fold" true (not a.sitting_out && host.table.game.players.(0).folded);
+  Queue.take timers ();
+  check "return gets a real turn" true (Option.is_some a.turn);
+  int "same bank across hands" 20000 a.bank;
+  now := 70000;
+  get_ok (PokerRoom.timeout host);
+  Queue.take timers ();
+  now := 100000;
+  get_ok (PokerRoom.timeout guest);
+  check "nobody playing stops auto-deals" true (Queue.is_empty timers && not (PokerRoom.can_deal host.table));
+  int "no passive lease renewal" 600000 a.idle_at;
+  act guest Resume;
+  int "only one pending deal on return" 1 (Queue.length timers);
+  act host Resume;
+  int "second return does not schedule duplicates" 1 (Queue.length timers);
+  Queue.take timers ();
+  int "resumed table" 5 host.table.game.handNumber;
+  PokerRoom.leave host;
+  PokerRoom.leave guest
+
 let () =
   Alcotest.run "poker stream protocol"
     [ ("privacy", [
@@ -205,6 +326,10 @@ let () =
         Alcotest.test_case "native snapshot remains private and exact" `Quick native_snapshot_is_complete;
       ]);
       ("intents", [Alcotest.test_case "parses versioned action intents" `Quick parses_versioned_action_intents]);
+      ("clock", [
+        Alcotest.test_case "turn grants, refill and idle lease" `Quick clock_bank;
+        Alcotest.test_case "observer clocks, auto-fold and return" `Quick timeouts;
+      ]);
       ("friends", [
         Alcotest.test_case "strict room intents" `Quick private_room_intents;
         Alcotest.test_case "private hands, heads-up betting and expiry" `Quick heads_up_privacy;

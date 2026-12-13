@@ -24,6 +24,9 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
         ref (match configured_key () with Some _ -> PokerProtocol.Jev | None -> PokerProtocol.Local)
       in
       let closed = ref false in
+      let clock = PokerClock.create (fun () ->
+          Int64.to_int (Int64.div (Mtime_clock.elapsed_ns ()) 1_000_000L)) in
+      let changed = Lwt_condition.create () in
       let decision_in_flight = ref false in
       let next_hand_in_flight = ref false in
       let epoch = ref 0 in
@@ -41,7 +44,15 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
           send_tail := operation;
           operation
       in
-      let enqueue text = Lwt.ignore_result (send_text text) in
+      let enqueue text =
+        Lwt.ignore_result (send_text text);
+        Lwt_condition.signal changed ()
+      in
+      let solo_state () =
+        PokerProtocol.observe_turn clock !game PokerEngine.humanIndex;
+        PokerProtocol.state_message ~clock
+          ~sitting_out:(if clock.sitting_out then [0] else []) !game
+      in
       let send_error message = enqueue (PokerProtocol.error_message message) in
       let send_status () =
         enqueue
@@ -56,7 +67,7 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
         next_hand_in_flight := false
       in
       let rec drive () =
-        if (not !closed) && not !decision_in_flight then
+        if not !closed && not clock.sitting_out && not !decision_in_flight then
           let current = !game in
           if current.handOver then schedule_next_hand ()
           else
@@ -69,7 +80,7 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
       and commit next =
         invalidate_work ();
         game := next;
-        enqueue (PokerProtocol.state_message next);
+        enqueue (solo_state ());
         drive ()
       and schedule_local ?(fallback_reason = "") ~delay () =
         let before = !game in
@@ -168,7 +179,7 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
                                            enqueue
                                              (PokerProtocol.jev_decision_message
                                                 ~seat:index ~hand_number ~street ~action_label decision);
-                                           enqueue (PokerProtocol.state_message next);
+                                           enqueue (solo_state ());
                                            drive ();
                                            Lwt.return_unit)))
                       else Lwt.return_unit)
@@ -209,44 +220,77 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
         membership := None
       in
       let enter open_room =
-        if (!game).handNumber <> 0 then send_error "Return to the lobby before changing tables."
-        else
-          match open_room () with
-          | Error message -> send_error message
-          | Ok member -> invalidate_work (); membership := Some member
+        if (!game).handNumber <> 0 then Error "Return to the lobby before changing tables."
+        else Result.map (fun member ->
+            invalidate_work ();
+            membership := Some member) (open_room ())
+      in
+      let solo_action action =
+        Result.map (fun next ->
+            PokerClock.finish_turn clock;
+            commit next)
+          (PokerEngine.applyAction !game PokerEngine.humanIndex action)
       in
       let handle_intent intent =
         match !membership, intent with
         | Some _, PokerProtocol.Leave ->
             leave ();
             send_status ();
-            enqueue (PokerProtocol.state_message !game)
-        | Some member, intent ->
-            (match PokerRoom.handle member intent with
-             | Ok () -> ()
-             | Error message -> send_error message)
+            enqueue (solo_state ());
+            Ok ()
+        | Some member, intent -> PokerRoom.handle member intent
         | None, PokerProtocol.Host ->
-            enter (fun () -> PokerRoom.host ~after_hand ~code:(Dream.to_base64url (Dream.random 18)) ~send:enqueue)
-        | None, PokerProtocol.Join code -> enter (fun () -> PokerRoom.join ~code ~send:enqueue)
-        | None, PokerProtocol.Leave -> send_error "You are not at a private table."
-        | None, PokerProtocol.Deal ->
-            (match PokerEngine.startHand !game with
-             | Ok next -> commit next
-             | Error message -> send_error message)
+            enter (fun () -> PokerRoom.host ~clock ~after_hand
+              ~code:(Dream.to_base64url (Dream.random 18)) ~send:enqueue)
+        | None, PokerProtocol.Join code ->
+            enter (fun () -> PokerRoom.join ~clock ~code ~send:enqueue)
+        | None, PokerProtocol.Leave -> Error "You are not at a private table."
+        | None, PokerProtocol.Resume when clock.sitting_out ->
+            clock.sitting_out <- false;
+            enqueue (solo_state ());
+            drive ();
+            Ok ()
+        | None, PokerProtocol.Resume -> Error "You are already playing."
+        | None, PokerProtocol.Time id ->
+            if PokerClock.extend clock id then begin
+              enqueue (PokerProtocol.clock_message ~owner:true clock);
+              Ok ()
+            end else Error "Extra time is not available."
         | None, PokerProtocol.Restart ->
-            let next = PokerEngine.restart ~seed:((!game).rngSeed + 97) () in
-            commit next
+            clock.sitting_out <- false;
+            commit (PokerEngine.restart ~seed:((!game).rngSeed + 97) ());
+            Ok ()
+        | None, _ when clock.sitting_out -> Error "Return to the table first."
+        | None, PokerProtocol.Deal -> Result.map commit (PokerEngine.startHand !game)
         | None, PokerProtocol.Set_mode mode ->
             if mode <> !opponent_mode then begin
               opponent_mode := mode;
               invalidate_work ();
               send_status ();
               drive ()
-            end
-        | None, PokerProtocol.Act action ->
-            (match PokerEngine.applyAction !game PokerEngine.humanIndex action with
-             | Ok next -> commit next
-             | Error message -> send_error message)
+            end;
+            Ok ()
+        | None, PokerProtocol.Act action -> solo_action action
+      in
+      let expire_turn () =
+        match !membership with
+        | Some member -> PokerRoom.timeout member
+        | None ->
+            clock.sitting_out <- true;
+            solo_action Fold
+      in
+      (* Only accepted table actions renew the ten-minute lease. Automatic
+         deals, bot moves, socket pings and rejected requests do not. *)
+      let receive body =
+        match PokerProtocol.parse_intent body with
+        | Error message -> send_error message
+        | Ok intent ->
+            match handle_intent intent with
+            | Error message -> send_error message
+            | Ok () ->
+                match intent with
+                | Set_mode _ -> ()
+                | _ -> PokerClock.activity clock
       in
       let rec receive_loop () =
         let* incoming =
@@ -254,13 +298,26 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
             (fun () -> Dream.receive socket)
             (fun _exn -> Lwt.return_none)
         in
-        match incoming with
-        | None -> Lwt.return_unit
-        | Some body ->
-            (match PokerProtocol.parse_intent body with
-             | Ok intent -> handle_intent intent
-             | Error message -> send_error message);
-            if !closed then Lwt.return_unit else receive_loop ()
+        match incoming, PokerClock.due clock with
+        | None, _ -> Lwt.return `Closed
+        | _, `Disconnect -> Lwt.return `Idle
+        | Some _, `Fold ->
+            (* Don't allow a late packet to win a race with a due alarm. *)
+            (match expire_turn () with Ok () -> receive_loop () | Error _ -> Lwt.return `Closed)
+        | Some body, `Wait _ ->
+            receive body;
+            receive_loop ()
+      in
+      (* One cancellable wait per connection. An asynchronous table broadcast
+         can start our turn while receive_loop is blocked in Dream.receive. *)
+      let rec watch () =
+        match PokerClock.due clock with
+        | `Disconnect -> Lwt.return `Idle
+        | `Fold ->
+            (match expire_turn () with Ok () -> watch () | Error _ -> Lwt.return `Closed)
+        | `Wait ms ->
+            let* () = Lwt.pick [ Lwt_unix.sleep (float ms /. 1000.); Lwt_condition.wait changed ] in
+            watch ()
       in
       let* () =
         send_text
@@ -269,10 +326,16 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
              ~model:(configured_model ())
              !opponent_mode)
       in
-      let* () = send_text (PokerProtocol.state_message !game) in
-      drive ();
-      Lwt.finalize receive_loop (fun () ->
-          closed := true;
-          invalidate_work ();
-          leave ();
-          Lwt.return_unit))
+      let* () = send_text (solo_state ()) in
+      let* reason =
+        Lwt.finalize
+          (fun () -> Lwt.pick [ receive_loop (); watch () ])
+          (fun () ->
+            closed := true;
+            invalidate_work ();
+            leave ();
+            Lwt.return_unit)
+      in
+      match reason with
+      | `Idle -> Dream.close_websocket ~code:4001 socket
+      | `Closed -> Lwt.return_unit)

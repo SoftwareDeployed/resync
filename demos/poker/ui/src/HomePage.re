@@ -77,6 +77,10 @@ let make = () => {
   PokerCard.useMotion(game);
   let (room, setRoom) = React.useState(() => PokerStreamClient.solo);
   let shared = room.players > 0;
+  let sittingOut = index => Array.exists(i => i == index, room.sittingOut);
+  let away = sittingOut(PokerEngine.humanIndex);
+  let (clock, setClock) = React.useState(() => (None: option(PokerStreamClient.clock)));
+  let (alerts, setAlerts) = React.useState(() => true);
   let (copyStatus, setCopyStatus) = React.useState(() => "");
   let (betTarget, setBetTarget) = React.useState(() => PokerEngine.bigBlindAmount);
   let (message, setMessage) = React.useState(() => "");
@@ -183,6 +187,7 @@ let make = () => {
             setBetTarget(_ => PokerEngine.bigBlindAmount);
           };
         },
+        ~onClock=value => setClock(_ => value),
         ~onStatus=(status: PokerStreamClient.status) => {
           setJevStatus(_ => status.available ? Available(status.model) : Unavailable);
           setOpponentMode(_ => status.opponentMode == "jev" ? JevMode : LocalMode);
@@ -196,6 +201,7 @@ let make = () => {
         ~onServerError=error => setMessage(_ => error),
         ~onDisconnected=reason => {
           setConnectionState(_ => Disconnected(reason));
+          setClock(_ => None);
           setMessage(_ => reason);
           setThinkingSeat(_ => None);
         },
@@ -253,7 +259,9 @@ let make = () => {
     | Disconnected(reason) => reason
     | Connecting => "Connecting to the table stream..."
     | Connected =>
-      if (game.handNumber == 0) {
+      if (away) {
+        "Sitting out. You’ll disconnect after 10 minutes of inactivity.";
+      } else if (game.handNumber == 0) {
         if (!shared) {
           "Deal to play against five computer opponents, or start a private table.";
         } else if (room.players == 1) {
@@ -269,7 +277,7 @@ let make = () => {
         switch (game.currentPlayer) {
         | Some(index) when index == PokerEngine.humanIndex =>
           let toCall = max(0, game.currentBet - game.players[index].streetCommitted);
-          toCall > 0 ? "Your turn | " ++ string_of_int(toCall) ++ " to call" : "Your turn | check or bet";
+          toCall > 0 ? string_of_int(toCall) ++ " to call" : "Check or bet";
         | Some(index) =>
           game.players[index].name
           ++ (
@@ -337,7 +345,7 @@ let make = () => {
       : game.players[0].busted ? "Out of chips. Watching the hand."
       : game.currentPlayer == Some(0) ? "Choose a legal action" : "Waiting for another player";
 
-  <div className="poker-app">
+  <div className="poker-app" onClick={_ => if (alerts) {PokerTimer.unlock()}}>
     <header className="room-header">
       <div className="brand-lockup">
         <span className="brand-mark" ariaHidden={true}> {React.string("R")} </span>
@@ -356,7 +364,7 @@ let make = () => {
           type_="button"
           ariaPressed={string_of_bool(soundEnabled)}
           onClick={_ => toggleSound()}>
-          {React.string(soundEnabled ? "Sound on" : "Sound off")}
+          {React.string(soundEnabled ? "Cards on" : "Cards off")}
         </button>
       </div>
     </header>
@@ -397,14 +405,25 @@ let make = () => {
                     <strong> {React.string(string_of_int(pot))} </strong>
                   </div>
                 </div>
-                {Array.init(PokerEngine.playerCount, index => <PokerSeat key={string_of_int(index)} game index />)->React.array}
+                {Array.init(PokerEngine.playerCount, index => <PokerSeat key={string_of_int(index)} game index sittingOut={sittingOut(index)} />)->React.array}
               </div>
             </div>
           </div>
 
-          <div className="status-bar" role="status" ariaLive="polite" ariaAtomic={true}>
+          <div className="status-bar">
             <span className={game.currentPlayer == Some(PokerEngine.humanIndex) ? "status-pip status-pip-active" : "status-pip"} ariaHidden={true} />
-            <span> {React.string(message == "" ? status : message)} </span>
+            <span role="status" ariaLive="polite" ariaAtomic={true}> {React.string(message == "" || away ? status : message)} </span>
+            {switch (clock) {
+             | Some(clock) when isConnected =>
+               <PokerTimer
+                 key={string_of_int(clock.turn)}
+                 clock
+                 mine={game.currentPlayer == Some(PokerEngine.humanIndex)}
+                 alerts
+                 requestTime={turn => sendIntent(stream => PokerStreamClient.requestTime(stream, turn))}
+               />
+             | _ => React.null
+             }}
           </div>
 
           <section className="action-dock" ariaLabel="Poker actions">
@@ -414,7 +433,7 @@ let make = () => {
                   {React.string(shared ? "PRIVATE TABLE" : game.handNumber == 0 ? "TEXAS HOLD'EM" : "YOUR DECISION")}
                 </span>
                 <strong>
-                  {React.string(shared ? privateTurn : game.handNumber == 0 ? "Choose how to play" :
+                  {React.string(away ? "Sitting out" : shared ? privateTurn : game.handNumber == 0 ? "Choose how to play" :
                      game.handOver ? "Hand complete" : game.currentPlayer == Some(0) ? "Choose a legal action" : "Opponents are playing")}
                 </strong>
               </div>
@@ -430,7 +449,21 @@ let make = () => {
                    {copyStatus == "" ? React.null : <span role="status"> {React.string(copyStatus)} </span>}
                  </div>
                : React.null}
-            {shared && (game.handNumber == 0 || game.handOver)
+            {away && isConnected
+               ? <div className="hand-flow-actions">
+                   <button className="primary-action" type_="button" onClick={_ => {
+                     setMessage(_ => "");
+                     sendIntent(PokerStreamClient.resume);
+                   }}>
+                     {React.string("I’m back")}
+                   </button>
+                   {shared
+                      ? <button type_="button" onClick={_ => sendIntent(PokerStreamClient.leave)}>
+                          {React.string("Leave table")}
+                        </button>
+                      : React.null}
+                 </div>
+               : shared && (game.handNumber == 0 || game.handOver)
                ? <div className="hand-flow-actions">
                    {game.handOver
                       ? (room.host
@@ -529,7 +562,7 @@ let make = () => {
                 (game.handNumber == 0 ? "Only people with the invite link can join. No computer opponents."
                 : "Reopening the lobby resets all play chips."))}
             </p>
-            {game.handNumber > 0 && !game.handOver
+            {game.handNumber > 0 && !game.handOver && !away
                ? <button className="sound-toggle" type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerStreamClient.leave)}>
                    {React.string("Leave table")}
                  </button>
@@ -562,6 +595,20 @@ let make = () => {
                ? <span className="configured-model"> {React.string("Configured: " ++ configuredModel)} </span>
                : React.null}
           </section>}
+          <section className="rail-card turn-rules" ariaLabel="Turn clock">
+            <div className="rail-heading">
+              <h2> {React.string("Turn clock")} </h2>
+              <button className="sound-toggle" type_="button"
+                ariaPressed={string_of_bool(alerts)}
+                onClick={_ => {
+                  if (!alerts) {PokerTimer.unlock()};
+                  setAlerts(enabled => !enabled);
+                }}>
+                {React.string(alerts ? "Alerts on" : "Alerts off")}
+              </button>
+            </div>
+            <p> {React.string("You have 30 seconds. In the last 10, tap +10s to use your bank. Only extra time used is charged. After a minute, you earn 1s every 15s of play, up to 30s. Alerts sound only on your turn, with 5s left.")} </p>
+          </section>
           {shared || jevStatus == Unavailable ? React.null :
           <section className="rail-card jev-log-card" ariaLabelledby="jev-log-title">
             <div className="rail-heading">

@@ -191,6 +191,48 @@ main { width: min(1480px, calc(100% - 48px)); margin: 0 auto; }
 .status-bar { min-height: 45px; display: flex; align-items: center; justify-content: center; gap: 9px; margin: 5px 0 12px; padding: 10px 16px; color: #c6d2c9; font-size: 13px; text-align: center; }
 .status-pip { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: #64756a; }
 .status-pip-active { background: #f2c66d; box-shadow: 0 0 0 4px rgba(242,198,109,.1); }
+
+/* The status strip always occupies the same row. A broadcast clock lights
+   the same acting seat in each viewer's rotated table. */
+.seat.seat-away { opacity: .68; }
+.seat.seat-away .avatar { opacity: .48; filter: grayscale(1); }
+.seat-away .stack { color: #e9c990; font-weight: 700; }
+.turn-time {
+  display: flex; align-items: center; gap: 7px; flex: none; white-space: nowrap;
+  font-variant-numeric: tabular-nums; font-size: 12px;
+}
+.turn-seconds { min-width: 3.2em; color: #fbda8e; font-weight: 750; }
+.bank-balance { color: #c4daca; }
+.bank-action {
+  cursor: pointer; min-width: 50px; padding: 5px 9px; margin-block: -4px;
+  background: #d5b566; color: #141f18; border: 1px solid #f8dc99; border-radius: 7px;
+  font: inherit; font-weight: 750;
+}
+.turn-rules .rail-heading { display: flex; align-items: center; justify-content: space-between; }
+.turn-rules p { line-height: 1.5; font-size: 12px; color: #acbfb2; margin: 10px 0 0; }
+.clock-urgent .turn-seconds { color: #ff998a; }
+.table-column:has(.clock-urgent) .seat-active .avatar {
+  border-color: #ff907b; box-shadow: 0 0 0 5px #fa604b55;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .table-column:has(.clock-urgent) .seat-active .avatar { animation: turn-warning 1s ease-out infinite; }
+  .clock-urgent .turn-seconds { animation: turn-beat 1s ease-out infinite; }
+}
+@keyframes turn-warning {
+  from { box-shadow: 0 0 0 2px #ff765dcc; }
+  to { box-shadow: 0 0 0 13px #ff765d00; }
+}
+@keyframes turn-beat {
+  0%, 100% { transform: scale(1); }
+  20% { transform: scale(1.2); }
+}
+@media (max-width: 520px) {
+  .table-column .status-bar:has(.turn-time) { gap: 5px; line-height: 1.1; }
+  .status-bar:has(.turn-time) .status-pip { display: none; }
+  .turn-time { font-size: 11px; gap: 4px; }
+  .bank-action { padding: 6px; }
+}
+
 .action-dock { border: 1px solid #2b3932; border-radius: 15px; background: #111915; padding: 17px; box-shadow: 0 12px 30px rgba(0,0,0,.15); }
 .action-topline { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
 .action-topline strong { display: block; margin-top: 2px; font-size: 13px; font-weight: 600; }

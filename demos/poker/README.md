@@ -8,6 +8,14 @@ Choose **Play with friends**, copy the invite link, and open it in another brows
 
 The server generates 144-bit random invitations. Treat the link as private: anyone with it can take a free lobby seat. The fragment is read by the client, removed from the address bar and sent through the existing same-origin socket, not in an HTTP request URL. Version 1 adds `host`, `join` (with `code`) and `leave`. Private `state` messages include `room` metadata. The server binds the seat to the connection and rotates the board positions into each viewer’s perspective before redacting all other private cards. No computer scheduler or Jev request runs at a private table. All players must reach the same Dream process.
 
+## Turn clock and inactivity
+
+The server gives a human player 30 seconds per turn. In the final 10 seconds the player can add up to 10 seconds at a time from a 30-second bank. Only time used past the normal deadline is debited. Refilling pauses for 60 seconds after a debit, then restores one second per 15 seconds of active play. The bank belongs to the connection and carries across hands. The server uses a monotonic clock, never a time or amount supplied by a client.
+
+Everyone sees the remaining time and a warning in the final five seconds. Only the acting player receives the turn ID and bank balance. After a browser gesture, **Alerts on** plays a two-note warning for that player alone. Reduced motion keeps the countdown and color change without the pulse. The version 1 `time` intent takes the current `turn`; an accepted request broadcasts a `clock` event without replaying the deal.
+
+Timeout folds the hand and marks the player as sitting out. Their future turns fold immediately. Solo play pauses, as does a private table with nobody active. **I’m back** sends `resume` without restoring folded cards. After 10 minutes without accepted player input, even in a lobby, Dream removes the seat and closes the socket with code 4001. Automatic deals, bot decisions, notices from other players and transport pings cannot keep it alive. Reloading opens a new session.
+
 ## Solo play
 
 Each connection to `GET /api/poker/stream` starts at an independent WebSocket table with its own engine state, shuffled deck, RNG cursor, opponent mode, pending decision, and next-hand timer. A fresh random seed is selected for each connection, so the first hand is not repeated across reloads. There is no database. Solo players do not share state. The socket opens with `status` and `state` events. Version 1 browser intents are `deal`, `restart`, `mode` (`jev` or `local`), and `action` (`fold`, `check`, `call`, `bet`, `raise`, or `all_in`); server events are `status`, `state`, `thinking`, `jevDecision`, and `error`. All gameplay intents and transitions use this one socket. There is no per-decision HTTP endpoint and the browser never applies an engine transition locally.
@@ -24,7 +32,7 @@ Street bets use stacked inline SVG poker chips with accessible **Bet N chips** l
 
 If the server has no Jev key, the opponent panel explains local play and hides the empty log. With a key configured, the **Jev decision log** keeps the eight latest actual model responses, newest first, across hand boundaries. Each entry records the opponent and seat, hand and street, concrete action and sizing, returned model, confidence, and action probabilities with accessible bars. Local-rule and fallback decisions are never logged as Jev. Switching opponent modes or starting another hand preserves the log; **Restart table** clears it.
 
-Sound is **off by default** and is enabled only with the **Sound off / Sound on** toggle. Audio objects are created lazily in the browser for deals, folds, chip actions, board cards, and wins; turning sound off pauses loaded clips. The five OGG files and their license are served locally from `ui/src/static/sounds` through the native `Dream.static` route.
+Card and chip effects are **off by default**. The **Cards off / Cards on** toggle is independent of turn alerts. Audio objects are created lazily in the browser for deals, folds, chip actions, board cards, and wins; turning sound off pauses loaded clips. The five OGG files and their license are served locally from `ui/src/static/sounds` through the native `Dream.static` route.
 
 The clips come from **Kenney Casino Audio 1.1** by Kenney Vleugels, released under **Creative Commons Zero (CC0)**. See `ui/src/static/sounds/License.txt`, https://kenney.nl/assets/casino-audio, and https://opengameart.org/content/54-casino-sound-effects-cards-dice-chips. No audio is hosted externally.
 

@@ -6,8 +6,31 @@ type status = {
   opponentMode: string,
 };
 
-type room = {invite: string, host: bool, players: int, canDeal: bool};
-let solo: room = {invite: "", host: false, players: 0, canDeal: false};
+type room = {
+  invite: string,
+  host: bool,
+  players: int,
+  canDeal: bool,
+  sittingOut: array(int),
+};
+let solo: room = {invite: "", host: false, players: 0, canDeal: false, sittingOut: [||]};
+
+/* Observers receive only the turn duration. A private turn identifier is
+   required for both the alert tone and a request to extend the clock. */
+type clock = {
+  turn: int,
+  receivedAt: float,
+  remainingMs: int,
+  regularMs: int,
+  bankMs: int,
+  reservedMs: int,
+  refillMs: int,
+};
+
+[@melange_only]
+[@mel.scope "performance"] external now: unit => float = "now";
+[@native_only]
+let now = () => 0.0;
 
 type probability = {
   action: string,
@@ -112,7 +135,8 @@ module Browser = {
   [@mel.set] external onOpen: (socket, unit => unit) => unit = "onopen";
   [@mel.set] external onMessage: (socket, event => unit) => unit = "onmessage";
   [@mel.set] external onError: (socket, unit => unit) => unit = "onerror";
-  [@mel.set] external onClose: (socket, unit => unit) => unit = "onclose";
+  [@mel.set] external onClose: (socket, event => unit) => unit = "onclose";
+  [@mel.get] external code: event => int = "code";
   [@mel.get] external data: event => Js.Json.t = "data";
   [@mel.scope "location"] external protocol: string = "protocol";
   [@mel.scope "location"] external host: string = "host";
@@ -290,7 +314,24 @@ module Decode = {
     };
     result;
   };
-  let room = message: room =>
+  let clock = dict =>
+    if (!hasOwn(dict, "clock") || Js.Json.test(Js.Dict.unsafeGet(dict, "clock"), Js.Json.Null)) {
+      None;
+    } else {
+      let ((_, fields) as data) = object_("clock", Js.Dict.unsafeGet(dict, "clock"));
+      let own = hasOwn(fields, "turn");
+      let ms = name => own ? field(data, name, integer(0)) : 0;
+      Some({
+        turn: own ? field(data, "turn", integer(1)) : 0,
+        receivedAt: now(),
+        remainingMs: field(data, "remainingMs", integer(0)),
+        regularMs: ms("regularMs"), bankMs: ms("bankMs"),
+        reservedMs: ms("reservedMs"), refillMs: ms("refillMs"),
+      });
+    };
+  let room = message: room => {
+    let sittingOut = hasOwn(message, "sittingOut")
+      ? array(seat, "sittingOut", Js.Dict.unsafeGet(message, "sittingOut")) : [||];
     if (hasOwn(message, "room")) {
       let data = object_("room", Js.Dict.unsafeGet(message, "room"));
       let code = field(data, "code", text(24));
@@ -303,10 +344,12 @@ module Decode = {
         host: field(data, "host", boolean),
         players,
         canDeal: field(data, "canDeal", boolean),
+        sittingOut,
       };
     } else {
-      solo;
+      {...solo, sittingOut};
     };
+  };
   let status = data: status => {
     let opponentMode = field(data, "opponentMode", text(8));
     if (opponentMode != "jev" && opponentMode != "local") {
@@ -335,7 +378,8 @@ module Decode = {
   };
 
   type message =
-    | State(snapshot)
+    | State(snapshot, option(clock))
+    | Clock(option(clock))
     | Status(status)
     | Thinking(int)
     | JevDecision(decisionEvent)
@@ -351,7 +395,8 @@ module Decode = {
     switch (kind) {
     | "state" =>
       let table = game(required(envelope, "game"));
-      State({table, room: room(dict)});
+      State({table, room: room(dict)}, clock(dict));
+    | "clock" => Clock(clock(dict))
     | "status" => Status(status(data))
     | "thinking" =>
       ignore(field(data, "street", street));
@@ -366,7 +411,7 @@ module Decode = {
 };
 
 [@melange_only]
-let rawConnect = (path, onOpen, onState, onStatus, onThinking, onDecision, onServerError, onDisconnected): t => {
+let rawConnect = (path, onOpen, onState, onClock, onStatus, onThinking, onDecision, onServerError, onDisconnected): t => {
   let closed = ref(false);
   let disconnectReported = ref(false);
   let disconnected = message =>
@@ -419,7 +464,8 @@ let rawConnect = (path, onOpen, onState, onStatus, onThinking, onDecision, onSer
         | Some(payload) =>
           try {
             switch (Decode.message(payload)) {
-            | State(snapshot) => onState(snapshot)
+            | State(snapshot, clock) => onState(snapshot); onClock(clock)
+            | Clock(clock) => onClock(clock)
             | Status(status) => onStatus(status)
             | Thinking(seat) => onThinking(seat)
             | JevDecision(decision) => onDecision(decision)
@@ -441,9 +487,11 @@ let rawConnect = (path, onOpen, onState, onStatus, onThinking, onDecision, onSer
       };
     });
     Browser.onError(socket, () => disconnected("Table stream error. Reload to reconnect."));
-    Browser.onClose(socket, () => {
+    Browser.onClose(socket, event => {
       cleanup();
-      disconnected("Disconnected from the table. Reload to reconnect.");
+      disconnected(Browser.code(event) == 4001
+        ? "Disconnected after 10 minutes of inactivity. Reload to play again."
+        : "Disconnected from the table. Reload to reconnect.");
     });
     let close = () => {
       cleanup();
@@ -457,7 +505,7 @@ let rawConnect = (path, onOpen, onState, onStatus, onThinking, onDecision, onSer
 };
 
 [@native_only]
-let rawConnect = (_path, _onOpen, _onState, _onStatus, _onThinking, _onDecision, _onServerError, _onDisconnected) => {
+let rawConnect = (_path, _onOpen, _onState, _onClock, _onStatus, _onThinking, _onDecision, _onServerError, _onDisconnected) => {
   {sendJson: _ => (), close: () => ()};
 };
 
@@ -537,11 +585,12 @@ let decisionOfRaw = (event: decisionEvent): jevDecision => {
   },
 };
 
-let connect = (~onOpen, ~onState, ~onStatus, ~onThinking, ~onDecision, ~onServerError, ~onDisconnected) =>
+let connect = (~onOpen, ~onState, ~onClock, ~onStatus, ~onThinking, ~onDecision, ~onServerError, ~onDisconnected) =>
   rawConnect(
     UniversalRouter.publicPath("/api/poker/stream"),
     onOpen,
     (raw: snapshot) => onState(gameOfRaw(raw.table), raw.room),
+    onClock,
     onStatus,
     onThinking,
     raw => onDecision(decisionOfRaw(raw)),
@@ -552,6 +601,9 @@ let connect = (~onOpen, ~onState, ~onStatus, ~onThinking, ~onDecision, ~onServer
 let host = connection => connection.sendJson(intent("host", [||]));
 let leave = connection => connection.sendJson(intent("leave", [||]));
 let deal = connection => connection.sendJson(intent("deal", [||]));
+let resume = connection => connection.sendJson(intent("resume", [||]));
+let requestTime = (connection, turn) =>
+  connection.sendJson(intent("time", [|("turn", Js.Json.number(float_of_int(turn)))|]));
 let restart = connection => connection.sendJson(intent("restart", [||]));
 let selectMode = (connection, mode) =>
   connection.sendJson(intent("mode", [|("mode", Js.Json.string(mode))|]));

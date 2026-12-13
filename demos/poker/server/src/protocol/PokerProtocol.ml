@@ -11,6 +11,8 @@ type intent =
   | Leave
   | Deal
   | Restart
+  | Resume
+  | Time of int
   | Set_mode of opponent_mode
   | Act of action
 
@@ -81,9 +83,36 @@ let native_snapshot game = Yojson.Safe.to_string (game_json ~public:false game)
 let envelope kind fields = `Assoc (("version", `Int protocol_version) :: ("type", `String kind) :: fields)
 let message json = Yojson.Safe.to_string json
 
-let state_message ?room game =
-  let fields = [ ("game", public_game_json game) ] in
+let clock_json ~owner (clock : PokerClock.t) =
+  let now = clock.now () in
+  PokerClock.accrue clock now;
+  match clock.turn with
+  | None -> `Null
+  | Some v when not owner ->
+      `Assoc [ "remainingMs", `Int (max 0 (PokerClock.deadline v - now)) ]
+  | Some v ->
+      `Assoc [ "turn", `Int v.id;
+               "regularMs", `Int (max 0 (v.regular_end - now));
+               "remainingMs", `Int (max 0 (PokerClock.deadline v - now));
+               "bankMs", `Int (clock.bank - min v.extra (max 0 (now - v.regular_end)));
+               "reservedMs", `Int (min v.extra (max 0 (PokerClock.deadline v - now)));
+               "refillMs", `Int clock.refill_in ]
+
+let clock_message ~owner clock =
+  message (envelope "clock" [ "clock", clock_json ~owner clock ])
+
+let state_message ?room ?clock ?(sitting_out = []) game =
+  let fields = [ ("game", public_game_json game);
+                 ("sittingOut", `List (List.map (fun i -> `Int i) sitting_out)) ] in
+  let fields = match clock with
+    | None -> fields
+    | Some c -> ("clock", clock_json ~owner:(game.currentPlayer = Some 0) c) :: fields in
   message (envelope "state" (match room with None -> fields | Some data -> ("room", data) :: fields))
+
+let observe_turn clock (game : game) seat =
+  PokerClock.observe clock
+    ~playing:(game.handNumber > 0 && not game.handOver && not game.players.(seat).busted)
+    ~acting:(not game.handOver && game.currentPlayer = Some seat)
 
 let mode_name = function Jev -> "jev" | Local -> "local"
 
@@ -252,6 +281,11 @@ let parse_intent body =
                 | Error error -> Error error
                 | Ok "host" when exact_fields [ "version"; "type" ] fields -> Ok Host
                 | Ok "leave" when exact_fields [ "version"; "type" ] fields -> Ok Leave
+                | Ok "resume" when exact_fields [ "version"; "type" ] fields -> Ok Resume
+                | Ok "time" when exact_fields [ "version"; "type"; "turn" ] fields ->
+                    (match int_field "turn" fields with
+                     | Ok id when id > 0 -> Ok (Time id)
+                     | _ -> invalid "invalid turn")
                 | Ok "join" when exact_fields [ "version"; "type"; "code" ] fields ->
                     (match string_field "code" fields with
                      | Ok code when String.length code = 24 &&

@@ -10,7 +10,7 @@ let initials = name => {
 };
 
 [@react.component]
-let make = (~game: game, ~index: int) => {
+let make = (~game: game, ~index: int, ~sittingOut: bool) => {
   let player = game.players[index];
   let active = game.currentPlayer == Some(index);
   let showdown = game.handOver && game.street == Showdown;
@@ -20,6 +20,7 @@ let make = (~game: game, ~index: int) => {
     "seat seat-"
     ++ string_of_int(index)
     ++ (active ? " seat-active" : "")
+    ++ (sittingOut ? " seat-away" : "")
     ++ (player.folded ? " seat-folded" : "")
     ++ (player.busted ? " seat-busted" : "");
   let label =
@@ -31,6 +32,7 @@ let make = (~game: game, ~index: int) => {
     ++ (game.handNumber > 0 && game.smallBlind == index && !player.busted ? ", small blind" : "")
     ++ (game.handNumber > 0 && game.bigBlind == index && !player.busted ? ", big blind" : "")
     ++ (active ? ", active turn" : "")
+    ++ (sittingOut ? ", sitting out" : "")
     ++ (player.busted ? ", busted" : "");
 
   /* Keep all six anchors in the DOM so the dealing animation can skip
@@ -64,8 +66,10 @@ let make = (~game: game, ~index: int) => {
     </div>
     <div className="seat-panel">
       <strong> {React.string(player.name)} </strong>
-      <span className="stack"> {React.string(string_of_int(player.chips) ++ " chips")} </span>
-      {player.lastAction == ""
+      <span className="stack">
+        {React.string(sittingOut ? "Sitting out" : string_of_int(player.chips) ++ " chips")}
+      </span>
+      {sittingOut || player.lastAction == ""
          ? React.null
          : <span
                className="last-action"
