@@ -30,37 +30,20 @@
    melange.dom
    melange.js))
 
-; Rule that runs esbuild and writes .build_stamp after successful completion.
-; The stamp acts as a stable file that changes whenever client output is rebuilt.
-; The server build depends on this stamp so cross-layer work can be triggered when
-; browser-side changes are compiled.
+(include ../../../bundler/manifest.inc)
 
 (rule
  (targets .build_stamp Index.re.js Index.re.css)
  (deps
   (package resync)
-  (alias_rec melange)
-  (:script ../build.mjs)
-  (:entrypoints app/demos/ecommerce/ui/src/Index.re.js)
-  (source_tree ../../../../node_modules)
-  (file ../package.json)
-  (source_tree ../../../../_opam/lib/server-reason-react/esbuild-plugin)
+  (:entry app/demos/ecommerce/ui/src/Index.re.js)
+  bootstrap.js
   (universe))
- ; Always check if this rule needs to run
  (action
   (progn
-(run
-     node
-     %{script}
-     %{entrypoints}
-     --output=app
-     --extract=true
-     --env=%{env:DEMO_ENV='production'})
-    (with-stdout-to
-     .build_stamp
-     (system "date +%s")))))
-
-; Alias for the app
+   (run node %{dep:../../../bundler/dist/demos/bundler/Bundle.mjs}
+    %{entry} %{env:DEMO_ENV=production} tailwind)
+   (with-stdout-to .build_stamp (system "date +%s")))))
 
 (alias
  (name app)

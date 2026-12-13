@@ -20,8 +20,8 @@ export GIT_CONFIG_COUNT=1
 export GIT_CONFIG_KEY_0=safe.directory
 export GIT_CONFIG_VALUE_0="*"
 
-ocaml_version="${OCAML_VERSION:-5.4.1}"
-switch_name="${OPAM_SWITCH_NAME:-linux-demo}"
+ocaml_version="${OCAML_VERSION:-5.5.2}"
+switch_name="${OPAM_SWITCH_NAME:-linux-demo-$ocaml_version}"
 command_name="${1:-check}"
 
 export ECOMMERCE_DOC_ROOT="${ECOMMERCE_DOC_ROOT:-$repo_root/_build/default/demos/ecommerce/ui/src}"
@@ -50,7 +50,7 @@ setup_toolchain() {
   opam install . --deps-only --with-test --yes
 
   echo "==> Installing pnpm workspace dependencies"
-  pnpm install --frozen-lockfile --force
+  pnpm install --frozen-lockfile
 }
 
 run_check() {

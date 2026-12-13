@@ -1,0 +1,8 @@
+; Use the native extractor directly. A failure must fail the build, not
+; quietly reuse a stale client manifest.
+(rule
+ (target bootstrap.js)
+ (deps (alias_rec melange))
+ (action
+  (with-stdout-to %{target}
+   (run %{bin:server-reason-react.extract_client_components} app))))

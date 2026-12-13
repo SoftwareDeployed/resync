@@ -9,12 +9,12 @@ Complete setup instructions for Universal Reason React applications.
 
 ### Required Software
 
-- **OCaml** (= 5.4.1) - This version is required
+- **OCaml** (= 5.5.2) - This version is required
 - **opam** (2.1.0 or later)
 - **PostgreSQL** (13 or later)
-- **Node.js** (18 or later) - for bundling
-- **pnpm** (8 or later) - package manager (required)
-- **dune** (3.0 or later)
+- **Node.js** 24 LTS for bundling
+- **pnpm** 12.29.0 (pinned in `package.json`)
+- **Dune** 3.21+ (opam currently selects 3.24.2 because server-reason-react requires QuickJS < 0.6)
 
 ### Platform Support
 
@@ -36,13 +36,6 @@ apt-get install opam
 
 # Initialize opam (if not already initialized)
 opam init --bare
-
-eval $(opam env)
-
-# Create a local switch with OCaml 5.4.1 (recommended for this project)
-opam switch create . 5.4.1 --deps-only
-
-eval $(opam env)
 ```
 
 **Note:** Using a local switch (created in the project directory with `opam switch create .`) keeps all dependencies isolated to this project. The `.` creates a switch named after the current directory.
@@ -54,11 +47,14 @@ eval $(opam env)
 git clone https://github.com/SoftwareDeployed/resync
 cd resync
 
-# Install JavaScript dependencies (pnpm required)
-pnpm install
-
-# Install OCaml dependencies
+# Create a local switch before installing the repository's pinned dependencies.
+opam switch create . ocaml-base-compiler.5.5.2 --no-install
+eval "$(opam env)"
+bash scripts/opam-pin-from-dune-project.sh
 opam install . --deps-only --with-test
+
+# The pnpm postinstall builds Melange runtime bindings with this switch.
+pnpm install --frozen-lockfile
 ```
 
 ### 3. Setup PostgreSQL
@@ -221,7 +217,7 @@ cd myapp
   (synopsis "My Universal Reason React App")
   (description "A full-stack Reason React application")
 (depends
- (ocaml (= 5.4.1))
+ (ocaml (= 5.5.2))
    dune
    dream
    reason
@@ -500,7 +496,7 @@ dune build --profile release
 
 ```dockerfile
 # Dockerfile
-FROM ocaml/opam:alpine-ocaml-5.4
+FROM ocaml/opam:alpine-ocaml-5.5
 
 WORKDIR /app
 
@@ -542,8 +538,8 @@ opam init --bare --disable-sandboxing
 # Or manually configure
 opam init --bare
 
-# Create a local switch with OCaml 5.4.1
-opam switch create . 5.4.1
+# Create a local switch with OCaml 5.5.2
+opam switch create . 5.5.2
 ```
 
 ### Dependencies fail to install

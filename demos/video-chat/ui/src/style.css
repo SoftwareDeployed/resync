@@ -11,3 +11,29 @@
 @import "tailwindcss";
 
 @source "**/*.re";
+
+#join-room-input, #chat-input { min-width: 0; }
+#room-heading { overflow-wrap: anywhere; }
+#room-page .grid > div { min-width: 0; overflow-wrap: anywhere; }
+
+@media (max-width: 860px) {
+  #room-page .justify-between:has(#room-heading) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: .75rem;
+  }
+  #room-heading { font-size: 1rem; }
+  #room-page :is(#toggle-video-button, #toggle-audio-button, #leave-room-button) {
+    flex: auto;
+    justify-content: center;
+    font-size: .8125rem;
+    padding: .625rem .25rem;
+    gap: .25rem;
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 420px) {
+  #home-page > div { padding: 1.25rem; }
+  #room-page { padding: .625rem; }
+}

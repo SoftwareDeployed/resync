@@ -1,11 +1,7 @@
 [@melange_only]
 module Style = {
-  [%%raw "import \"./style.css\""];
-};
-
-[@native_only]
-module Style = {
-  let _css = ();
+  [@mel.module "./style.css"] external sheet: unit = "default";
+  let () = sheet;
 };
 
 let root =

@@ -28,6 +28,8 @@ body {
   color: white;
 }
 
+.todo-header > div { display: flex; gap: 6px; }
+
 .todo-header h1 {
   font-size: 1.25rem;
   font-weight: 600;
@@ -55,6 +57,7 @@ body {
 
 .todo-form input {
   flex: 1;
+  min-width: 0;
   padding: 0.6rem 0.8rem;
   border: 1px solid #ddd;
   border-radius: 4px;
@@ -117,6 +120,7 @@ body {
 
 .todo-text {
   flex: 1;
+  overflow-wrap: anywhere;
   font-size: 0.95rem;
 }
 
@@ -140,4 +144,12 @@ body {
   color: #888;
   font-size: 0.85rem;
   border-top: 1px solid #eee;
+}
+
+@media (max-width: 420px) {
+  .todo-header, .todo-form, .todo-item { padding-inline: 1rem; }
+  .todo-header { flex-wrap: wrap; gap: .75rem; }
+  .todo-form input { font-size: 1rem; }
+  .share-button, .todo-delete { min-height: 40px; }
+  .todo-delete { justify-content: center; min-width: 40px; color: #526474; }
 }

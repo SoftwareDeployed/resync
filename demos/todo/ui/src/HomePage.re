@@ -1,13 +1,3 @@
-[@melange_only]
-module Style = {
-  [%%raw "import \"./style.css\""];
-};
-
-[@native_only]
-module Style = {
-  let _css = ();
-};
-
 open Tilia.React;
 
 [@melange_only]

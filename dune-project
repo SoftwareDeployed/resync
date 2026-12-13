@@ -44,11 +44,11 @@
   "Tools for creating a realtime universal reason react application")
  (depends
   (ocaml
-   (= "5.4.1"))
+   (= "5.5.2"))
   (caqti-lwt
    (= "3.1.0"))
   (lwt
-   (= "6.1.2"))
+   (= "6.1.3"))
   caqti-driver-postgresql
   dream
   pg_query

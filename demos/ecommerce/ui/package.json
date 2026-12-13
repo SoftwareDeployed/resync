@@ -4,8 +4,8 @@
   "type": "module",
   "private": true,
   "devDependencies": {
-    "esbuild": "^0.27.2",
-    "esbuild-plugin-tailwindcss": "^2.1.0",
-    "tailwindcss": "^4.1.17"
+    "esbuild": "^0.28.2",
+    "esbuild-plugin-tailwindcss": "^2.2.0",
+    "tailwindcss": "^4.3.5"
   }
 }

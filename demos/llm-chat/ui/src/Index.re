@@ -1,3 +1,9 @@
+[@melange_only]
+module Style = {
+  [@mel.module "./style.css"] external sheet: unit = "default";
+  let () = sheet;
+};
+
 let rootElement = ReactDOM.querySelector("#root");
 
 let%melange_only _ =

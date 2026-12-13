@@ -11,8 +11,8 @@ Resync is a framework for building realtime universal (SSR + client) Reason Reac
 **Note:** The Dune development server with a watch process is already running in the background. There is no need to attempt a build or start the server. Edited files are picked up and rebuilt automatically.
 
 ```bash
-# Install dependencies
-pnpm install
+# Use the pnpm version pinned by package.json, never npm or yarn.
+pnpm install --frozen-lockfile
 
 # Build everything (continuous watch)
 pnpm run dune:watch
@@ -160,9 +160,9 @@ The server depends on `*_native` libraries; the client depends on `*_js` librari
 
 ### Language
 
-- Reason (`*.re`) for application code and store/router libraries
-- OCaml (`*.ml`) for infrastructure (PPX, codegen, CLI, native adapters)
-- SQL (`*.sql`) with comment annotations for schema definitions
+- **Write Resync code in ReasonML, not JavaScript.** Follow the [core principles](docs/DRAFT-PRINCIPALS.md). Use `.re` and `.rei` for application and library code, demos, realtime transports and tests. A `js/` directory identifies a Melange target, not a source language.
+- Use typed ReasonML bindings for browser, test and platform APIs. Do not put implementation logic in handwritten `.js`, `.mjs`, raw blocks or strings passed to `evaluate` / `addInitScript`. Pass compiled ReasonML callbacks or bundles. Document any unavoidable interop exception and regenerate Melange output rather than editing it.
+- Keep existing native OCaml infrastructure (PPX, code generation, CLI, native adapters) native. Use annotated SQL (`.sql`) for schema definitions.
 
 ### Store pattern
 

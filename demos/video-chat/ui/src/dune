@@ -27,29 +27,20 @@
    melange.js
    reason-react))
 
+(include ../../../bundler/manifest.inc)
+
 (rule
  (targets .build_stamp Index.re.js Index.re.css)
  (deps
   (package resync)
-  (alias_rec melange)
-  (:script ../build.mjs)
-  (:entrypoints app/demos/video-chat/ui/src/Index.re.js)
-  (source_tree ../../../../node_modules)
-  (file ../package.json)
-  (source_tree ../../../../_opam/lib/server-reason-react/esbuild-plugin)
+  (:entry app/demos/video-chat/ui/src/Index.re.js)
+  bootstrap.js
   (universe))
  (action
   (progn
-   (run
-    node
-    %{script}
-    %{entrypoints}
-    --output=app
-    --extract=true
-    --env=%{env:DEMO_ENV='production'})
-   (with-stdout-to
-    .build_stamp
-    (system "date +%s")))))
+   (run node %{dep:../../../bundler/dist/demos/bundler/Bundle.mjs}
+    %{entry} %{env:DEMO_ENV=production} tailwind)
+   (with-stdout-to .build_stamp (system "date +%s")))))
 
 (alias
  (name app)
