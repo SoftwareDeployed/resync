@@ -100,6 +100,7 @@ type rawGame = {
   nextCard: int,
   handNumber: int,
   handOver: bool,
+  awardedPot: int,
   history: array(string),
   result: string,
   rngSeed: int,
@@ -287,6 +288,7 @@ module Decode = {
       nextCard,
       handNumber: field(data, "handNumber", integer(0)),
       handOver: field(data, "handOver", boolean),
+      awardedPot: hasOwn(snd(data), "awardedPot") ? field(data, "awardedPot", integer(0)) : 0,
       history: field(data, "history", array(text(180))),
       result: field(data, "result", text(512)),
       rngSeed,
@@ -336,6 +338,12 @@ module Decode = {
   let room = (message, table: rawGame): room => {
     let sittingOut = hasOwn(message, "sittingOut")
       ? array(seat, "sittingOut", Js.Dict.unsafeGet(message, "sittingOut")) : [||];
+    /* Only real cards from a server frame are visible. Never treat the
+       local card-back placeholders as known cards for equity or replay. */
+    let faceUpSeats =
+      table.players
+      ->Js.Array.filter(~f=(p: rawPlayer) => Array.length(p.holeCards) == 2)
+      ->Js.Array.map(~f=(p: rawPlayer) => p.id);
     if (hasOwn(message, "room")) {
       let data = object_("room", Js.Dict.unsafeGet(message, "room"));
       let code = field(data, "code", text(24));
@@ -349,15 +357,9 @@ module Decode = {
         players,
         canDeal: field(data, "canDeal", boolean),
         sittingOut,
-        faceUpSeats: [||],
+        faceUpSeats,
       };
     } else {
-      /* Record only real faces provided by the server, before playerOfRaw
-         adds anonymous placeholders for card backs. */
-      let faceUpSeats =
-        table.players
-        ->Js.Array.filter(~f=(p: rawPlayer) => Array.length(p.holeCards) > 0)
-        ->Js.Array.map(~f=(p: rawPlayer) => p.id);
       {...solo, sittingOut, faceUpSeats};
     };
   };
@@ -596,6 +598,7 @@ let gameOfRaw = (game: rawGame): game => {
   nextCard: 0,
   handNumber: game.handNumber,
   handOver: game.handOver,
+  awardedPot: game.awardedPot,
   history: game.history,
   result: game.result,
   rngSeed: 0,

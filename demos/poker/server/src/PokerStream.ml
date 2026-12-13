@@ -75,6 +75,13 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
         if not !closed && not clock.sitting_out && not !decision_in_flight then
           let current = !game in
           if current.handOver then schedule_next_hand ()
+          else if PokerEngine.isRunout current then begin
+            let token = !epoch in
+            decision_in_flight := true;
+            after_hand (fun () ->
+                if not !closed && !epoch = token && !game == current then
+                  commit (PokerEngine.advanceStreet ~paced:true current))
+          end
           else
             match current.currentPlayer with
             | Some index when index <> PokerEngine.humanIndex ->
@@ -112,7 +119,7 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
                 then
                   let current = !game in
                   let action = PokerComputer.chooseAction current index in
-                  match PokerEngine.applyAction current index action with
+                  match PokerEngine.applyAction ~paced:true current index action with
                   | Ok next -> commit next; Lwt.return_unit
                   | Error message -> decision_in_flight := false; send_error message; Lwt.return_unit
                 else Lwt.return_unit)
@@ -176,7 +183,7 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
                                       schedule_local ~fallback_reason:message ~delay:0.0 ();
                                       Lwt.return_unit
                                   | Ok action ->
-                                      (match PokerEngine.applyAction before index action with
+                                      (match PokerEngine.applyAction ~paced:true before index action with
                                        | Error message ->
                                            schedule_local ~fallback_reason:message ~delay:0.0 ();
                                            Lwt.return_unit
@@ -215,7 +222,7 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
                 && PokerProtocol.native_snapshot !game = snapshot
               then begin
                 next_hand_in_flight := false;
-                match PokerEngine.startHand before with
+                match PokerEngine.startHand ~paced:true before with
                 | Ok next -> commit next; Lwt.return_unit
                 | Error message -> send_error message; Lwt.return_unit
               end
@@ -239,7 +246,7 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
         Result.map (fun next ->
             PokerClock.finish_turn clock;
             commit next)
-          (PokerEngine.applyAction !game PokerEngine.humanIndex action)
+          (PokerEngine.applyAction ~paced:true !game PokerEngine.humanIndex action)
       in
       let handle_intent intent =
         match !membership, intent with
@@ -271,7 +278,7 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
             commit (PokerEngine.restart ~seed:((!game).rngSeed + 97) ());
             Ok ()
         | None, _ when clock.sitting_out -> Error "Return to the table first."
-        | None, PokerProtocol.Deal -> Result.map commit (PokerEngine.startHand !game)
+        | None, PokerProtocol.Deal -> Result.map commit (PokerEngine.startHand ~paced:true !game)
         | None, PokerProtocol.Set_mode mode ->
             if mode <> !opponent_mode then begin
               opponent_mode := mode;

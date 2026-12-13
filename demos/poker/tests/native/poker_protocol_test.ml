@@ -217,6 +217,73 @@ let heads_up_privacy () =
   PokerRoom.leave host;
   rejected "empty room expires" (PokerRoom.join ~clock:(test_clock ()) ~code ~send:ignore)
 
+let paced_room_runout () =
+  let code = String.make 24 'r' and timers = Queue.create () in
+  let after_hand f = Queue.add f timers in
+  let views = Array.make 3 `Null in
+  let receive i data = views.(i) <- Yojson.Safe.from_string data in
+  let host = get_ok (PokerRoom.host ~clock:(test_clock ()) ~after_hand ~code ~send:(receive 0)) in
+  let join i = get_ok (PokerRoom.join ~clock:(test_clock ()) ~code ~send:(receive i)) in
+  let big = join 1 in
+  let small = join 2 in
+  let t = host.table in
+  let act player intent = get_ok (PokerRoom.handle player intent) in
+  let open Yojson.Safe.Util in
+  let check = Alcotest.check Alcotest.bool and int = Alcotest.check Alcotest.int in
+  act host Deal;
+  let initial = t.game in
+  let chips = PokerEngine.chipTotal initial in
+  let inspect ~reveal ~over ~board ~award =
+    int "chips conserved" chips (PokerEngine.chipTotal t.game);
+    int "one table timer only when locked or settled" (if reveal then 1 else 0) (Queue.length timers);
+    check "locked until settlement" (reveal && not over) (PokerEngine.isRunout t.game);
+    Array.iteri (fun i (viewer : PokerRoom.member) ->
+        let state = views.(i) in
+        let field key = member key (member "game" state) in
+        check "hand status" over (field "handOver" |> to_bool);
+        int "award only at showdown" award (field "awardedPot" |> to_int);
+        check "no actor while exposed" reveal (field "currentPlayer" = `Null);
+        check "no clock while exposed" reveal (member "clock" state = `Null);
+        check "no future cards" true (field "deck" = `List []);
+        int "no cursor" 0 (field "nextCard" |> to_int);
+        int "no seed" 0 (field "rngSeed" |> to_int);
+        check "only the dealt board prefix" true
+          (field "board" = PokerProtocol.cards_json (Array.sub initial.deck initial.nextCard board));
+        Array.iteri (fun seat (p : player) ->
+            let relative = (seat + PokerRoom.capacity - viewer.seat) mod PokerRoom.capacity in
+            let visible = seat = viewer.seat || (reveal && (seat = host.seat || seat = big.seat)) in
+            let expected = if visible then PokerProtocol.cards_json p.holeCards else `List [] in
+            check "only own hand and exposed contenders" true
+              (member "holeCards" (index relative (field "players")) = expected)) initial.players)
+      [| host; big; small |]
+  in
+  let pending () = inspect ~reveal:false ~over:false ~board:0 ~award:0 in
+  act host (Act AllIn);
+  pending ();
+  act small (Act Fold);
+  pending ();
+  act big (Act Call);
+  let pot = PokerEngine.potTotal t.game in
+  int "two stacks and folded small blind" (chips / 3 * 2 + PokerEngine.smallBlindAmount) pot;
+  let tick () =
+    let callback = Queue.take timers in
+    callback ();
+    let advanced = t.game in
+    callback ();
+    check "replayed timer cannot advance again" true (t.game == advanced)
+  in
+  List.iter (fun board ->
+      inspect ~reveal:true ~over:false ~board ~award:0;
+      List.iter (fun intent -> check "cannot interrupt runout" true
+          (Result.is_error (PokerRoom.handle host intent))) [Deal; Restart; Act Fold; Time 1];
+      tick ()) [0; 3; 4; 5];
+  inspect ~reveal:true ~over:true ~board:5 ~award:pot;
+  check "settled at showdown" true (t.game.street = Showdown);
+  tick ();
+  int "single next deal" 2 t.game.handNumber;
+  int "back to live betting" 0 (Queue.length timers);
+  List.iter PokerRoom.leave [small; big; host]
+
 let full_table_and_disconnect () =
   let code = String.make 24 'b' in
   let timers = Queue.create () in
@@ -394,6 +461,7 @@ let () =
       ("friends", [
         Alcotest.test_case "strict room intents" `Quick private_room_intents;
         Alcotest.test_case "private hands, heads-up betting and expiry" `Quick heads_up_privacy;
+        Alcotest.test_case "all-in privacy and paced room runout" `Quick paced_room_runout;
         Alcotest.test_case "capacity, departure and host transfer" `Quick full_table_and_disconnect;
       ]);
       ("Jev adapter", [Alcotest.test_case "builds request from native state" `Quick builds_request_from_native_state]);

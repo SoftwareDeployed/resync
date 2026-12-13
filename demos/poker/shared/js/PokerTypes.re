@@ -54,6 +54,7 @@ type game = {
   nextCard: int,
   handNumber: int,
   handOver: bool,
+  awardedPot: int,
   history: array(string),
   result: string,
   rngSeed: int,

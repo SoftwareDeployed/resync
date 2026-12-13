@@ -24,6 +24,28 @@ The server paces Jev and local opponents independently on each turn. Routine pre
 
 The table supports preflop, flop, turn, and river betting; fold, check, call, bet, raise, and all-in actions; short and full all-ins; side pots; seven-card hand evaluation; split pots and odd chips; dealer and blind rotation; busted seats; repeated hands; and a full table restart. All five opponents can use TypeSafe Jev decision models through the native server, with deterministic local rules in `shared/js/PokerComputer.re` always available as a selectable mode and a transparent fallback. Jev is selected by default whenever the server reports it configured.
 
+## Hand history, replay and all-ins
+
+**Hand history** is available beside or below the live controls at private, Jev and local tables. Select a completed hand to step through its actions, jump to a street, scrub, or play it back. If the Jev panel is enabled, replay also shows the original model choice and any policy adjustment alongside the action. Local moves and fallbacks have no Jev annotation. The live table and turn timer continue. **Return to live table** jumps back to the controls on your turn. After losing your stack, choose **Review hands** before restarting.
+
+The browser keeps completed hands only for the current table in memory. Restarting, leaving, or reloading clears them. There is no history API or shared archive. Only cards shown to that viewer at the end of a hand can appear in its replay. An opponent who folded remains hidden on every street, including after face-up testing.
+
+When nobody can bet again, the server exposes the remaining contenders and deals one street every 2.8 seconds before settlement. This includes a covering stack that has matched the final all-in. Open calls or possible side-pot betting keep hands private. No human clock runs during the runout.
+
+Percentages are showdown equity (ties split equally, not side-pot payout estimates). Known hands use exact enumeration from the flop onward. Preflop estimates use 4,096 deterministic samples. Replays use only the board up to that step and the hands eventually shown. Unknown active hands are sampled as random hands and labeled as estimates, not inferred from future cards or Jev confidence. Folded cards are excluded from the calculation.
+
+### Storage boundary and future PostgreSQL backing
+
+`PokerArchive.source` supplies a viewer's newest-first summaries and a cancellable read for a selected hand. `PokerReplay` consumes that interface, not live engine snapshots. The current `PokerHistory` recorder uses the authorized stream and `PokerArchive.memory`. Replay frames contain only the board through that step, public seat information, the action, pot and optional Jev attribution. Allowed pocket pairs appear once per hand, separate from the frames. The types contain no deck, seed, invite, or credentials.
+
+For the future PostgreSQL implementation:
+
+- Have the **native server** own game state and ordered actions. Use a durable game ID, hand number within that game and monotonic revision; a restart creates a new game. An invite is not a reader credential. Authenticate a reconnecting player and check their original seat membership on both list and detail reads.
+- Commit each accepted transition, its private server checkpoint, and any settlement atomically with a revision guard and idempotency key. Persist pending deadlines so a new process can resume a runout or deal once. Do not keep a transaction open during Jev inference or while waiting on a player. Never restore authoritative state from browser history.
+- Keep private cards and stock server-only. Project the permitted seats and cards for each viewer **before** serialization, including on historical reads. Query summaries separately from ordered detail; never grant the browser direct SQL access. Preserve native WebSockets and PostgreSQL `LISTEN`/`NOTIFY` for changes. Notifications should carry identifiers and revisions, not hands; catch up from committed rows after reconnecting.
+
+This is an integration contract, not an active database or migration. No PostgreSQL connection is required for this version.
+
 ## Presentation, decision log, and sound
 
 The SVG deck uses mirrored indices, conventional pip layouts and two-way illustrated courts. The full card name is available to assistive technology. The browser deals two clockwise passes from the pack starting left of the dealer, then turns up the player's cards. Seat numbers increase clockwise from the human at the bottom, so seat 1 sits at the lower left on both desktop and mobile. Each flip rotates a single clipped sheet, swapping the suit-free back for the printed face only when edge-on. The stock sinks by one sheet per pitch, including the community cards. Folded cards turn down and slide into a separate, loose muck pile. Each back appears as its sheet lands; the stock never grows on a fold. Both piles reset on the next deal and use only public counts, not the hidden deck or opponents' card values. Folding before a reveal cancels it; folding mid-turn reverses the same sheet from its current angle, without flashing the full face. Opponent faces are not rendered until the server reveals them. Even an immediate all-in waits for both cards in that hand to land before turning them over. The board waits for the private deal, then pitches only new cards in street order. These delays use the actual animations, not a timer that can drift from the display or slow down betting. The layout reserves space for betting below the felt or beside it in short landscape windows. `prefers-reduced-motion` skips card movement and shows the settled piles immediately. For a mounted deployment, see [Cloudflare Containers](../../docs/cloudflare-containers.md).
@@ -134,7 +156,7 @@ dune exec demos/poker/tests/native/jev_decision_test.exe
 dune exec demos/poker/tests/native/poker_protocol_test.exe
 ```
 
-The engine tests cover deck integrity, seven-card evaluation and ties, deterministic SSR/deal behavior, betting contributions, illegal under-raises, short all-ins, fold wins, automatic all-in runouts, side pots, odd chips, and chip conservation. The separate Jev suite uses offline response fixtures to test privacy, legal choices, sizing, short calls, 75o facing a large raise, postflop folds, draws, decision attribution and malformed answers. It does not measure live Jev performance. The stream protocol suite checks public-state privacy, showdown eligibility, exact native snapshots, versioned action intents, direct native-to-Jev request construction, private seating, per-viewer redaction, host transfer and disconnects.
+The engine tests cover deck integrity, seven-card evaluation and ties, deterministic SSR/deal behavior, betting contributions, illegal under-raises, short all-ins, fold wins, automatic and paced all-in runouts, side pots, odd chips, chip conservation, equity against the seven-card evaluator, replay accuracy and folded-hand redaction. The separate Jev suite uses offline response fixtures to test privacy, legal choices, sizing, short calls, 75o facing a large raise, postflop folds, draws, decision attribution and malformed answers. It does not measure live Jev performance. The stream protocol suite checks public-state privacy, showdown eligibility, exact native snapshots, versioned action intents, direct native-to-Jev request construction, private seating, per-viewer redaction, host transfer and disconnects.
 
 ## Structure
 

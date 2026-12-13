@@ -38,6 +38,7 @@ let createGame = (~seed=731_927, ()) => {
   nextCard: 0,
   handNumber: 0,
   handOver: false,
+  awardedPot: 0,
   history: [|"Take a seat. Deal when you are ready."|],
   result: "Six-handed Texas Hold'em. Play chips only.",
   rngSeed: seed,
@@ -241,12 +242,32 @@ let wager = (player: player, target) => {
   };
 };
 
-let rec progress = (game: game) =>
-  if (contenderCount(game) == 1) {
-    awardFold(game);
-  } else if (bettingRoundComplete(game)) {
-    advanceStreet(game);
-  } else {
+/* There is no further decision when every contender is all-in, or only
+   one player covers the others and has already matched the last wager.
+   A pending call (including the last side-pot call) must never reveal cards. */
+type roundStatus = AwaitingAction | RoundClosed | BettingLocked;
+
+let roundStatus = (game: game) =>
+  switch (game.players->Js.Array.filter(~f=canAct)) {
+  | [||] => BettingLocked
+  | [|only|] => only.streetCommitted == game.currentBet ? BettingLocked : AwaitingAction
+  | actors =>
+    actors->Js.Array.every(~f=p => p.hasActed && p.streetCommitted == game.currentBet)
+      ? RoundClosed : AwaitingAction
+  };
+
+let isRunout = (game: game) =>
+  game.handNumber > 0 && !game.handOver && game.currentPlayer == None
+  && contenderCount(game) > 1 && roundStatus(game) == BettingLocked;
+
+/* Synchronous simulations can still play through to settlement. Live tables
+   stop at each locked street; their one shared timer advances the real deck. */
+let rec progress = (~paced=false, game: game) =>
+  switch (roundStatus(game)) {
+  | _ when contenderCount(game) == 1 => awardFold(game)
+  | BettingLocked when paced => {...game, currentPlayer: None}
+  | BettingLocked | RoundClosed => advanceStreet(~paced, game)
+  | AwaitingAction =>
     let origin =
       switch (game.currentPlayer) {
       | Some(index) => index
@@ -257,17 +278,6 @@ let rec progress = (game: game) =>
     let next = nextWhere(needsAction, game.players, origin);
     {...game, currentPlayer: next};
   }
-and bettingRoundComplete = (game: game) => {
-  let actors = game.players->Js.Array.filter(~f=canAct);
-  switch (actors) {
-  | [||] => true
-  | [|onlyActor|] => onlyActor.streetCommitted == game.currentBet
-  | _ =>
-    actors->Js.Array.every(~f=player =>
-      player.hasActed && player.streetCommitted == game.currentBet
-    )
-  };
-}
 and awardFold = (game: game) => {
   let winnerIndex =
     switch (nextWhere(isContender, game.players, -1)) {
@@ -293,6 +303,7 @@ and awardFold = (game: game) => {
     players,
     currentPlayer: None,
     handOver: true,
+    awardedPot: amount,
     result,
   }->addHistory(result);
 }
@@ -321,19 +332,19 @@ and resetStreet = (game: game, street) => {
     currentPlayer: Some(game.dealer),
   };
 }
-and advanceStreet = (game: game) =>
+and advanceStreet = (~paced=false, game: game) =>
   switch (game.street) {
   | Preflop =>
     let next = game->drawBoard(3)->resetStreet(Flop);
     let labels = next.board->Js.Array.map(~f=PokerHand.cardLabel);
     let text = "Flop: " ++ labels->Js.Array.reduce(~f=(a, b) => a ++ " " ++ b, ~init="");
-    progress(next->addHistory(text));
+    progress(~paced, next->addHistory(text));
   | Flop =>
     let next = game->drawBoard(1)->resetStreet(Turn);
-    progress(next->addHistory("Turn: " ++ PokerHand.cardLabel(next.board[3])));
+    progress(~paced, next->addHistory("Turn: " ++ PokerHand.cardLabel(next.board[3])));
   | Turn =>
     let next = game->drawBoard(1)->resetStreet(River);
-    progress(next->addHistory("River: " ++ PokerHand.cardLabel(next.board[4])));
+    progress(~paced, next->addHistory("River: " ++ PokerHand.cardLabel(next.board[4])));
   | River => settleShowdown(game)
   | Lobby
   | Showdown => game
@@ -455,12 +466,13 @@ and settleShowdown = (game: game) => {
     players,
     street: Showdown,
     handOver: true,
+    awardedPot: potTotal(game),
     currentPlayer: None,
     result,
   }->addHistory(result);
 };
 
-let applyAction = (game: game, index: int, action: action): result(game, string) => {
+let applyAction = (~paced=false, game: game, index: int, action: action): result(game, string) => {
   let options = legalOptions(game, index);
   let player = game.players[index];
   let valid =
@@ -548,13 +560,13 @@ let applyAction = (game: game, index: int, action: action): result(game, string)
       minRaise,
       currentPlayer: Some(index),
     };
-    Ok(progress(next->addHistory(player.name ++ " " ++ label)));
+    Ok(progress(~paced, next->addHistory(player.name ++ " " ++ label)));
   };
 };
 
 /* Solo play stops if the human busts. At a shared table nobody has to
    occupy the engine's seat zero, and the host can watch after busting. */
-let dealHand = (~requireSeatZero, game: game): result(game, string) => {
+let dealHand = (~paced=false, ~requireSeatZero, game: game): result(game, string) => {
   if (!game.handOver && game.handNumber > 0) {
     Error("Finish this hand before dealing another.");
   } else if (requireSeatZero && game.players[humanIndex].chips <= 0) {
@@ -599,7 +611,6 @@ let dealHand = (~requireSeatZero, game: game): result(game, string) => {
       };
     let headNumber = game.handNumber + 1;
     let initial = {
-      ...game,
       players,
       dealer,
       smallBlind,
@@ -613,6 +624,8 @@ let dealHand = (~requireSeatZero, game: game): result(game, string) => {
       nextCard: 0,
       handNumber: headNumber,
       handOver: false,
+      awardedPot: 0,
+      history: [||],
       result: "Hand " ++ string_of_int(headNumber) ++ " is underway.",
       rngSeed,
     };
@@ -663,10 +676,10 @@ let dealHand = (~requireSeatZero, game: game): result(game, string) => {
       ++ " | " ++ withBig.players[dealer].name ++ " deals; blinds "
       ++ string_of_int(withBig.players[smallBlind].streetCommitted) ++ "/"
       ++ string_of_int(withBig.players[bigBlind].streetCommitted);
-    Ok(progress(withBig->addHistory(blindHistory)));
+    Ok(progress(~paced, withBig->addHistory(blindHistory)));
   };
 };
 
-let startHand = game => dealHand(~requireSeatZero=true, game);
+let startHand = (~paced=false, game) => dealHand(~paced, ~requireSeatZero=true, game);
 
 let restart = (~seed=731_927, ()) => createGame(~seed, ());

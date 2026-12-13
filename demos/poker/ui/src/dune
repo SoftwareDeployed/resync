@@ -44,7 +44,7 @@
  (deps
   (package resync)
   (:entry app/demos/poker/ui/src/Index.re.js)
-  Index.css style.css cards.css play.css bootstrap.js
+  Index.css style.css cards.css play.css replay.css bootstrap.js
   (universe))
  (action
   (progn

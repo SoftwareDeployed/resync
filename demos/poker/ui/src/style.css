@@ -323,10 +323,6 @@ main { width: min(1480px, calc(100% - 48px)); margin: 0 auto; }
 .hand-facts dd { margin: 0; color: #d6dfd7; font-variant-numeric: tabular-nums; }
 .rail-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .rail-heading > span:last-child { color: #62756a; font-size: 9px; }
-.history-card ol { max-height: 360px; overflow-y: auto; margin: 12px 0 0; padding: 0; list-style: none; }
-.history-card li { position: relative; padding: 9px 0 9px 13px; border-top: 1px solid #243128; color: #aebcb1; font-size: 11px; line-height: 1.45; }
-.history-card li::before { content: ""; position: absolute; left: 0; top: 15px; width: 4px; height: 4px; border-radius: 50%; background: #61776a; }
-.history-card li:first-child { color: #e1c685; }
 .room-rail .fair-play-note { padding: 0 8px; color: #66796d; font-size: 10px; }
 .room-footer { width: min(1480px, calc(100% - 48px)); margin: 0 auto; display: flex; justify-content: space-between; gap: 20px; padding: 19px 0 26px; border-top: 1px solid #202c26; color: #596b60; font-size: 9px; letter-spacing: .08em; }
 
@@ -409,7 +405,6 @@ main { width: min(1480px, calc(100% - 48px)); margin: 0 auto; }
   .game-layout { grid-template-columns: 1fr; }
   .room-rail { display: grid; grid-template-columns: 1fr 1fr; align-items: start; }
   .room-rail .fair-play-note { grid-column: 1 / -1; }
-  .history-card ol { max-height: 220px; }
 }
 
 @media (max-width: 700px) {

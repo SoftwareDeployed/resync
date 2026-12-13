@@ -83,7 +83,6 @@
       overflow-y: auto; overscroll-behavior: contain;
       scrollbar-width: thin; scrollbar-color: #405247 transparent;
     }
-    .table-column ~ .room-rail .history-card ol { max-height: none; }
   }
   @media (max-height: 670px) {
     .table-column .board-label { display: none; }

@@ -76,6 +76,12 @@ let make = () => {
   let (game, setGame) = React.useState(() => PokerEngine.createGame());
   PokerCard.useMotion(game);
   let (room, setRoom) = React.useState(() => PokerStreamClient.solo);
+  let (history, setHistory) = React.useState(() => PokerHistory.empty);
+  let archive = React.useMemo1(() => PokerArchive.memory(history.hands), [|history.hands|]);
+  let (reviewingBust, setReviewingBust) = React.useState(() => false);
+  let liveOdds = React.useMemo2(
+    () => PokerHistory.liveEquity(game, room.faceUpSeats), (game, room.faceUpSeats),
+  );
   let shared = room.players > 0;
   let sittingOut = index => Array.exists(i => i == index, room.sittingOut);
   let away = sittingOut(PokerEngine.humanIndex);
@@ -93,6 +99,7 @@ let make = () => {
   let gameRef = React.useRef(game);
   let streamRef = React.useRef(None);
   let jevLogId = React.useRef(0);
+  let pendingJev = React.useRef(None: option(PokerArchive.jev));
   let soundEnabledRef = React.useRef(false);
   gameRef.current = game;
 
@@ -168,6 +175,10 @@ let make = () => {
         ~onState=(next, nextRoom: PokerStreamClient.room) => {
           let current = gameRef.current;
           setRoom(_ => nextRoom);
+          let jev = nextRoom.players == 0 ? pendingJev.current : None;
+          pendingJev.current = None;
+          setHistory(previous => PokerHistory.record(~jev?, previous, next, nextRoom.faceUpSeats));
+          if (next.handNumber == 0) {setReviewingBust(_ => false)};
           if (nextRoom.players > 0 || next.handNumber == 0) {
             setMessage(_ => "");
           };
@@ -195,6 +206,11 @@ let make = () => {
         },
         ~onThinking=seat => setThinkingSeat(_ => Some(seat)),
         ~onDecision=(event: PokerStreamClient.jevDecision) => {
+          pendingJev.current = Some({
+            seat: event.seat, number: event.handNumber, street: event.street,
+            model: event.decision.model, choice: event.decision.modelChoice,
+            adjustment: event.decision.adjustment,
+          });
           logJevDecision(event.seat, event.handNumber, event.street, event.actionLabel, event.decision);
           setMessage(_ => "");
         },
@@ -260,7 +276,7 @@ let make = () => {
     | Connecting => "Connecting to the table stream..."
     | Connected =>
       if (away) {
-        "Sitting out. You’ll disconnect after 10 minutes of inactivity.";
+        "Sitting out. You'll disconnect after 10 minutes of inactivity.";
       } else if (game.handNumber == 0) {
         if (!shared) {
           "Deal to play against five computer opponents, or start a private table.";
@@ -286,7 +302,11 @@ let make = () => {
             | _ => " is considering the action"
             }
           )
-        | None => "Completing the board"
+        | None =>
+          switch (liveOdds) {
+          | Some(value) => value.estimated ? "All-in: estimated equity" : "All-in: exact equity"
+          | None => "Completing the board"
+          }
         };
       }
     };
@@ -417,7 +437,12 @@ let make = () => {
                      game
                      index
                      sittingOut={sittingOut(index)}
-                     faceUp={!shared && Array.mem(index, room.faceUpSeats)}
+                     faceUp={Array.mem(index, room.faceUpSeats)}
+                     equity={switch (liveOdds) {
+                     | Some(odds) when PokerEngine.isContender(game.players[index]) =>
+                       Some(PokerReplay.percentage(odds.percent[index]))
+                     | _ => None
+                     }}
                    />
                  )->React.array}
               </div>
@@ -447,7 +472,8 @@ let make = () => {
                   {React.string(shared ? "PRIVATE TABLE" : game.handNumber == 0 ? "TEXAS HOLD'EM" : "YOUR DECISION")}
                 </span>
                 <strong>
-                  {React.string(away ? "Sitting out" : shared ? privateTurn : game.handNumber == 0 ? "Choose how to play" :
+                  {React.string(away ? "Sitting out" : liveOdds != None ? "Running out the board" :
+                     shared ? privateTurn : game.handNumber == 0 ? "Choose how to play" :
                      game.handOver ? "Hand complete" : game.currentPlayer == Some(0) ? "Choose a legal action" : "Opponents are playing")}
                 </strong>
               </div>
@@ -469,7 +495,7 @@ let make = () => {
                      setMessage(_ => "");
                      sendIntent(PokerStreamClient.resume);
                    }}>
-                     {React.string("I’m back")}
+                     {React.string("I'm back")}
                    </button>
                    {shared
                       ? <button type_="button" onClick={_ => sendIntent(PokerStreamClient.leave)}>
@@ -623,13 +649,19 @@ let make = () => {
             </div>
             <p> {React.string("You have 30 seconds. In the last 10, tap +10s to use your bank. Only extra time used is charged. After a minute, you earn 1s every 15s of play, up to 30s. Alerts sound only on your turn, with 5s left.")} </p>
           </section>
+          <PokerReplay
+            source=archive
+            handNumber=game.handNumber
+            actions=game.history
+            myTurn={isConnected && game.currentPlayer == Some(PokerEngine.humanIndex)}
+          />
           {shared || !showJevDecisions ? React.null :
           <section className="rail-card jev-log-card" ariaLabelledby="jev-log-title">
             <div className="rail-heading">
               <h2 id="jev-log-title"> {React.string("Jev decision log")} </h2>
               <span> {React.string("Latest first")} </span>
             </div>
-            <p className="jev-log-intro"> {React.string("The heading shows the play. Probabilities describe Jev’s original choice, not the odds of winning. Local fallbacks are omitted.")} </p>
+            <p className="jev-log-intro"> {React.string("The heading shows the play. Probabilities describe Jev's original choice, not the odds of winning. Local fallbacks are omitted.")} </p>
             {Array.length(jevLog) == 0
                ? <p className="jev-log-empty"> {React.string("No Jev decisions yet.")} </p>
                : <ol>
@@ -703,17 +735,6 @@ let make = () => {
               <div> <dt> {React.string("Chip value")} </dt> <dd> {React.string(string_of_int(PokerEngine.chipTotal(game)))} </dd> </div>
             </dl>
           </section>
-          <section className="rail-card history-card">
-            <div className="rail-heading">
-              <span className="eyebrow"> {React.string("ACTION HISTORY")} </span>
-              <span> {React.string("Latest first")} </span>
-            </div>
-            <ol>
-              {Array.init(Array.length(game.history), index =>
-                 <li key={string_of_int(index) ++ game.history[index]}> {React.string(game.history[index])} </li>
-               )->React.array}
-            </ol>
-          </section>
           <p className="fair-play-note">
             {React.string(
                shared || jevStatus == Unavailable
@@ -728,12 +749,16 @@ let make = () => {
       <span> {React.string("UNIVERSAL REASON REACT")} </span>
       <span> {React.string("SSR lobby | server-streamed hands | standard 52-card deck")} </span>
     </footer>
-    {felted
+    {felted && !reviewingBust
        ? <div className="felted-overlay" role="dialog" ariaModal={true} ariaLabelledby="felted-title" ariaDescribedby="felted-description">
            <div className="felted-dialog">
              <span className="eyebrow"> {React.string("HAND COMPLETE")} </span>
              <h2 id="felted-title"> {React.string("You are felted")} </h2>
              <p id="felted-description"> {React.string(isConnected ? "Your stack is empty. Restart the table for a fresh set of play chips." : "Your stack is empty and the table is disconnected. Reload to reconnect.")} </p>
+             <button className="review-bust" type_="button" onClick={_ => {
+               setReviewingBust(_ => true);
+               PokerReplay.showHistory();
+             }}> {React.string("Review hands")} </button>
              <button className="primary-action" type_="button" disabled={!isConnected} autoFocus={true} onClick={_ => restart()}>
                {React.string("Restart table")}
              </button>

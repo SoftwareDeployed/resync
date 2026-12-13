@@ -1,6 +1,6 @@
 (executable
  (name poker_engine_test)
- (modules poker_engine_test)
+ (modules poker_engine_test EquityCases HistoryCases)
  (libraries
   alcotest
   poker_native

@@ -69,21 +69,25 @@ let broadcast t =
 let rec commit t (game : game) =
   match game.currentPlayer with
   | Some i when not (occupied t i) || sitting_out t i ->
-      Result.bind (PokerEngine.applyAction game i Fold) (commit t)
+      Result.bind (PokerEngine.applyAction ~paced:true game i Fold) (commit t)
   | _ ->
       t.game <- game;
       broadcast t;
       (* One timer for the whole table, never one per socket. Each commit
          replaces the game record. A lobby reset, early deal or departure
          therefore invalidates this callback, even if hand numbers repeat. *)
-      if game.handOver && can_deal t then
+      if PokerEngine.isRunout game then
+        t.after_hand (fun () ->
+            if t.game == game && count t >= 2 then
+              ignore (commit t (PokerEngine.advanceStreet ~paced:true game)))
+      else if game.handOver && can_deal t then
         t.after_hand (fun () ->
             if t.game == game && can_deal t then ignore (deal t));
       Ok ()
 
 and deal t =
   let game = { t.game with players = seated_players t } in
-  Result.bind (PokerEngine.dealHand ~requireSeatZero:false game) (commit t)
+  Result.bind (PokerEngine.dealHand ~paced:true ~requireSeatZero:false game) (commit t)
 
 let sit table seat connection =
   table.seats.(seat) <- Some connection;
@@ -108,7 +112,7 @@ let join ~code ~send ~clock =
       | Some seat -> sit t seat { send; clock }
 
 let play t seat clock action =
-  Result.bind (PokerEngine.applyAction t.game seat action) (fun next ->
+  Result.bind (PokerEngine.applyAction ~paced:true t.game seat action) (fun next ->
       PokerClock.finish_turn clock;
       commit t next)
 

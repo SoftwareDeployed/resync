@@ -42,7 +42,7 @@ type view = Native_snapshot | Normal | Solo_face_up
 let player_json ~view ~game index (player : player) =
   let reveal =
     view = Native_snapshot || index = PokerEngine.humanIndex
-    || ((view = Solo_face_up || (game.handOver && game.street = Showdown))
+    || ((view = Solo_face_up || PokerEngine.isRunout game || (game.handOver && game.street = Showdown))
         && not player.folded && not player.busted)
   in
   `Assoc
@@ -76,6 +76,7 @@ let game_json ~view (game : game) =
       ("nextCard", `Int (if public then 0 else game.nextCard));
       ("handNumber", `Int game.handNumber);
       ("handOver", `Bool game.handOver);
+      ("awardedPot", `Int game.awardedPot);
       ("history", `List (Array.to_list (Array.map (fun entry -> `String entry) game.history)));
       ("result", `String game.result);
       ("rngSeed", `Int (if public then 0 else game.rngSeed)) ]

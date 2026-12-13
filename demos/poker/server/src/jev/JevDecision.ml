@@ -360,7 +360,7 @@ let holding_json snapshot =
   in
   `Assoc (common @ street_info)
 
-(* Engine history is newest first, and spans deals. Only this hand is relevant. *)
+(* Engine history is newest first. Also accept older snapshots spanning deals. *)
 let current_history snapshot =
   let rec take acc = function
     | [] -> acc

@@ -1,7 +1,7 @@
 (library
  (name poker_js)
  (public_name resync.poker_js)
- (modules PokerTypes PokerHand PokerEngine PokerComputer)
+ (modules PokerTypes PokerHand PokerEngine PokerComputer PokerEquity PokerArchive PokerHistory)
  (wrapped false)
  (libraries
   melange.belt

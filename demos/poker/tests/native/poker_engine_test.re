@@ -461,6 +461,8 @@ let () =
         Alcotest.test_case("wheel and straight ordering", `Quick, evaluatorOrdersWheelAndPairs),
         Alcotest.test_case("full houses and equal hands", `Quick, evaluatorHandlesFullHousesAndTies),
       ]),
+      ("equity", EquityCases.cases),
+      ("history", HistoryCases.cases),
       ("deck", [
         Alcotest.test_case("shuffle contains every card once", `Quick, shuffledDeckHasEveryCardOnce),
         Alcotest.test_case("public stock and muck track deals and folds", `Quick, pileAccounting),

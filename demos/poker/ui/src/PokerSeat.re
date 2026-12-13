@@ -10,11 +10,10 @@ let initials = name => {
 };
 
 [@react.component]
-let make = (~game: game, ~index: int, ~sittingOut: bool, ~faceUp: bool) => {
+let make = (~game: game, ~index: int, ~sittingOut: bool, ~faceUp: bool, ~equity: option(string)) => {
   let player = game.players[index];
   let active = game.currentPlayer == Some(index);
-  let showdown = game.handOver && game.street == Showdown;
-  let reveal = index == PokerEngine.humanIndex || ((showdown || faceUp) && !player.folded && !player.busted);
+  let reveal = faceUp && (index == PokerEngine.humanIndex || PokerEngine.isContender(player));
   let hasCards = Array.length(player.holeCards) > 0;
   let classes =
     "seat seat-"
@@ -66,9 +65,16 @@ let make = (~game: game, ~index: int, ~sittingOut: bool, ~faceUp: bool) => {
     </div>
     <div className="seat-panel">
       <strong> {React.string(player.name)} </strong>
-      <span className="stack">
-        {React.string(sittingOut ? "Sitting out" : string_of_int(player.chips) ++ " chips")}
-      </span>
+      {switch (equity) {
+       | Some(value) =>
+         <span className="stack live-equity" ariaLabel={player.name ++ " showdown equity: " ++ value}>
+           {React.string(value)}
+         </span>
+       | None =>
+         <span className="stack">
+           {React.string(sittingOut ? "Sitting out" : string_of_int(player.chips) ++ " chips")}
+         </span>
+       }}
       {sittingOut || player.lastAction == ""
          ? React.null
          : <span

@@ -1,7 +1,7 @@
 (library
  (name poker_native)
  (public_name resync.poker_native)
- (modules PokerTypes PokerHand PokerEngine PokerComputer)
+ (modules PokerTypes PokerHand PokerEngine PokerComputer PokerEquity PokerArchive PokerHistory)
  (wrapped false)
  (libraries
   server-reason-react.belt
