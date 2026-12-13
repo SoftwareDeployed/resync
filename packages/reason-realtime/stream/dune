@@ -1,1 +1,1 @@
-(dirs src native test)
+(dirs src native test test-fetch)
