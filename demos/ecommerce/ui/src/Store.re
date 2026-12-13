@@ -120,7 +120,7 @@ module StoreDef =
                | None => None
                },
            encodeSubscription: RealtimeSubscription.encode,
-           eventUrl: Constants.event_url,
+           eventUrl: UniversalRouter.publicPath(Constants.event_url),
            baseUrl: Constants.base_url,
          },
          ~setTimestamp=setConfigTimestamp,
