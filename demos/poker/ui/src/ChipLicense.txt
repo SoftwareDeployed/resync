@@ -1,0 +1,14 @@
+Casino Chip artwork attribution
+
+Original work: Casino Chip.svg by CellarDoor85
+Source: https://upload.wikimedia.org/wikipedia/commons/a/a6/Casino_Chip.svg
+License: Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)
+License text: https://creativecommons.org/licenses/by-sa/4.0/legalcode
+License summary: https://creativecommons.org/licenses/by-sa/4.0/
+
+Modifications in this demo:
+The artwork was simplified and redrawn as inline SVG, recolored into blue,
+green, gold, orange, and red wager tiers, and repeated in overlapping static
+stacks whose chip count varies with the bet size. Light edge and ring cutouts
+are preserved. The modified inline artwork is distributed under CC BY-SA 4.0.
+No external image is requested at runtime.
