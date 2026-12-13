@@ -209,6 +209,15 @@ let legalOptions = (game: game, index): legalOptions => {
   };
 };
 
+/* A raise first calls, then adds a fraction of the resulting pot. The
+   engine accepts a total street target, not the number of chips to add.
+   An opening bet has currentBet = callAmount = 0. */
+let potFractionTarget =
+    (~pot, ~currentBet, ~callAmount, ~minimum, ~maximum, numerator, denominator) => {
+  let increment = (pot + callAmount) * numerator / denominator;
+  max(minimum, min(maximum, currentBet + increment));
+};
+
 let actionName = action =>
   switch (action) {
   | Fold => "fold"

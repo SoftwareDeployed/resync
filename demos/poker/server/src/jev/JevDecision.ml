@@ -65,6 +65,8 @@ type probability = { action : string; value : float }
 
 type decision = {
   kind : string;
+  model_choice : string;
+  adjustment : string option;
   amount : int option;
   model : string;
   confidence : float;
@@ -282,77 +284,216 @@ let public_player_json (player : public_player) =
       ("stack", `Int player.stack);
       ("street_committed", `Int player.street_committed);
       ("total_committed", `Int player.total_committed);
-      ("folded", `Bool player.folded);
-      ("all_in", `Bool player.all_in);
-      ("busted", `Bool player.busted);
-      ("has_acted", `Bool player.has_acted);
-      ("can_raise", `Bool player.can_raise);
-      ("last_action", `String player.last_action) ]
+      ("status", `String (if player.busted then "out" else if player.folded then "folded"
+                           else if player.all_in then "all-in" else "active")) ]
 
-let legal_options_json (options : legal_options) =
-  `Assoc
-    [ ("can_fold", `Bool options.can_fold);
-      ("can_check", `Bool options.can_check);
-      ("can_call", `Bool options.can_call);
-      ("call_amount", `Int options.call_amount);
-      ("can_bet", `Bool options.can_bet);
-      ("min_bet", `Int options.min_bet);
-      ("max_bet", `Int options.max_bet);
-      ("can_raise", `Bool options.can_raise);
-      ("min_raise_to", `Int options.min_raise_to);
-      ("max_raise_to", `Int options.max_raise_to);
-      ("can_all_in", `Bool options.can_all_in) ]
-
-let position (snapshot : snapshot) =
-  if snapshot.acting_seat = snapshot.dealer then "dealer/button"
-  else if snapshot.acting_seat = snapshot.small_blind then "small blind"
-  else if snapshot.acting_seat = snapshot.big_blind then "big blind"
+let position (s : snapshot) =
+  if s.acting_seat = s.dealer then
+    if s.dealer = s.small_blind then "heads-up button / small blind" else "button"
+  else if s.acting_seat = s.small_blind then "small blind"
+  else if s.acting_seat = s.big_blind then "big blind"
   else
-    let offset = (snapshot.acting_seat - snapshot.dealer + 6) mod 6 in
-    match offset with
-    | 1 -> "first after button"
-    | 2 -> "second after button"
-    | 3 -> "third after button"
-    | 4 -> "fourth after button"
-    | _ -> "fifth after button"
+    (* Skip empty seats, but not players who folded during this hand. *)
+    let distance seat = (s.dealer - seat + 6) mod 6 in
+    let between = List.filter (fun (p : public_player) ->
+        not p.busted && p.seat <> s.dealer && distance p.seat < distance s.acting_seat)
+      s.players in
+    match List.length between with
+    | 0 -> "cutoff"
+    | 1 -> "hijack"
+    | _ -> "under the gun"
 
-let action_criteria (options : legal_options) =
-  let criteria = ref [] in
-  let add allowed name description = if allowed then criteria := (name, `String description) :: !criteria in
-  add options.can_fold "fold" "Discard this hand and contest no further chips.";
-  add options.can_check "check" "Pass the action without adding chips.";
-  add options.can_call "call"
-    (Printf.sprintf "Match the current wager for %d chips." options.call_amount);
-  add options.can_bet "bet"
-    (Printf.sprintf "Open the betting with a target from %d to %d chips."
-       options.min_bet options.max_bet);
-  add options.can_raise "raise"
-    (Printf.sprintf "Raise to a total street wager from %d to %d chips."
-       options.min_raise_to options.max_raise_to);
-  add options.can_all_in "all_in" "Commit all remaining chips with the all-in action.";
-  List.rev !criteria
+let native_card (card : card) : PokerTypes.card =
+  let suit = match card.suit with
+    | "clubs" -> PokerTypes.Clubs | "diamonds" -> Diamonds
+    | "hearts" -> Hearts | "spades" -> Spades | _ -> invalid ()
+  in
+  { rank = card.rank; suit }
 
-let sizing_criteria (options : legal_options) =
-  if options.can_bet || options.can_raise then
-    [ ("minimum", `String "Use the minimum legal bet or raise target.");
-      ("half_pot", `String "Use a half-pot-sized target, clamped to the legal limits.");
-      ("pot", `String "Use a pot-sized target, clamped to the legal limits.");
-      ("all_in", `String "Use the maximum legal target, committing the full stack.") ]
+let holding snapshot =
+  match snapshot.acting_player.hole_cards with
+  | [ a; b ] ->
+      JevPolicy.analyze (native_card a) (native_card b)
+        (Array.of_list (List.map native_card snapshot.board))
+  | _ -> invalid ()
+
+(* A short call cannot win the excess committed to a higher side pot.
+   Folded players' contributions still count. *)
+let contestable_after_call request =
+  let call = request.legal_options.call_amount in
+  let cap = request.snapshot.acting_player.total_committed + call in
+  List.fold_left
+    (fun pot (p : public_player) -> pot + min cap p.total_committed)
+    call request.snapshot.players
+
+let bet_context request =
+  let actor = request.snapshot.acting_player in
+  let call = request.legal_options.call_amount in
+  let pct n d = `Float (Float.round (1000. *. float n /. float (max 1 d)) /. 10.) in
+  let pot = contestable_after_call request in
+  let active = List.filter (fun (p : public_player) ->
+      p.seat <> actor.seat && not (p.folded || p.busted)) request.snapshot.players in
+  let deepest = List.fold_left (fun chips (p : public_player) ->
+      let outstanding = max 0 (request.snapshot.current_bet - p.street_committed) in
+      max chips (p.stack - outstanding)) 0 active in
+  let effective = min deepest (actor.stack - call) in
+  `Assoc [
+    "opponents_in_hand", `Int (List.length active);
+    "big_blind", `Int PokerEngine.bigBlindAmount;
+    "call_chips", `Int call;
+    "call_in_big_blinds", `Float (float call /. float PokerEngine.bigBlindAmount);
+    "stack_at_risk_pct", pct call actor.stack;
+    "effective_stack_behind_after_call", `Int effective;
+    "contestable_pot_after_call", `Int pot;
+    "break_even_equity_pct", pct call pot;
+    "cost", `String (if call = 0 then "free check" else if 3 * call >= pot then "expensive"
+                      else if 6 * call <= pot then "cheap" else "moderate") ]
+
+let holding_json snapshot =
+  let hand = holding snapshot in
+  let common = [ "starting_hand", `String hand.startingHand ] in
+  let street_info =
+    if snapshot.street = "preflop" then [ "low_offsuit_nonpair", `Bool hand.weakOffsuitStart ]
+    else [ "made_hand", `String hand.madeHand;
+           "next_card_straight_or_flush_outs", `Int hand.drawCards;
+           "cards_to_come", `Int (5 - List.length snapshot.board) ]
+  in
+  `Assoc (common @ street_info)
+
+(* Engine history is newest first, and spans deals. Only this hand is relevant. *)
+let current_history snapshot =
+  let rec take acc = function
+    | [] -> acc
+    | item :: rest ->
+        let acc = `String item :: acc in
+        if String.starts_with ~prefix:"Hand " item then acc else take acc rest
+  in
+  take [] snapshot.history
+
+(* One menu drives both the model's choices and the chip targets we accept.
+   Do not let "minimum" turn into a 20-chip default on every street. *)
+let sizing_targets (snapshot : snapshot) (options : legal_options) =
+  if not (options.can_bet || options.can_raise) then []
   else
-    [ ("not_applicable", `String "No bet or raise is legal for this decision.") ]
+    let minimum, maximum =
+      if options.can_bet then options.min_bet, options.max_bet
+      else options.min_raise_to, options.max_raise_to
+    in
+    let fraction =
+      PokerEngine.potFractionTarget ~pot:snapshot.pot ~currentBet:snapshot.current_bet
+        ~callAmount:options.call_amount ~minimum ~maximum
+    in
+    let candidates =
+      if snapshot.street = "preflop" then
+        [ "minimum", minimum; "half_pot", fraction 1 2; "pot", fraction 1 1 ]
+      else
+        [ "half_pot", fraction 1 2; "third_pot", fraction 1 3;
+          "three_quarters", fraction 3 4; "pot", fraction 1 1 ]
+    in
+    (* Clamping can make multiple labels identical. Don't offer generic
+       sizes that would silently shove: all_in has its own action. *)
+    let distinct =
+      List.fold_left (fun sizes ((_, target) as size) ->
+          if target = maximum || List.exists (fun (_, n) -> n = target) sizes
+          then sizes else size :: sizes) [] candidates |> List.rev
+    in
+    match distinct with
+    | [] when minimum = maximum -> []
+    | [] ->
+        (* Even a third of the pot covers the stack. Offer a legal smaller
+           alternative, leaving a deliberate shove to the action question. *)
+        [ "short_stack", max minimum (snapshot.current_bet + (maximum - snapshot.current_bet) / 2) ]
+    | sizes -> sizes
 
-let action_names request = List.map fst (action_criteria request.legal_options)
-let sizing_names request = List.map fst (sizing_criteria request.legal_options)
+(* No folding a free check, betting into an empty side pot, or presenting an
+   all-in call twice. The same menu validates every answer on the way back. *)
+type menu = {
+  actions : (string * Yojson.Safe.t) list;
+  sizes : (string * int) list;
+  ask_price : bool;
+  ask_aggression : bool;
+}
+
+let menu request =
+  let s = request.snapshot and o = request.legal_options in
+  let facing = o.can_call && o.call_amount > 0 && not o.can_check in
+  let opponent_can_act =
+    List.exists (fun (p : public_player) ->
+        p.seat <> s.acting_seat && p.stack > 0 && not (p.folded || p.busted || p.all_in))
+      s.players
+  in
+  let shove = opponent_can_act && o.can_all_in && s.acting_player.stack > o.call_amount in
+  let sizes = if opponent_can_act then sizing_targets s o else [] in
+  let ask_price = facing && o.can_fold in
+  let targets = String.concat ", " (List.map (fun (_, n) -> string_of_int n) sizes) in
+  let actions =
+    [ ask_price, "fold", "Release the hand rather than pay this price.";
+      o.can_check, "check", "See the next action for free.";
+      facing, "call", Printf.sprintf "Pay %d more chips to match the bet." o.call_amount;
+      o.can_bet && sizes <> [], "bet", "Open the betting. Available amounts: " ^ targets;
+      o.can_raise && sizes <> [], "raise", "Raise to one of these street totals: " ^ targets;
+      shove, "all_in", Printf.sprintf "Risk all %d remaining chips." s.acting_player.stack ]
+    |> List.filter_map (fun (allowed, name, desc) ->
+         if allowed then Some (name, `String desc) else None)
+  in
+  { actions; sizes; ask_price; ask_aggression = shove || sizes <> [] }
+
+let sizing_criteria request sizes =
+  let actor = request.snapshot.acting_player in
+  List.map (fun (name, target) ->
+      let cost = target - actor.street_committed in
+      name, `String (Printf.sprintf "%s %d total this street; add %d now, leaving %d."
+        (if request.legal_options.can_bet then "Bet" else "Raise to")
+        target cost (actor.stack - cost))) sizes
+
+let questions request =
+  let m = menu request in
+  let choice instructions criteria =
+    `Assoc [ "type", `String "choice"; "instructions", `String instructions;
+             "criteria", `Assoc criteria ]
+  in
+  let noul instructions =
+    `Assoc [ "type", `String "noul"; "instructions", `String instructions ]
+  in
+  let preflop = request.snapshot.street = "preflop" in
+  let action =
+    if preflop then
+      "Which line fits `holding.starting_hand` from `acting_player.position` at this price? Respect large raises with weak offsuit hands."
+    else
+      "Which line best fits `holding` against the betting so far? Fold missed draws and weak hands facing a bad price. On the river there are no more draws."
+  in
+  let price =
+    if preflop then
+      "Is `holding.starting_hand` too weak to pay `price` against the range suggested by the preflop action? Ignore chips already committed."
+    else
+      "Should you fold to `price` given `holding.made_hand`, draws and opponents still in? Unimproved high cards and missed draws rarely justify expensive calls."
+  in
+  let sizing =
+    if preflop then "If raising, which target fits your position, prior raises and stacks?"
+    else "If betting or raising, which size suits this board and the stacks? Consider smaller on dry boards and larger for value or protection on connected boards. Fractions use the pot after calling."
+  in
+  `Assoc (
+    [ "action", choice action m.actions ]
+    @ (if m.ask_price then [ "fold_to_price", noul price ] else [])
+    @ (if m.ask_aggression then [
+         "for_value", noul "Would enough worse hands pay a bet or raise here to make it profitable for value?";
+         "bluff", noul "Would betting or raising as a bluff or semi-bluff make enough better hands fold against these opponents?"
+       ] else [])
+    @ (match m.sizes with
+       | _ :: _ :: _ -> [ "raise_size", choice sizing (sizing_criteria request m.sizes) ]
+       | _ -> []))
 
 let upstream_body ~model request =
   let snapshot = request.snapshot in
   let acting = snapshot.acting_player in
   let state =
     `Assoc
-      [ ("game", `String "Six-handed Texas Hold'em; play chips only");
+      [ ("game", `String "Six-max no-limit Texas Hold'em; play chips only");
         ("hand_number", `Int snapshot.hand_number);
         ("street", `String snapshot.street);
         ("pot", `Int snapshot.pot);
+        ("price", bet_context request);
+        ("holding", holding_json snapshot);
         ("current_bet", `Int snapshot.current_bet);
         ("min_raise", `Int snapshot.min_raise);
         ("dealer_seat", `Int snapshot.dealer);
@@ -369,31 +510,10 @@ let upstream_body ~model request =
              ("position", `String (position snapshot));
              ("personality", `String acting.personality) ]);
         ("public_players", `List (List.map public_player_json snapshot.players));
-        ("public_action_history", `List (List.map (fun entry -> `String entry) snapshot.history));
-        ("legal_options", legal_options_json request.legal_options) ]
-  in
-  let questions =
-    `Assoc
-      [ ("action",
-         `Assoc
-           [ ("type", `String "choice");
-             ("instructions",
-              `String
-                "Choose exactly one legal poker action for the acting opponent. Use only the supplied public table state and this acting player's two private cards. Do not infer or request any hidden cards.");
-             ("criteria", `Assoc (action_criteria request.legal_options)) ]);
-        ("raise_size",
-         `Assoc
-           [ ("type", `String "choice");
-             ("instructions",
-              `String
-                (if request.legal_options.can_bet || request.legal_options.can_raise then
-                   "Choose the sizing for a bet or raise. This answer is required even if the action choice is fold, check, call, or all_in; sizing is applied only to bet and raise."
-                 else
-                   "No bet or raise is legal, so choose not_applicable."));
-             ("criteria", `Assoc (sizing_criteria request.legal_options)) ]) ]
+        ("public_action_history", `List (current_history snapshot)) ]
   in
   Yojson.Safe.to_string
-    (`Assoc [ ("model", `String model); ("state", state); ("questions", questions) ])
+    (`Assoc [ ("model", `String model); ("state", state); ("questions", questions request) ])
 
 let float_value = function
   | `Float value when classify_float value = FP_normal || classify_float value = FP_zero -> value
@@ -405,26 +525,6 @@ let probability_value = function
       let value = float_value json in
       if value < 0.0 || value > 1.0 then invalid ();
       value
-
-let clamp low high value = max low (min high value)
-
-let sized_target ~choice (snapshot : snapshot) (options : legal_options) =
-  let is_bet = options.can_bet in
-  let minimum = if is_bet then options.min_bet else options.min_raise_to in
-  let maximum = if is_bet then options.max_bet else options.max_raise_to in
-  let target =
-    match choice with
-    | "minimum" -> minimum
-    | "half_pot" ->
-        if is_bet then snapshot.pot / 2
-        else snapshot.current_bet + max snapshot.min_raise (snapshot.pot / 2)
-    | "pot" ->
-        if is_bet then snapshot.pot
-        else snapshot.current_bet + max snapshot.min_raise snapshot.pot
-    | "all_in" -> maximum
-    | _ -> invalid ()
-  in
-  clamp minimum maximum target
 
 let parse_response ~request body =
   try
@@ -447,29 +547,53 @@ let parse_response ~request body =
           field "confidence" fields |> probability_value
       | _ -> invalid ()
     in
+    let noul name =
+      match field name answers with
+      | `Assoc fields when field "type" fields = `String "noul" ->
+          probability_value (field "noul" fields)
+      | _ -> invalid ()
+    in
+    let m = menu request in
     let action_choice, confidence = choice_answer "action" in
-    let sizing_choice, _sizing_confidence = choice_answer "raise_size" in
-    if not (List.mem action_choice (action_names request)) then invalid ();
-    if not (List.mem sizing_choice (sizing_names request)) then invalid ();
+    if not (List.mem_assoc action_choice m.actions) then invalid ();
+    let signals : JevPolicy.signals = {
+      foldToPrice = (if m.ask_price then Some (noul "fold_to_price") else None);
+      aggression = (if m.ask_aggression then Some (noul "for_value", noul "bluff") else None);
+    } in
+    let sizing =
+      match m.sizes with
+      | [] -> None
+      | [ _, target ] -> Some target
+      | sizes ->
+          let name, _ = choice_answer "raise_size" in
+          match List.assoc_opt name sizes with
+          | Some target -> Some target
+          | None -> invalid ()
+    in
     let probabilities_fields =
       match field "probabilities" (match field "action" answers with `Assoc fields -> fields | _ -> invalid ()) with
       | `Assoc fields -> fields
       | _ -> invalid ()
     in
     let probabilities =
-      action_names request
-      |> List.map (fun action ->
+      m.actions
+      |> List.map (fun (action, _) ->
              let value = field action probabilities_fields |> probability_value in
              { action; value })
     in
-    let kind, amount =
-      match action_choice with
-      | "bet" -> ("bet", Some (sized_target ~choice:sizing_choice request.snapshot request.legal_options))
-      | "raise" -> ("raise", Some (sized_target ~choice:sizing_choice request.snapshot request.legal_options))
-      | "fold" | "check" | "call" | "all_in" -> (action_choice, None)
+    let kind, adjustment =
+      JevPolicy.resolve ~holding:(holding request.snapshot)
+        ~call:request.legal_options.call_amount ~stack:request.snapshot.acting_player.stack
+        ~potAfterCall:(contestable_after_call request) ~canCheck:request.legal_options.can_check
+        ~signals action_choice
+    in
+    if not (List.mem_assoc kind m.actions) then invalid ();
+    let amount = match kind, sizing with
+      | ("bet" | "raise"), Some _ -> sizing
+      | ("fold" | "check" | "call" | "all_in"), _ -> None
       | _ -> invalid ()
     in
-    Ok { kind; amount; model; confidence; probabilities }
+    Ok { kind; model_choice = action_choice; adjustment; amount; model; confidence; probabilities }
   with Invalid_payload | Yojson.Json_error _ ->
     Error "Jev returned an invalid decision."
 
@@ -482,7 +606,9 @@ let decision_to_json decision =
   in
   `Assoc
     [ ("action", `Assoc action_fields);
-      ("source", `String "model");
+      ("source", `String (if decision.adjustment = None then "model" else "policy"));
+      ("modelChoice", `String decision.model_choice);
+      ("adjustment", match decision.adjustment with None -> `Null | Some reason -> `String reason);
       ("model", `String decision.model);
       ("confidence", `Float decision.confidence);
       ("probabilities",

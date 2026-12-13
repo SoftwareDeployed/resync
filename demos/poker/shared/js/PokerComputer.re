@@ -30,8 +30,6 @@ let strength = (game: game, player: player) => {
   };
 };
 
-let clamp = (low, high, value) => max(low, min(high, value));
-
 /* This selector is deliberately deterministic and local. A future decision
    adapter can replace this function while continuing to return only actions
    admitted by PokerEngine.legalOptions. */
@@ -40,7 +38,16 @@ let chooseAction = (game: game, index: int): action => {
   let options = PokerEngine.legalOptions(game, index);
   let score = strength(game, player);
   let toCall = max(0, game.currentBet - player.streetCommitted);
-  let pressure = toCall * 100 / max(1, PokerEngine.potTotal(game) + toCall);
+  let pot = PokerEngine.potTotal(game);
+  let pressure = toCall * 100 / max(1, pot + toCall);
+  let target =
+    PokerEngine.potFractionTarget(
+      ~pot,
+      ~currentBet=game.currentBet,
+      ~callAmount=options.callAmount,
+      ~minimum=options.canBet ? options.minBet : options.minRaiseTo,
+      ~maximum=options.canBet ? options.maxBet : options.maxRaiseTo,
+    );
   let personality = index mod 3;
   let threshold = 40 + personality * 5;
   let bluff = (game.handNumber + index + PokerEngine.streetNumber(game.street)) mod 7 == 0;
@@ -51,8 +58,7 @@ let chooseAction = (game: game, index: int): action => {
     if (options.canFold && score < threshold && (pressure > 24 || toCall > PokerEngine.bigBlindAmount * 2)) {
       Fold;
     } else if (options.canRaise && score >= 78 + personality * 3) {
-      let target = clamp(options.minRaiseTo, options.maxRaiseTo, game.currentBet + max(game.minRaise, PokerEngine.potTotal(game) / 2));
-      RaiseTo(target);
+      RaiseTo(target(1, 2));
     } else if (options.canCall) {
       Call;
     } else if (options.canAllIn && player.chips <= toCall) {
@@ -63,8 +69,7 @@ let chooseAction = (game: game, index: int): action => {
       Check;
     };
   } else if (options.canBet && (score >= 60 + personality * 4 || bluff)) {
-    let target = clamp(options.minBet, options.maxBet, max(PokerEngine.bigBlindAmount, PokerEngine.potTotal(game) * (2 + personality) / 4));
-    Bet(target);
+    Bet(target(2 + personality, 4));
   } else if (options.canCheck) {
     Check;
   } else if (options.canCall) {

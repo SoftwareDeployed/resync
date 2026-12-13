@@ -17,6 +17,8 @@
  (modules jev_decision_test)
  (libraries
   alcotest
+  poker_native
+  poker_protocol
   poker_jev
   yojson)
  (modes native))

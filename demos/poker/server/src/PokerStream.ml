@@ -173,7 +173,7 @@ let handler ~configured_model ~configured_key ~upstream_decision request =
                                            schedule_local ~fallback_reason:message ~delay:0.0 ();
                                            Lwt.return_unit
                                        | Ok next ->
-                                           let action_label = next.players.(index).lastAction in
+                                           let action_label = PokerProtocol.decision_label request action in
                                            invalidate_work ();
                                            game := next;
                                            enqueue

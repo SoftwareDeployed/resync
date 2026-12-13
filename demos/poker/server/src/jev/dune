@@ -3,7 +3,7 @@
 (library
  (name poker_jev)
  (public_name resync.poker_jev)
- (modules JevDecision)
+ (modules JevDecision JevPolicy)
  (wrapped false)
- (libraries yojson)
+ (libraries poker_native yojson)
  (modes native))

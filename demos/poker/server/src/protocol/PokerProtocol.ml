@@ -235,6 +235,16 @@ let action_of_decision (decision : JevDecision.decision) =
   | "all_in", None -> Ok AllIn
   | _ -> Error "Jev returned an incomplete poker action."
 
+(* Settling a hand or starting the next street replaces lastAction. Label
+   the validated play from the pre-action price, not the resulting board. *)
+let decision_label (request : JevDecision.request) = function
+  | Fold -> "Fold"
+  | Check -> "Check"
+  | Call -> Printf.sprintf "Call %d" request.legal_options.call_amount
+  | Bet n -> Printf.sprintf "Bet %d" n
+  | RaiseTo n -> Printf.sprintf "Raise to %d" n
+  | AllIn -> Printf.sprintf "All-in %d" request.snapshot.acting_player.stack
+
 let invalid reason = Error ("Invalid poker stream message: " ^ reason)
 
 let exact_fields allowed fields =

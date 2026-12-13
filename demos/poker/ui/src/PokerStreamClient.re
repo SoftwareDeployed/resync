@@ -39,6 +39,8 @@ type probability = {
 
 type decision = {
   model: string,
+  modelChoice: string,
+  adjustment: option(string),
   confidence: float,
   probabilities: array(probability),
 };
@@ -48,9 +50,7 @@ type decisionEvent = {
   handNumber: int,
   street: string,
   actionLabel: string,
-  model: string,
-  confidence: float,
-  probabilities: array(probability),
+  decision,
 };
 
 type jevDecision = {
@@ -363,17 +363,32 @@ module Decode = {
   };
   let jevDecision = data: decisionEvent => {
     let decision = field(data, "decision", object_);
-    if (Js.Json.decodeString(required(decision, "source")) != Some("model")) {
-      fail("jevDecision.decision.source must be model");
-    };
+    let adjustment =
+      switch (field(decision, "source", text(12))) {
+      | "model" => None
+      | "policy" => Some(field(decision, "adjustment", text(64)))
+      | _ => fail("Unknown Jev decision source")
+      };
     {
       seat: field(data, "seat", seat),
       handNumber: field(data, "handNumber", integer(1)),
       street: field(data, "street", street),
       actionLabel: field(data, "actionLabel", text(80)),
-      model: field(decision, "model", model),
-      confidence: field(decision, "confidence", probability),
-      probabilities: field(decision, "probabilities", probabilities),
+      decision: {
+        model: field(decision, "model", model),
+        modelChoice:
+          if (hasOwn(snd(decision), "modelChoice")) {
+            field(decision, "modelChoice", text(16));
+          } else if (adjustment == None) {
+            /* Original v1 model events always played the unmodified choice. */
+            field(field(decision, "action", object_), "kind", text(16));
+          } else {
+            fail("Missing original Jev choice");
+          },
+        adjustment,
+        confidence: field(decision, "confidence", probability),
+        probabilities: field(decision, "probabilities", probabilities),
+      },
     };
   };
 
@@ -578,11 +593,7 @@ let decisionOfRaw = (event: decisionEvent): jevDecision => {
   handNumber: event.handNumber,
   street: streetOfString(event.street),
   actionLabel: event.actionLabel,
-  decision: {
-    model: event.model,
-    confidence: event.confidence,
-    probabilities: event.probabilities,
-  },
+  decision: event.decision,
 };
 
 let connect = (~onOpen, ~onState, ~onClock, ~onStatus, ~onThinking, ~onDecision, ~onServerError, ~onDisconnected) =>

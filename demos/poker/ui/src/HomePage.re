@@ -321,10 +321,16 @@ let make = () => {
 
   let sizingAction = game.currentBet == 0 ? Bet(sizingTarget) : RaiseTo(sizingTarget);
   let sizingLabel = game.currentBet == 0 ? "Bet" : "Raise to";
-  let potSizedTarget =
-    clamp(sizingMin, sizingMax, game.currentBet == 0 ? max(sizingMin, pot) : game.currentBet + max(game.minRaise, pot));
-  let halfPotTarget =
-    clamp(sizingMin, sizingMax, game.currentBet == 0 ? max(sizingMin, pot / 2) : game.currentBet + max(game.minRaise, pot / 2));
+  let potTarget = denominator =>
+    PokerEngine.potFractionTarget(
+      ~pot,
+      ~currentBet=game.currentBet,
+      ~callAmount=options.callAmount,
+      ~minimum=sizingMin,
+      ~maximum=sizingMax,
+      1,
+      denominator,
+    );
   let canDealFirst =
     isConnected
     && game.handNumber == 0
@@ -522,8 +528,8 @@ let make = () => {
                           />
                           <div className="size-presets" ariaLabel="Bet size presets">
                             <button type_="button" onClick={_ => setBetTarget(_ => sizingMin)}> {React.string("Min")} </button>
-                            <button type_="button" onClick={_ => setBetTarget(_ => halfPotTarget)}> {React.string("1/2 pot")} </button>
-                            <button type_="button" onClick={_ => setBetTarget(_ => potSizedTarget)}> {React.string("Pot")} </button>
+                            <button type_="button" onClick={_ => setBetTarget(_ => potTarget(2))}> {React.string("1/2 pot")} </button>
+                            <button type_="button" onClick={_ => setBetTarget(_ => potTarget(1))}> {React.string("Pot")} </button>
                             <button type_="button" onClick={_ => setBetTarget(_ => sizingMax)}> {React.string("Max")} </button>
                           </div>
                         </div>
@@ -615,7 +621,7 @@ let make = () => {
               <h2 id="jev-log-title"> {React.string("Jev decision log")} </h2>
               <span> {React.string("Latest first")} </span>
             </div>
-            <p className="jev-log-intro"> {React.string("Actual model responses only; local fallback decisions are not logged.")} </p>
+            <p className="jev-log-intro"> {React.string("The heading shows the play. Probabilities describe Jev’s original choice, not the odds of winning. Local fallbacks are omitted.")} </p>
             {Array.length(jevLog) == 0
                ? <p className="jev-log-empty"> {React.string("No Jev decisions yet.")} </p>
                : <ol>
@@ -643,7 +649,19 @@ let make = () => {
                               <dd> {React.string(decision.model)} </dd>
                             </div>
                             <div>
-                              <dt> {React.string("Confidence")} </dt>
+                              <dt> {React.string("Jev choice")} </dt>
+                              <dd> {React.string(decision.modelChoice)} </dd>
+                            </div>
+                            {switch (decision.adjustment) {
+                             | Some(reason) =>
+                               <div>
+                                 <dt> {React.string("Adjusted by")} </dt>
+                                 <dd> {React.string(reason)} </dd>
+                               </div>
+                             | None => React.null
+                             }}
+                            <div>
+                              <dt> {React.string("Choice confidence")} </dt>
                               <dd> {React.string(percent(decision.confidence) ++ "%")} </dd>
                             </div>
                           </dl>
