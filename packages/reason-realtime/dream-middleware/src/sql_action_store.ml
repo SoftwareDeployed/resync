@@ -91,6 +91,28 @@ let table_exists (module Db : Caqti_lwt.CONNECTION) table =
   | Ok _ -> Lwt.return (Ok true)
   | Error err -> Lwt.return (Error err)
 
+(* Even CREATE TABLE IF NOT EXISTS requires CREATE on the schema. A runtime
+   role only needs DML on a migrated ledger. Preserve the existing bootstrap
+   path for missing or older ledgers, without running DDL on every write. *)
+let ensure_ledger (module Db : Caqti_lwt.CONNECTION) table migrate =
+  let query =
+    Caqti_request.Infix.(T.string ->! T.bool)
+      {|SELECT count(*) FILTER (
+                 WHERE attname IN ('action_id', 'error_message')
+                    OR (attname = 'status' AND attnotnull)
+                    OR (attname = 'processed_at' AND attnotnull AND atthasdef)
+               ) = 4
+           AND ($1 <> '_resync_actions'
+                OR count(*) FILTER (WHERE attname = 'mutation_name' AND attnotnull) = 1)
+          FROM pg_catalog.pg_attribute
+         WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped|}
+  in
+  let* ready = Db.find query table in
+  match ready with
+  | Ok true -> Lwt.return (Ok ())
+  | Ok false -> migrate ()
+  | Error err -> Lwt.return (Error err)
+
 let ensure_status_columns db table =
   let sql template = Printf.sprintf template table in
   exec_steps db
@@ -163,7 +185,7 @@ let resolve_storage db ~mutation_name =
   let* generic_exists = table_exists db "_resync_actions" in
   match generic_exists with
   | Ok true ->
-    let* ensured = ensure_generic_table db in
+    let* ensured = ensure_ledger db "_resync_actions" (fun () -> ensure_generic_table db) in
     (match ensured with
      | Error err -> Lwt.return (Error (`Caqti err))
      | Ok () ->
@@ -175,7 +197,7 @@ let resolve_storage db ~mutation_name =
   | Ok false ->
     match per_mutation_table with
     | Some table ->
-      let* ensured = ensure_per_mutation_table db table in
+      let* ensured = ensure_ledger db table (fun () -> ensure_per_mutation_table db table) in
       (match ensured with
        | Error err -> Lwt.return (Error (`Caqti err))
        | Ok () ->

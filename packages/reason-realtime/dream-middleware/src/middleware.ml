@@ -818,13 +818,15 @@ let subscribe_websocket ?(connection_id = 0) t request websocket channel =
       | Ok subscriber ->
           let snapshot_start = Unix.gettimeofday () in
           log "conn=%d subscribe.snapshot.begin channel=%s" connection_id channel;
-          let* snapshot = t.load_snapshot request channel in
-          log "conn=%d subscribe.snapshot.end channel=%s elapsed=%.3f len=%d"
-            connection_id channel (Unix.gettimeofday () -. snapshot_start)
-            (String.length snapshot);
+          (* A failed query must use the same cleanup as a failed send:
+             registration and LISTEN have already completed above. *)
           let* snapshot_sent =
             Lwt.catch
               (fun () ->
+                let* snapshot = t.load_snapshot request channel in
+                log "conn=%d subscribe.snapshot.end channel=%s elapsed=%.3f len=%d"
+                  connection_id channel (Unix.gettimeofday () -. snapshot_start)
+                  (String.length snapshot);
                 log "conn=%d subscribe.snapshot_enqueue.begin channel=%s"
                   connection_id channel;
                 let* () = enqueue_subscriber_send t subscriber (wrap_snapshot ~channel snapshot) in
