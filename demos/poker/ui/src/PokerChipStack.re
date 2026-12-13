@@ -1,22 +1,23 @@
+/* Wager colors and stack sizes follow the original poker tables. */
 let tier = amount =>
   if (amount < 50) {
-    ("small", "#5b8db8");
+    ("blue", "#5b8fd9", amount < 20 ? 1 : 2);
   } else if (amount < 200) {
-    ("medium", "#4e9b6a");
+    ("green", "#45a56b", 3);
   } else if (amount < 500) {
-    ("large", "#d5b566");
+    ("gold", "#d5b566", 4);
+  } else if (amount < 1000) {
+    ("orange", "#d77b42", 5);
   } else {
-    ("xlarge", "#a83c3c");
+    ("red", "#bd4b4b", 5);
   };
-
-let chipCount = amount => min(6, max(2, amount / 50 + 1));
 
 [@react.component]
 let make = (~amount: int) => {
-  let (tierName, color) = tier(amount);
-  <span className="seat-bet" ariaLabel={"Bet " ++ string_of_int(amount) ++ " chips"}>
+  let (tierName, color, count) = tier(amount);
+  <span className="seat-bet" role="img" ariaLabel={"Bet " ++ string_of_int(amount) ++ " chips"}>
     <span className={"chip-stack chip-tier-" ++ tierName} ariaHidden={true}>
-      {Array.init(chipCount(amount), index =>
+      {Array.init(count, index =>
          <span
            className="chip-icon"
            key={string_of_int(index)}
@@ -35,6 +36,6 @@ let make = (~amount: int) => {
          </span>
        )->React.array}
     </span>
-    <span className="seat-bet-amount"> {React.string(string_of_int(amount))} </span>
+    <span className="seat-bet-amount" ariaHidden={true}> {React.string(string_of_int(amount))} </span>
   </span>;
 };
