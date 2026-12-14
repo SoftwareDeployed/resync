@@ -72,10 +72,42 @@ services:
     ports:
       - "8080:8080"
 
+  # Dedicated local cluster. Only the poker service shares its Unix socket;
+  # neither a host port nor a hosted database credential is needed.
+  poker-db:
+    image: postgres:16-alpine
+    network_mode: none
+    command: ["postgres", "-c", "listen_addresses=", "-c", "log_parameter_max_length_on_error=0"]
+    environment:
+      POSTGRES_DB: poker
+      POSTGRES_INITDB_ARGS: "--auth-local=peer --auth-host=reject"
+      # The image requires a bootstrap password. Peer auth never uses it.
+      POSTGRES_PASSWORD_FILE: /proc/sys/kernel/random/uuid
+    volumes:
+      - poker-data:/var/lib/postgresql/data
+      - poker-socket:/var/run/postgresql
+      - ./demos/poker/server/sql/poker.sql:/docker-entrypoint-initdb.d/10-poker.sql:ro
+      - ./docker/poker-init.sh:/docker-entrypoint-initdb.d/20-role.sh:ro
+    healthcheck:
+      test: ["CMD", "psql", "-Xq", "-U", "poker_app", "-d", "poker", "-c", "SELECT river_room.load('')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   poker-demo:
     <<: *app-base
+    depends_on:
+      poker-db:
+        condition: service_healthy
+    volumes:
+      - .:/src:ro
+      - opam-root:/home/opam/.opam
+      - node-modules:/workspace/node_modules
+      - dune-build:/workspace/_build
+      - poker-socket:/var/run/postgresql:ro
     environment:
       <<: *app-env
+      DB_URL: "postgresql:?host=/var/run/postgresql&user=poker_app&dbname=poker"
       SERVER_INTERFACE: "0.0.0.0"
       TYPESAFE_API_KEY: "${TYPESAFE_API_KEY:-}"
       JEV_MODEL: "${JEV_MODEL:-jev-latest}"
@@ -90,3 +122,5 @@ volumes:
   node-modules:
   dune-build:
   postgres-data:
+  poker-data:
+  poker-socket:

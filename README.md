@@ -170,14 +170,15 @@ The root `docker-compose.yml` provisions a Debian-based image with opam, pnpm,
 and the native build dependencies, then builds the monorepo using container
 volumes for the opam root, `_build`, and `node_modules`.
 
+The poker demo uses a separate, socket-only `poker-db` service. Its
+`poker-data` volume holds in-progress games and hand histories across restarts.
+See [Poker persistence](demos/poker/README.md#postgresql-game-state).
+
 The `postgres` service also initializes the ecommerce schema from
 `demos/ecommerce/server/sql`. Because Postgres only runs init scripts for a new
-data directory, rerun with a fresh volume when you need to re-seed:
-
-```bash
-docker compose down -v
-docker compose up ecommerce-demo
-```
+data directory, reseeding requires a fresh ecommerce database. Do not run
+`docker compose down -v` to reset ecommerce: that would delete saved poker
+games and the other project volumes too.
 
 ### Ecommerce demo
 

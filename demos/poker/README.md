@@ -4,7 +4,7 @@ Texas Hold'em built with universal Reason React. Play solo against five computer
 
 ## Play with friends
 
-Choose **Play with friends**, copy the invite link, and open it in another browser on the same site. Each person needs their own connection, not an account. The host deals the first hand with two to six players. After each result, the table deals again automatically after 2.8 seconds as long as two funded players are available. The host can reopen the lobby between hands to cancel the pending deal, reset stacks and admit new players. Empty seats stay empty. A remaining player takes over when the host disconnects. Explicit departures fold on their turn unless already all-in. The last remaining player returns to the lobby. In memory-only mode a disconnect leaves the seat; PostgreSQL mode reserves it for reconnect after the first deal. Closing the final socket always removes the live room and timers from memory.
+Choose **Play with friends**, copy the invite link, and open it in another browser on the same site. Each person needs their own connection, not an account. The host deals the first hand with two to six players. After each result, the table deals again automatically after 2.8 seconds as long as two funded players are available. The host can reopen the lobby between hands to cancel the pending deal, reset stacks and admit new players. Empty seats stay empty. A remaining player takes over when the host disconnects. Explicit departures fold on their turn unless already all-in. The last remaining player returns to the lobby. In memory-only mode a disconnect leaves the seat. PostgreSQL reserves the seat from the moment the host creates a table or a guest sits down. While another player is connected, a refreshing guest has a 15-second lobby grace period before their empty seat is released. Dealing waits until everyone is present. Closing the final socket evicts the room and timers from memory, not from PostgreSQL.
 
 The server generates 144-bit random invitations. Treat the link as private: anyone with it can take a free lobby seat. The fragment is read by the client, removed from the address bar and sent through the existing same-origin socket, not in an HTTP request URL. Version 1 adds `host`, `join` (with `code`) and `leave`. Private `state` messages include `room` metadata. The server binds the seat to the connection and rotates the board positions into each viewer’s perspective before redacting all other private cards. No computer scheduler or Jev request runs at a private table. All players must reach the same Dream process.
 
@@ -34,15 +34,17 @@ When nobody can bet again, the server exposes the remaining contenders and deals
 
 Percentages are showdown equity (ties split equally, not side-pot payout estimates). Known hands use exact enumeration from the flop onward. Preflop estimates use 4,096 deterministic samples. Replays use only the board up to that step and the hands eventually shown. Unknown active hands are sampled as random hands and labeled as estimates, not inferred from future cards or Jev confidence. Folded cards are excluded from the calculation.
 
-### Optional PostgreSQL persistence
+### PostgreSQL game state
 
-Unset `DB_URL` for memory-only tables. For development use only a local PostgreSQL database. Reserve PlanetScale for the deployed Cloudflare app; keep its runtime URL in the `POKER_DB_URL` Worker secret, not in local files. Use the direct primary on 5432 with TLS verification. The Worker passes it as `DB_URL` to the native container. A configured database must pass the startup probe; there is no silent fallback.
+From the first deal, PostgreSQL stores the **current hand**, not just completed hands. The checkpoint includes the private deck and cursor, board, stacks, commitments, player to act, remaining turn deadline, time banks, missed blinds and pending deals. Recover by reloading the same tab. A server restart does not restart the turn clock. The private lobby, invite and seated players are saved even before the first deal. When the Jev rail is enabled, new checkpoints also retain its eight most recent public decisions. Restoring the rail does not issue model requests.
+
+Docker Compose sets `DB_URL` to local PostgreSQL automatically. A standalone native server without `DB_URL` runs memory-only tables. For development use only a local PostgreSQL database. Reserve PlanetScale for the deployed Cloudflare app; keep its runtime URL in the `POKER_DB_URL` Worker secret, not in local files. Use the direct primary on 5432 with TLS verification. The Worker passes it as `DB_URL` to the native container. A configured database must pass the startup probe; there is no silent fallback.
 
 In a dedicated database, apply [poker.sql](server/sql/poker.sql) as the permanent owner. Grant the separate runtime login only schema usage and the four functions listed in the migration header. Do not grant table access. Keep parameter logging disabled. The application never runs DDL. For the opt-in integration test set `POKER_TEST_DB_URL` to a disposable local database with these grants (explicit loopback address or absolute Unix socket directory; no service or host overrides), then run `dune exec demos/poker/tests/native/persistence/session_test.exe`. No real model calls are made.
 
 Dream owns the live table. The journal commits the private checkpoint, clocks, memberships and redacted per-seat frames in one revision-checked transaction before publishing the state over the existing WebSocket. Retry uses the same operation ID. No transaction stays open while waiting for a player or Jev. Native `NOTIFY river_room` contains only game ID and revision. Keep a single active instance for live private tables: notifications are not a distributed room coordinator.
 
-A random credential in tab-local session storage resumes the seat. PostgreSQL keeps its digest only. Invite links do not authorize replays. A seat cannot be attached twice. Explicit leave, reopening the lobby or restarting revokes access. On reconnect the server restores deadlines and resumes pending runouts and deals. The `archive` message lists only settled hands for this seat; `replay` reads one by hand number. Neither exposes the native deck or credentials.
+A random credential in tab-local session storage resumes the seat. If the browser blocks those writes, the current navigation entry is the fallback. Neither the URL nor shared local storage contains a resume credential. PostgreSQL keeps its digest only. Invite links do not authorize replays. A seat cannot be attached twice. Explicit leave, reopening the lobby or restarting revokes access. On reconnect the server restores deadlines and resumes pending runouts and deals. The `archive` message lists only settled hands for this seat; `replay` reads one by hand number. Neither exposes the native deck or credentials.
 
 The owner can run `psql -X -v hand_uuid=... -f demos/poker/server/sql/diagnose.sql` against the appropriate database. It lists the applied bet or raise-to total, sizes available, policy adjustment, decision source and timing without private cards. A UUID is a reference, not an access credential. Closing a table revokes browser access but does not purge its event history.
 
@@ -141,7 +143,13 @@ From the repository root:
 docker compose up poker-demo
 ```
 
-Open http://localhost:8090. The service exports `POKER_DOC_ROOT=/workspace/_build/default/demos/poker/ui/src`, binds the server to `0.0.0.0`, and passes through `TYPESAFE_API_KEY` and `JEV_MODEL` from your shell without storing their values in Compose. No database is required.
+Open http://localhost:8090. Compose starts a dedicated PostgreSQL 16 service, `poker-db`, on a private Unix socket without a network or published port. The game connects as `poker_app`, not the owner. No database password or hosted URL is needed. Jev settings are optional and come from the shell.
+
+The named `poker-data` volume survives container replacement and ordinary `docker compose down`. Removing the volume deletes the games. The schema and runtime grants are initialized only on a fresh volume. To apply a later version of the schema to an existing local volume:
+
+```bash
+docker compose exec -T -u postgres poker-db psql -X -v ON_ERROR_STOP=1 -d poker < demos/poker/server/sql/poker.sql
+```
 
 ## Test and build targets
 
