@@ -137,7 +137,6 @@ let intent = (kind, fields) =>
 module Browser = {
   type socket;
   type event;
-  type historyState;
   [@mel.new] external connect: string => socket = "WebSocket";
   [@mel.get] external readyState: socket => int = "readyState";
   [@mel.scope "WebSocket"] external openState: int = "OPEN";
@@ -159,8 +158,9 @@ module Browser = {
   [@mel.scope "location"] external pathname: string = "pathname";
   [@mel.scope "location"] external search: string = "search";
   [@mel.scope "location"] external hash: string = "hash";
-  [@mel.scope "history"] external state: historyState = "state";
-  [@mel.scope "history"] external replaceState: (historyState, string, string) => unit = "replaceState";
+  [@mel.scope "history"] external state: Js.Json.t = "state";
+  [@mel.scope "history"] external replaceState: (Js.Json.t, string, string) => unit = "replaceState";
+  [@mel.scope "history"] external replaceEntry: (Js.Json.t, string) => unit = "replaceState";
   [@mel.scope "window"] external listen: (string, unit => unit) => unit = "addEventListener";
   [@mel.scope "window"] external unlisten: (string, unit => unit) => unit = "removeEventListener";
 };
@@ -524,25 +524,51 @@ module Decode = {
 [@melange_only]
 module Session = {
   let key = "poker.session.v1";
-  let save = token =>
+  /* Some privacy modes throw or silently drop sessionStorage writes.
+     Fall back to this tab's navigation entry, never a URL, localStorage,
+     an invite code or a copy of the game. Preserve the router's fields. */
+  let readTab = () =>
+    try (Browser.getItem(key)->Js.Null.toOption) { | _ => None };
+  let readEntry = () =>
+    try {
+      switch (Js.Json.decodeObject(Browser.state)) {
+      | Some(dict) =>
+        switch (Js.Dict.get(dict, key)) {
+        | Some(value) => Js.Json.decodeString(value)
+        | None => None
+        }
+      | None => None
+      }
+    } { | _ => None };
+  let load = () =>
+    switch (readEntry(), readTab()) {
+    | (Some(token), _) when Decode.validToken(token) => Some(token)
+    | (_, Some(token)) when Decode.validToken(token) => Some(token)
+    | _ => None
+    };
+  let save = token => {
     try {
       switch (token) {
       | Some(value) => Browser.setItem(key, value)
       | None => Browser.removeItem(key)
       };
-    } {
-    | _ => ()
+    } { | _ => () };
+    let stored = readTab() == token;
+    if (!stored || readEntry() != None) {
+      try {
+        let dict = switch (Js.Json.decodeObject(Browser.state)) {
+        | Some(previous) => Js.Dict.fromArray(Js.Dict.entries(previous))
+        | None => Js.Dict.empty()
+        };
+        let backup = switch (token) {
+        | Some(value) when !stored => Js.Json.string(value)
+        | _ => Js.Json.null
+        };
+        Js.Dict.set(dict, key, backup);
+        Browser.replaceEntry(Js.Json.object_(dict), "");
+      } { | _ => () };
     };
-  let load = () =>
-    try {
-      switch (Browser.getItem(key)->Js.Null.toOption) {
-      | Some(value) when Decode.validToken(value) => Some(value)
-      | Some(_) => save(None); None
-      | None => None
-      };
-    } {
-    | _ => None
-    };
+  };
 };
 
 [@melange_only]
@@ -677,7 +703,12 @@ let rawConnect = (path, onOpen, onState, onClock, onStatus, onThinking, onDecisi
       Browser.listen("hashchange", joinInvite);
       joinInvite();
     };
+    /* A navigation is a transport disconnect, not an explicit leave.
+       Release the writer promptly so the next document can attach. */
+    let hide = () => if (ready()) {Browser.close(socket)};
+    Browser.listen("pagehide", hide);
     let cleanup = () => {
+      Browser.unlisten("pagehide", hide);
       Browser.unlisten("hashchange", joinInvite);
       closed := true;
       failPending();
@@ -704,9 +735,13 @@ let rawConnect = (path, onOpen, onState, onClock, onStatus, onThinking, onDecisi
           try {
             switch (Decode.message(payload)) {
             | State(snapshot, clock) =>
-              onState(snapshot);
-              onClock(clock);
-              if (attached^) {enable()};
+              /* Ignore the fresh socket's placeholder lobby while restore
+                 is in flight. Only the authenticated snapshot is playable. */
+              if (enabled^ || attached^) {
+                onState(snapshot);
+                onClock(clock);
+                if (attached^) {enable()};
+              };
             | Clock(clock) => onClock(clock)
             | Status(status) => negotiate(status)
             | Session(token) =>

@@ -7,6 +7,12 @@ let inputValue = event => React.Event.Form.target(event)##value;
 let inputValue = _event => "";
 
 [@melange_only]
+[@mel.scope "location"] external reloadTable: unit => unit = "reload";
+
+[@native_only]
+let reloadTable = () => ();
+
+[@melange_only]
 let rangeStep = 1.0;
 
 [@native_only]
@@ -494,7 +500,8 @@ let make = () => {
                   {React.string(shared ? "PRIVATE TABLE" : game.handNumber == 0 ? "TEXAS HOLD'EM" : "YOUR DECISION")}
                 </span>
                 <strong>
-                  {React.string(away ? "Sitting out" : liveOdds != None ? "Running out the board" :
+                  {React.string(!isConnected ? "Table connection" :
+                     away ? "Sitting out" : liveOdds != None ? "Running out the board" :
                      shared ? privateTurn : game.handNumber == 0 ? "Choose how to play" :
                      game.handOver ? "Hand complete" : game.currentPlayer == Some(0) ? "Choose a legal action" : "Opponents are playing")}
                 </strong>
@@ -511,7 +518,15 @@ let make = () => {
                    {copyStatus == "" ? React.null : <span role="status"> {React.string(copyStatus)} </span>}
                  </div>
                : React.null}
-            {away && isConnected
+            {!isConnected
+               ? <div className="hand-flow-actions">
+                   <span className="next-hand-status" role="status"> {React.string(status)} </span>
+                   {connectionState == Connecting ? React.null :
+                      <button className="primary-action" type_="button" onClick={_ => reloadTable()}>
+                        {React.string("Reconnect")}
+                      </button>}
+                 </div>
+               : away
                ? <div className="hand-flow-actions">
                    {owesBlinds
                       ? <>
@@ -565,7 +580,7 @@ let make = () => {
                : game.handOver
                ? <div className="hand-flow-actions">
                    <span className="next-hand-status" role="status">
-                     {React.string(!isConnected ? "Reload to reconnect to a fresh table." : canDealNext ? "Next hand deals automatically in a moment..." : "Restart the table to play again.")}
+                     {React.string(canDealNext ? "Next hand deals automatically in a moment..." : "Restart the table to play again.")}
                    </span>
                    <button className="secondary-action" type_="button" disabled={!isConnected} onClick={_ => restart()}>
                      {React.string("Restart table")}

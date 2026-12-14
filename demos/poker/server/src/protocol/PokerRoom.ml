@@ -76,7 +76,11 @@ let deal_plan t =
   let entries = Array.init capacity (fun i -> if active i then PokerEngine.Play else PokerEngine.Skip) in
   if n = 0 then None
   else if t.game.handNumber = 0 then
-    if n < 2 then None else Option.map (fun button -> { PokerEngine.button; entries }) (find 1 t.game.dealer active)
+    (* A refreshing guest keeps their lobby seat briefly. Don't post a
+       blind or deal to that seat before the new socket has attached. *)
+    if n < 2 || Array.exists (function Some c -> not c.online | None -> false) t.seats
+    then None
+    else Option.map (fun button -> { PokerEngine.button; entries }) (find 1 t.game.dealer active)
   else
     (* With only one opponent left, the returning player can take the BB
        immediately; there is no intervening hand that could move it along. *)
@@ -183,12 +187,15 @@ let sit table seat connection =
 let create ~after_hand ~code ~seats ~host ~game =
   { code; after_hand; seats; host; game; persist = None; disposed = false }
 
-let host ~after_hand ~code ~send ~clock =
+let host_with setup ~after_hand ~code ~send ~clock =
   if Hashtbl.mem tables code then Error "Could not open a table. Please try again."
   else
     let table = create ~code ~after_hand ~seats:(Array.make capacity None) ~host:0 ~game:(PokerEngine.createGame ()) in
+    setup table;
     Hashtbl.add tables code table;
     sit table 0 { send; clock; online = true }
+
+let host = host_with ignore
 
 let join ~code ~send ~clock =
   match Hashtbl.find_opt tables code with
@@ -233,6 +240,9 @@ let handle_connected t seat (clock : PokerClock.t) intent =
   | Deal | Restart when not (between_hands t) -> Error "Finish the hand first."
   | Deal -> deal t
   | Restart ->
+      (* The acting host may be reopening while the owner is offline.
+         The new lobby must never point at a vacated host seat. *)
+      t.host <- seat;
       iter t (fun i c -> if not c.online then t.seats.(i) <- None);
       commit t (lobby t)
   | Set_mode _ -> Error "Private tables have human players only."
@@ -248,7 +258,11 @@ let depart t seat c =
   PokerClock.reset_blinds c.clock;
   t.seats.(seat) <- None;
   match Array.find_opt (occupied t) seating with
-  | None -> dispose t
+  | None ->
+      (* Explicitly leaving the last lobby seat revokes its credential.
+         Disposing an unviewed table on socket loss does not. *)
+      dispose t;
+      Option.iter (fun persist -> persist ignore) t.persist
   | Some next ->
       if seat = t.host then begin
         let online i = match t.seats.(i) with Some c -> c.online | None -> false in

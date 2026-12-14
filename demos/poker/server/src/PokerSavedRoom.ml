@@ -10,11 +10,11 @@ type live = {
   mutable due_ms : int option;
   mutable alarm : unit Lwt.t option;
   mutable saving : bool;
+  mutable dealt : bool;
   mutable closing : bool;
 }
 
-(* Only dealt rooms have an entry. The public invite code is never authority
-   to attach to a dealt room, even if its seat is currently disconnected. *)
+(* The invite admits new lobby guests, never a returning seat. *)
 let active : (string, live) Hashtbl.t = Hashtbl.create 16
 
 let find (room : Room.table) =
@@ -61,6 +61,18 @@ let rec arm live =
   let table = live.room in
   if not table.disposed && not live.closing && not live.saving then
     match live.due_ms, Room.automatic table, table.game.currentPlayer with
+    | _ when table.game.handNumber = 0 ->
+        (* Let a reload reclaim its lobby seat, but do not let an abandoned
+           tab permanently block the first deal for people still online.
+           No timer runs while the whole room is evicted. *)
+        let absent = ref [] in
+        Room.iter table (fun seat c -> if not c.online then absent := seat :: !absent);
+        if !absent <> [] then schedule live 15_000 (fun () ->
+            List.iter (fun seat ->
+                match table.seats.(seat) with
+                | Some c when not c.online && table.game.handNumber = 0 ->
+                    Room.leave { table; seat }
+                | _ -> ()) !absent)
     | Some due, Some fire, _ ->
         schedule live (due - Journal.wall_ms ()) (fun () ->
             (* The next street gets its own full delay. *)
@@ -78,7 +90,8 @@ let rec arm live =
     | _ -> ()
 
 let register room log due_ms =
-  let live = { room; log; due_ms; alarm = None; saving = false; closing = false } in
+  let live = { room; log; due_ms; alarm = None; saving = false;
+               dealt = room.Room.game.handNumber > 0; closing = false } in
   Hashtbl.add active room.code live;
   live
 
@@ -95,6 +108,7 @@ let save live notify =
   let players = ref [] in
   Room.iter table (fun seat c -> players := (seat, c.clock, c.send) :: !players);
   live.saving <- true;
+  live.dealt <- game.handNumber > 0;
   Journal.save live.log ~meta ~players:!players ~game ~decision:None (fun () ->
       if not table.disposed && table.game == game then begin
         live.saving <- false;
@@ -106,21 +120,22 @@ let save live notify =
 let hook store (table : Room.table) =
   table.persist <- Some (fun notify ->
       match find table with
-      | None when table.game.handNumber = 0 -> notify ()
+      | None when table.disposed -> ()
       | None -> save (register table (Journal.create store) None) notify
       | Some live when live.closing -> ()
-      | Some live when table.game.handNumber = 0 ->
+      | Some live when table.disposed || (live.dealt && table.game.handNumber = 0) ->
           live.closing <- true;
           cancel live;
           let sends = ref [] in
           Room.iter table (fun _ c -> sends := c.send :: !sends);
           Journal.close live.log !sends (fun () ->
               forget live;
-              if not table.disposed then notify ());
+              (* A reopened lobby gets fresh credentials. No new occupant
+                 can inherit the previous game's archive. *)
+              if not table.disposed then
+                save (register table (Journal.create store) None) notify);
           if not (viewed table) then discard live
       | Some live -> save live notify)
-
-let install store (m : Room.member) = hook store m.table
 
 let disconnect ({ table; seat } as m : Room.member) =
   match find table, table.seats.(seat) with
@@ -128,7 +143,7 @@ let disconnect ({ table; seat } as m : Room.member) =
       table.seats.(seat) <- Some { c with online = false; send = ignore };
       if not (viewed table) then discard live
       else begin
-        if table.game.currentPlayer = Some seat then arm live;
+        if table.game.handNumber = 0 || table.game.currentPlayer = Some seat then arm live;
         if not live.saving && Room.between_hands table then Room.broadcast table
       end
   | Some live, _ ->
@@ -168,7 +183,7 @@ let locate (loaded : Journal.loaded) after_hand =
           { Room.clock; online = false; send = ignore })) loaded.clocks in
       let room = Room.create ~code ~after_hand ~seats ~host ~game:loaded.game in
       if Array.length seats <> Room.capacity || host < 0 || host >= Room.capacity
-         || not (Room.occupied room host) || Room.count room < 2 || room.game.handNumber = 0
+         || not (Room.occupied room host) || (room.game.handNumber > 0 && Room.count room < 2)
       then invalid_arg "Invalid table";
       if Option.is_some due <> Option.is_some (Room.automatic room) then
         invalid_arg "Invalid pending work";
@@ -203,7 +218,7 @@ let restore (loaded : Journal.loaded) ~token ~clock ~send ~after_hand =
                     let host = Room.acting_host table in
                     table.seats.(seat) <- Some { clock; send; online = true };
                     Queue.iter send messages;
-                    if Room.acting_host table <> host then Room.broadcast table
+                    if table.game.handNumber = 0 || Room.acting_host table <> host then Room.broadcast table
                     else Room.broadcast ~only:seat table;
                     arm live;
                     Lwt.return (Ok { Room.table; seat })

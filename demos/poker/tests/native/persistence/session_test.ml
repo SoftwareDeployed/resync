@@ -40,8 +40,8 @@ let credential socket =
   check "opaque resume credential" (String.length token = 43);
   token
 
-let restore store token =
-  let* socket = connect store in
+let restore ?fixture store token =
+  let* socket = connect ?fixture store in
   let* () = send ~fields:["token", `String token] socket "restore" in
   Lwt.return socket
 
@@ -62,15 +62,35 @@ let private_game store =
   let* host = connect store in
   let* guest = connect store in
   let* () = send host "host" in
+  let* h = credential host in
   let* lobby = read host "state" in
   let code = member "code" (member "room" lobby) in
+  let resume_lobby token is_host =
+    let* socket = restore store token in
+    let* copy = credential socket in
+    let* hands = archive socket in
+    let* state = read socket "state" in
+    let room = member "room" state in
+    check "same empty lobby and seat" (copy = token && hands = [] &&
+      member "code" room = code && member "host" room = `Bool is_host &&
+      member "handNumber" (member "game" state) = `Int 0);
+    Lwt.return socket in
+  let* () = close host in
+  check "empty lobby evicted" (not (Hashtbl.mem PokerRoom.tables (to_string code)));
+  let* host = resume_lobby h true in
   let* () = send ~fields:["code", code] guest "join" in
-  let* _ = game host in
-  let* _ = game guest in
-  let* () = send host "deal" in
-  let* h = credential host in
   let* g = credential guest in
   check "independent credentials" (h <> g);
+  let* _ = game host in
+  let* _ = game guest in
+  let* () = close guest in
+  let* waiting = read host "state" in
+  check "cannot deal to a refreshing guest" (member "canDeal" (member "room" waiting) = `Bool false);
+  let* guest = resume_lobby g false in
+  let* seated = read host "state" in
+  check "can deal after guest reload" (member "canDeal" (member "room" seated) = `Bool true);
+  print_endline "Private lobby: host and guest reload, same invite, no phantom players OK";
+  let* () = send host "deal" in
   let* a = game host in
   let* b = game guest in
   let* unseen = replay host in
@@ -127,7 +147,7 @@ let private_game store =
     Lwt.return replacement in
   (* A reload opens a new socket just before the original disconnects. *)
   let* replacement = restore store h in
-  let* () = Lwt_unix.sleep 0.1 in
+  let* () = Lwt_unix.sleep 0.45 in
   let* () = close host in
   let* _ = state guest ~is_host:true in
   let* host = reclaim replacement in
@@ -146,6 +166,13 @@ let private_game store =
   let* () = send guest "leave" in
   let* _ = read guest "session" in
   let* _ = read host "session" in
+  let* lobby_token = credential host in
+  check "replacement lobby has a fresh credential" (lobby_token <> h);
+  let* _ = game host in
+  let* () = send host "leave" in
+  let* _ = read host "session" in
+  let* gone = PokerJournal.load store ~token:lobby_token in
+  check "leaving last lobby seat revokes access" (Option.is_none gone);
   let* revoked = PokerJournal.load store ~token:g in
   check "leave revokes membership" (Option.is_none revoked);
   let* outsider = restore store g in
@@ -160,6 +187,45 @@ let private_game store =
   let* () = close guest in
   print_endline "Private: cold restore, duplicate, seat-safe replay, UUID and leave OK";
   Lwt.return_unit
+
+let reopen_lobby store =
+  let* host = connect store in
+  let* guest = connect store in
+  let* () = send host "host" in
+  let* h = credential host in
+  let* lobby = read host "state" in
+  let code = member "code" (member "room" lobby) in
+  let* () = send ~fields:["code", code] guest "join" in
+  let* _ = credential guest in
+  let* _ = game host in
+  let* _ = game guest in
+  let* () = send host "deal" in
+  let* _ = game host in
+  let* _ = game guest in
+  let* () = send ~fields:["action", `Assoc ["kind", `String "fold"]] host "action" in
+  let* _ = game host in
+  let* _ = game guest in
+  let* _ = archive guest in
+  let* () = close host in
+  let* _ = game guest in
+  let* () = send guest "restart" in
+  let* _ = read guest "session" in
+  let* token = credential guest in
+  let* _ = game guest in
+  let* () = close guest in
+  let* restored = restore store token in
+  let* _ = credential restored in
+  let* hands = archive restored in
+  let* state = read restored "state" in
+  let room = member "room" state in
+  check "reopened lobby keeps its new owner, not the old history"
+    (member "host" room = `Bool true && member "players" room = `Int 1 &&
+     member "code" room = code && hands = []);
+  let* revoked = PokerJournal.load store ~token:h in
+  check "former owner revoked" (Option.is_none revoked);
+  let* () = send restored "leave" in
+  let* _ = read restored "session" in
+  close restored
 
 let raise_fixture raw =
   let questions = Yojson.Safe.from_string raw |> member "questions" in
@@ -192,10 +258,15 @@ let solo store mode =
   in
   let* first = game socket in
   let* () = close socket in
-  let* restored = restore store token in
+  let* restored = restore ?fixture store token in
   let* _ = credential restored in
   let* _ = archive restored in
   let* _ = read restored "status" in
+  let* () = if mode <> "jev" then Lwt.return_unit else
+      let+ event = read restored "jevDecision" in
+      check "decision rail restored without diagnostics"
+        (member "actionLabel" event = `String "Raise to 57" &&
+         member "diagnostic" event = `Null && member "game" event = `Null) in
   let* actual = game restored in
   check "solo restored committed decision" (first = actual);
   let* () = close restored in
@@ -224,4 +295,5 @@ let () =
   let store = PokerStore.create url in
   Lwt_main.run (Lwt_unix.with_timeout 12. (fun () ->
       let* () = PokerStore.check store in
-      Lwt.join [private_game store; solo store "local"; solo store "jev"; solo store "fallback"]))
+      Lwt.join [private_game store; reopen_lobby store;
+                solo store "local"; solo store "jev"; solo store "fallback"]))

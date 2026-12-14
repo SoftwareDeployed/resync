@@ -230,12 +230,10 @@ let handler ?store ~configured_model ~configured_key ~upstream_decision request 
         match !membership, intent with
         | Some member, intent -> PokerRoom.handle member intent
         | None, PokerProtocol.Host ->
+            let setup table = Option.iter (fun db -> PokerSavedRoom.hook db table) store in
             enter (fun () ->
-                Result.map (fun member ->
-                    Option.iter (fun db -> PokerSavedRoom.install db member) store;
-                    member)
-                  (PokerRoom.host ~clock ~after_hand
-                     ~code:(Dream.to_base64url (Dream.random 18)) ~send:enqueue))
+                PokerRoom.host_with setup ~clock ~after_hand
+                  ~code:(Dream.to_base64url (Dream.random 18)) ~send:enqueue)
         | None, PokerProtocol.Join code ->
             enter (fun () -> PokerRoom.join ~clock ~code ~send:enqueue)
         | None, PokerProtocol.Leave -> Error "You are not at a private table."
@@ -291,17 +289,21 @@ let handler ?store ~configured_model ~configured_key ~upstream_decision request 
                       game := loaded.game;
                       opponent_mode := mode;
                       send_status ();
+                      if show_jev_decisions && Option.is_some (configured_key ()) then
+                        List.iter (fun event -> enqueue (PokerProtocol.message event)) (List.rev solo.recent);
                       enqueue (solo_state ());
                       drive ()) result
               | _ -> Lwt.fail_with "Invalid table"
             in
-            (match restored with
-             | Ok () -> PokerClock.activity clock; Lwt.return_unit
-             | Error _ when retry ->
-                 (* A reload can arrive just ahead of the old socket closing. *)
-                 let* () = Lwt_unix.sleep 0.25 in
-                 restore ~retry:false db token
-             | Error message ->
+            (match restored, retry with
+             | Ok (), _ -> PokerClock.activity clock; Lwt.return_unit
+             | Error _, delay :: rest ->
+                 (* The previous socket may still be draining through the
+                    proxy. Reload from storage after each bounded delay;
+                    never evict the writer or reuse a stale checkpoint. *)
+                 let* () = Lwt_unix.sleep delay in
+                 restore ~retry:rest db token
+             | Error message, [] ->
                  (* Keep the token on transient failures, including duplicate
                     sockets. Only a confirmed missing membership clears it. *)
                  send_error message;
@@ -351,7 +353,7 @@ let handler ?store ~configured_model ~configured_key ~upstream_decision request 
         | Ok (Restore token) when !membership = None && (!game).handNumber = 0 ->
             (match store with
              | None -> send_error "Sessions are not enabled."; Lwt.return_unit
-             | Some db -> restore ~retry:true db token)
+             | Some db -> restore ~retry:[0.25; 0.5; 1.; 1.5] db token)
         | Ok (Replay (number, request_id)) ->
             (match journal () with
              | None -> send_error "No saved hands."; Lwt.return_unit

@@ -9,13 +9,16 @@ type t = {
   store : PokerStore.t option;
   mutable log : Journal.t option;
   mutable due_ms : int option;
+  (* Only the same bounded, public events already sent to the decision rail. *)
+  mutable recent : Yojson.Safe.t list;
 }
 
-let create store = { store; log = None; due_ms = None }
+let create store = { store; log = None; due_ms = None; recent = [] }
 
 let release t =
   Option.iter (fun log -> Hashtbl.remove active (Journal.id log)) t.log;
   t.log <- None;
+  t.recent <- [];
   t.due_ms <- None
 
 let reserve t log =
@@ -52,8 +55,10 @@ let publish t ~mode ~clock ~send ~game ~decision ~diagnostic notify =
       t.due_ms <- (if not clock.PokerClock.sitting_out && automatic game then
           Some (Option.value t.due_ms ~default:(Journal.wall_ms () + 2800))
         else None);
+      Option.iter (fun event -> t.recent <- List.take 8 (event :: t.recent)) decision;
       let meta = `Assoc [
           "kind", `String "solo"; "mode", `String (PokerProtocol.mode_name mode);
+          "recent", `List t.recent;
           "dueMs", (match t.due_ms with None -> `Null | Some n -> `Int n) ] in
       Journal.save ?diagnostic log ~meta ~players:[0, clock, send] ~game ~decision notify
 
@@ -77,6 +82,13 @@ let restore t (loaded : Journal.loaded) ~token ~clock ~send =
         let* () = Journal.attach loaded.journal ~seat ~token ~send in
         PokerSavedRoom.copy_clock saved clock;
         t.due_ms <- due;
+        (* Old checkpoints predate the rail. Never replay diagnostics or a
+           different kind of protocol message as a model decision. *)
+        t.recent <- (match member "recent" loaded.meta with
+          | `List events -> List.take 8 events |> List.filter (function
+              | `Assoc fields -> List.assoc_opt "type" fields = Some (`String "jevDecision")
+              | _ -> false)
+          | _ -> []);
         Lwt.return (Ok mode))
       (fun exn -> release t; Lwt.fail exn)
 
