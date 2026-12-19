@@ -507,6 +507,9 @@ module View = {
            ->React.array}
         </div>
         <div className="chat-main">
+          {currentThreadId != "" && Array.length(messages) > 0 && !isStreaming
+             ? <ShareSnapshot key=currentThreadId threadId=currentThreadId />
+             : React.null}
           <div className="message-list" id="message-list">
             {
               if (

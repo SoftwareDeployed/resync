@@ -802,6 +802,6 @@ let () =
   |> Server_builder.with_pre_start start_retention
   |> Server_builder.with_routes [Dream.scope "/" [Visitor.guard]
        (Middleware.route "_events" middleware :: home ::
-        (Server_builder.ui_routes ~doc_root @ tests @
+        (Snapshot.routes @ Server_builder.ui_routes ~doc_root @ tests @
          [Dream.get "/**" (UniversalRouterDream.handler ~app:EntryServer.app)]))]
   |> Server_builder.run
