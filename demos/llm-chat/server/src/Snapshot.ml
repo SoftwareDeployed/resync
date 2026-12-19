@@ -42,8 +42,6 @@ let copy = Caqti_type.(string ->? string) {|
 let headers = ["Cache-Control", "private, no-store"; "Referrer-Policy", "no-referrer";
                "X-Robots-Tag", "noindex, nofollow, noarchive"]
 let missing () = Dream.respond ~headers ~status:`Not_Found "Snapshot unavailable or expired."
-let snapshot_path token = UniversalRouter.publicPath ("/shared/" ^ token)
-
 let create request =
   let id = Dream.param request "id" in
   if not (StoreChannel.isValidUuid id) then missing () else
@@ -53,7 +51,7 @@ let create request =
     Caqti_lwt.or_fail result) in
   match saved with
   | None -> missing ()
-  | Some _ -> Dream.respond ~headers (snapshot_path token)
+  | Some _ -> Dream.respond ~headers (SnapshotRoutes.showPath token)
 
 let with_snapshot query respond request =
   let token = Dream.param request "token" in
@@ -83,17 +81,17 @@ let show _request token transcript =
 <body><div id="root"><main class="chat-layout">
 <aside class="thread-sidebar snapshot-info"><h1>Shared conversation</h1>
 <p>Read-only snapshot. Fork it to continue in your own private chat.</p>
-<form method="post" action="%s/fork"><button class="new-thread-button" type="submit">Fork conversation</button></form></aside>
+<form method="post" action="%s"><button class="new-thread-button" type="submit">Fork conversation</button></form></aside>
 <div class="chat-main"><section id="snapshot-messages" class="message-list">%s</section></div>
 </main></div><script type="module" src="%s"></script></body></html>|}
     (Dream.html_escape (UniversalRouter.publicPath "/style.css"))
-    (Dream.html_escape (snapshot_path token)) messages
+    (Dream.html_escape (SnapshotRoutes.forkPath token)) messages
     (Dream.html_escape (UniversalRouter.publicPath "/app.js")))
 
 let fork request _token id = Dream.redirect ~headers request (UniversalRouter.publicPath ("/" ^ id))
 
-let routes = [
-  Dream.post "/share/:id" create;
-  Dream.get "/shared/:token" (with_snapshot read show);
-  Dream.post "/shared/:token/fork" (with_snapshot copy fork);
+let routes = UniversalRouterDream.endpointRoutes ~router:Routes.router [
+  SnapshotRoutes.create, create;
+  SnapshotRoutes.show, with_snapshot read show;
+  SnapshotRoutes.fork, with_snapshot copy fork;
 ]
