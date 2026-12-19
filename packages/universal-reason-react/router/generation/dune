@@ -1,0 +1,13 @@
+(library
+ (name route_manifest_gen)
+ (public_name resync.route_manifest_gen)
+ (wrapped false)
+ (modules RouteManifestGen)
+ (libraries universal_reason_react_router_native yojson)
+ (modes native))
+
+(test
+ (name manifest_test)
+ (modules manifest_test)
+ (libraries route_manifest_gen)
+ (modes native))
