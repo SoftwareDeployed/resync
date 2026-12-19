@@ -122,6 +122,33 @@ body {
   min-width: 0;
 }
 
+.share-snapshot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: .6rem;
+  padding: .6rem 1rem;
+  border-bottom: 1px solid #ddd;
+  background: white;
+  font-size: .875rem;
+}
+.share-snapshot p { flex-basis: 100%; line-height: 1.5; }
+.share-snapshot button, .share-snapshot input {
+  border: 1px solid #ccd4df;
+  border-radius: 6px;
+  padding: .55rem .75rem;
+  background: white;
+  font: inherit;
+}
+.share-snapshot input { flex: 1 1 16rem; min-width: 0; }
+.share-snapshot button { cursor: pointer; color: #0056b3; }
+.share-snapshot button:hover { background: #e6f2ff; }
+.snapshot-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-container h1 { margin-bottom: .5rem; }
+.chat-container .new-thread-button { margin-left: 0; }
+.chat-container .message-list { padding: 0; }
+
 .message-list {
   flex: 1;
   overflow-y: auto;

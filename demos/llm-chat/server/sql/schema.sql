@@ -27,6 +27,22 @@ CREATE TABLE messages (
 );
 CREATE INDEX messages_by_thread ON messages (owner_key, thread_id, created_at);
 
+-- Only a digest of the snapshot link is stored. Parent deletion revokes it.
+CREATE TABLE chat_snapshots (
+  token_hash text PRIMARY KEY,
+  owner_key text NOT NULL DEFAULT current_setting('resync.chat_owner'),
+  thread_id uuid NOT NULL,
+  expires_at timestamptz NOT NULL,
+  transcript jsonb NOT NULL,
+  FOREIGN KEY (owner_key, thread_id) REFERENCES threads(owner_key, id) ON DELETE CASCADE
+);
+CREATE INDEX snapshots_by_thread ON chat_snapshots (owner_key, thread_id);
+ALTER TABLE chat_snapshots ENABLE ROW LEVEL SECURITY;
+CREATE POLICY publish_snapshot ON chat_snapshots FOR INSERT
+  WITH CHECK (owner_key = current_setting('resync.chat_owner', true));
+CREATE POLICY read_snapshot ON chat_snapshots FOR SELECT
+  USING (token_hash = current_setting('resync.snapshot_hash', true) AND expires_at > now());
+
 -- A subscription may precede an optimistic create. Recording a view can
 -- never grant access to a different visitor's channel, even on UUID reuse.
 CREATE TABLE active_thread_views (
