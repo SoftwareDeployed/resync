@@ -5,76 +5,15 @@ let touch_thread_updated_at =
   let query =
     Caqti_request.Infix.(
       Caqti_type.string ->. Caqti_type.unit
-    ) "UPDATE threads SET updated_at = NOW() WHERE id = $1::uuid"
+    ) "UPDATE threads SET updated_at = NOW() WHERE id = $1::uuid AND owner_key = current_setting('resync.chat_owner')"
   in
   fun (module Db : Caqti_lwt.CONNECTION) thread_id ->
     let* result = Db.exec query thread_id in
     Caqti_lwt.or_fail result
 
-let collect_thread_ids =
-  let query =
-    Caqti_request.Infix.(
-      Caqti_type.unit ->* Caqti_type.string
-    ) "SELECT id::text FROM threads"
-  in
-  fun (module Db : Caqti_lwt.CONNECTION) ->
-    let* result = Db.collect_list query () in
-    Caqti_lwt.or_fail result
-
-let collect_active_thread_view_ids =
-  let query =
-    Caqti_request.Infix.(
-      Caqti_type.unit ->* Caqti_type.string
-    )
-      {|
-      SELECT DISTINCT active_thread_views.thread_id::text
-      FROM active_thread_views
-      INNER JOIN threads ON threads.id = active_thread_views.thread_id
-      |}
-  in
-  fun (module Db : Caqti_lwt.CONNECTION) ->
-    let* result = Db.collect_list query () in
-    Caqti_lwt.or_fail result
-
-let notify_query =
-  Caqti_request.Infix.(
-    Caqti_type.(t2 string string) ->! Caqti_type.unit
-  ) "SELECT pg_notify($1, $2)"
-
-let notify_patch (module Db : Caqti_lwt.CONNECTION) ~channel ~payload =
-  let* result = Db.find notify_query (channel, payload) in
-  Caqti_lwt.or_fail result
-
-let thread_delete_patch thread_id =
-  Yojson.Safe.to_string
-    (`Assoc
-      [ ("type", `String "patch");
-        ("table", `String "threads");
-        ("id", `String thread_id);
-        ("action", `String "DELETE") ])
-
-let notify_deleted_threads db ~channels ~thread_ids =
-  let channels = List.sort_uniq String.compare channels in
-  Lwt_list.iter_s
-    (fun channel ->
-       Lwt_list.iter_s
-         (fun thread_id ->
-            notify_patch db ~channel ~payload:(thread_delete_patch thread_id))
-         thread_ids)
-    channels
-
-let delete_thread_and_notify db thread_id =
-  let* thread_ids = collect_thread_ids db in
-  let* active_thread_ids = collect_active_thread_view_ids db in
-  let* () = RealtimeSchema.Mutations.DeleteThread.exec db thread_id in
-  notify_deleted_threads
-    db
-    ~channels:(thread_ids @ active_thread_ids)
-    ~thread_ids:[thread_id]
-
 let get_config request thread_id =
   let* thread_info_row =
-    Dream.sql request (fun db ->
+    Visitor.sql request (fun db ->
       RealtimeSchema.Queries.GetThread.find_opt
         db
         RealtimeSchema.Queries.GetThread.caqti_type
@@ -87,7 +26,7 @@ let get_config request thread_id =
       thread_info_row
   in
   let* message_rows =
-    Dream.sql request (fun db ->
+    Visitor.sql request (fun db ->
       RealtimeSchema.Queries.GetMessages.collect
         db
         RealtimeSchema.Queries.GetMessages.caqti_type
@@ -108,7 +47,7 @@ let get_config request thread_id =
       (Array.of_list message_rows)
   in
   let* thread_rows =
-    Dream.sql request (fun db ->
+    Visitor.sql request (fun db ->
       RealtimeSchema.Queries.GetThreads.collect
         db
         RealtimeSchema.Queries.GetThreads.caqti_type
@@ -129,6 +68,7 @@ let get_config request thread_id =
     | None -> 0.0
   in
   let state : Model.t = {
+    visitor_scope = Visitor.scope request;
     threads;
     (* Echo the selection: the client only subscribes to a thread channel after
        selecting that thread. The create-thread mutation can commit seconds
@@ -146,11 +86,19 @@ let get_config request thread_id =
   } in
   Lwt.return state
 
-let get_config_json request thread_id =
+let get_config_json request channel =
+  let thread_id = String.sub channel (String.length (Visitor.scope request)) 36 in
   let* config = get_config request thread_id in
   Lwt.return (LlmChatStore.serializeSnapshot config)
 
 let resolve_subscription request selection =
+  let scope = Visitor.scope request in
+  let prefix = "thread:" ^ scope in
+  let selection =
+    if String.starts_with ~prefix selection then
+      "thread:" ^ String.sub selection (String.length prefix) (String.length selection - String.length prefix)
+    else ""
+  in
   match RealtimeSubscription.decode_channel selection with
   | None -> Lwt.return_none
   | Some thread_id ->
@@ -159,15 +107,32 @@ let resolve_subscription request selection =
          FK-constrained, and broadcast_to_views fan-outs must reach this
          channel while the create is in flight. *)
       let* () =
-        Dream.sql request (fun db ->
+        Visitor.sql request (fun db ->
           RealtimeSchema.Mutations.RecordThreadView.exec db thread_id)
       in
-      Lwt.return_some thread_id
+      Lwt.return_some (scope ^ thread_id)
+
+type inference_provider = Ollama | Workers_ai of string
+
+(* Cloudflare injects the application ID at runtime. RESYNC_CLOUDFLARE also
+   enables local routing previews, so it cannot identify production. *)
+let inference_provider =
+  match Sys.getenv_opt "CLOUDFLARE_APPLICATION_ID" with
+  | Some id when String.trim id <> "" ->
+      (match Sys.getenv_opt "LLM_CHAT_AI_TOKEN" with
+       | Some token when String.trim token <> "" -> Workers_ai (String.trim token)
+       | _ -> failwith "LLM_CHAT_AI_TOKEN is required in Cloudflare Containers")
+  | _ -> Ollama
+
+let workers_ai_max_tokens = 512
 
 let ollama_url () =
   match Sys.getenv_opt "LLM_CHAT_OLLAMA_URL" with
   | Some value when String.length value > 0 -> value
-  | _ -> "http://localhost:11434/api/chat"
+  | _ ->
+      match inference_provider with
+      | Workers_ai _ -> failwith "LLM_CHAT_OLLAMA_URL is required for Workers AI"
+      | Ollama -> "http://localhost:11434/api/chat"
 
 let ollama_model () =
   match Sys.getenv_opt "LLM_CHAT_OLLAMA_MODEL" with
@@ -185,11 +150,21 @@ let broadcast_stream_event ~broadcast_fn ~thread_id ~event fields =
   let message = stream_event_json ~channel:thread_id ~event fields in
   broadcast_fn thread_id (fun ~channel:_ _ -> message)
 
-let broadcast_stream_error ~broadcast_fn ~thread_id ~assistant_message_id error =
+let send_stream_error ~broadcast_fn ~thread_id ~assistant_message_id error =
   broadcast_stream_event ~broadcast_fn ~thread_id ~event:"stream_error"
     [ ("thread_id", `String thread_id);
       ("message_id", `String assistant_message_id);
       ("error", `String error) ]
+
+(* This also handles exceptions from the outer background task. Never relay
+   hosted upstream response bodies, URLs or exception details to clients. *)
+let broadcast_stream_error ~broadcast_fn ~thread_id ~assistant_message_id error =
+  let error =
+    match inference_provider with
+    | Workers_ai _ -> "The AI service could not complete the response. Please try again."
+    | Ollama -> error
+  in
+  send_stream_error ~broadcast_fn ~thread_id ~assistant_message_id error
 
 let persist_assistant_message_content
     ~with_background_db
@@ -213,7 +188,29 @@ let persist_assistant_message_content
       touch_thread_updated_at db thread_id)
   else Lwt.return_unit
 
+let workers_ai_context rows =
+  (* Budget one token per UTF-8 byte, plus turn delimiters and a template
+     reserve. Keep whole recent turns; never silently truncate the prompt. *)
+  let rec take remaining acc = function
+    | [] -> acc
+    | (row : RealtimeSchema.Queries.GetMessages.row) :: rest ->
+        let cost = String.length row.content + 32 in
+        if cost > remaining then acc
+        else take (remaining - cost) (row :: acc) rest
+  in
+  let rec start_at_user = function
+    | (row : RealtimeSchema.Queries.GetMessages.row) :: rest when row.role <> "user" ->
+        start_at_user rest
+    | rows -> rows
+  in
+  take (4096 - workers_ai_max_tokens - 128) [] (List.rev rows) |> start_at_user
+
 let message_rows_to_json rows =
+  let rows =
+    match inference_provider with
+    | Workers_ai _ -> workers_ai_context rows
+    | Ollama -> rows
+  in
   List.map
     (fun (row : RealtimeSchema.Queries.GetMessages.row) ->
        `Assoc [("role", `String row.role); ("content", `String row.content)])
@@ -346,6 +343,8 @@ let content_type_is_sse resp =
   | None -> false
 
 let sse_jsons_of_chunk ~sse_buffer chunk =
+  (* Normalize CRLF even when a network chunk ends between CR and LF. *)
+  let chunk = String.split_on_char '\r' chunk |> String.concat "" in
   SseParser.parseChunk chunk ~buffer:sse_buffer
   |> Array.to_list
   |> List.filter_map (fun event -> json_of_sse_data event.SseParser.data)
@@ -366,26 +365,38 @@ let collect_upstream_jsons ~format_ref ~ndjson_parser ~sse_buffer chunk =
         NdjsonParser.feed ndjson_parser chunk
       end
 
-let stream_ollama ~broadcast_fn ~with_background_db ~thread_id ~assistant_message_id ~messages_json () =
+let stream_ollama ~visitor ~broadcast_fn ~with_background_db ~thread_id ~assistant_message_id ~messages_json () =
+  let model, options, auth =
+    match inference_provider with
+    | Ollama -> ollama_model (), [], []
+    | Workers_ai token ->
+        "@cf/google/gemma-4-26b-a4b-it",
+        [("max_tokens", `Int workers_ai_max_tokens)],
+        [("Authorization", "Bearer " ^ token); ("X-Resync-Visitor", visitor)]
+  in
+  let headers = Cohttp.Header.of_list (("Content-Type", "application/json") :: auth) in
   let ollama_body =
     Yojson.Safe.to_string
       (`Assoc
-        [ ("model", `String (ollama_model ()));
-          ("messages", `List messages_json);
-          ("stream", `Bool true) ])
+        (("model", `String model) :: ("messages", `List messages_json)
+         :: ("stream", `Bool true) :: options))
   in
   let* () =
     broadcast_stream_event ~broadcast_fn ~thread_id ~event:"stream_started"
       [ ("thread_id", `String thread_id);
         ("message_id", `String assistant_message_id) ]
   in
+  if inference_provider <> Ollama && messages_json = [] then
+    send_stream_error ~broadcast_fn ~thread_id ~assistant_message_id
+      "The prompt is too long for this model. Please shorten it and try again."
+  else
   let* response =
     Lwt.catch
       (fun () ->
          let* response =
            Cohttp_lwt_unix.Client.post
              ~body:(Cohttp_lwt.Body.of_string ollama_body)
-             ~headers:(Cohttp.Header.of_list [("Content-Type", "application/json")])
+             ~headers
              (Uri.of_string (ollama_url ()))
          in
          Lwt.return (Ok response))
@@ -407,7 +418,9 @@ let stream_ollama ~broadcast_fn ~with_background_db ~thread_id ~assistant_messag
   let body_stream = Cohttp_lwt.Body.to_stream resp_body in
   let ndjson_parser = NdjsonParser.make () in
   let sse_buffer = ref "" in
-  let format_ref = ref (if content_type_is_sse resp then Sse else Unknown) in
+  let format_ref =
+    ref (if inference_provider <> Ollama || content_type_is_sse resp then Sse else Unknown)
+  in
   let all_tokens = ref [] in
   let assistant_persisted = ref false in
   let rec read_loop () =
@@ -511,7 +524,7 @@ let validate_mutation request action_json =
          | _ -> None
        in
        match action_opt with
-       | None -> Lwt.return (Ok ())
+       | None -> Lwt.return (Error "Unknown action kind")
        | Some action ->
            let thread_id_opt =
              match Mutation_json.assoc "payload" action_json with
@@ -525,7 +538,7 @@ let validate_mutation request action_json =
              match thread_id_opt with
              | Some thread_id ->
                  let* thread =
-                   Dream.sql request (fun db ->
+                   Visitor.sql request (fun db ->
                      RealtimeSchema.Queries.GetThread.find_opt
                        db
                        RealtimeSchema.Queries.GetThread.caqti_type
@@ -535,6 +548,7 @@ let validate_mutation request action_json =
              | None -> Lwt.return_none
            in
            let state : Model.t = {
+             visitor_scope = Visitor.scope request;
              threads = [||];
              current_thread_id;
              messages = [||];
@@ -546,11 +560,26 @@ let validate_mutation request action_json =
             | StoreRuntimeTypes.Allow -> Lwt.return (Ok ())
             | StoreRuntimeTypes.Deny reason -> Lwt.return (Error reason)))
     (function
+      | _ when Visitor.deployed -> Lwt.return (Error "Invalid mutation")
       | Caqti_error.Exn error -> Lwt.return (Error (Caqti_error.show error))
       | exn -> Lwt.return (Error (Printexc.to_string exn)))
 
 let handle_mutation with_background_db broadcast_fn request ~db ~action_id ~mutation_name:_ action =
   let open Mutation_json in
+  let owner = Visitor.owner request in
+  let scope = Visitor.scope request in
+  let with_background_db callback =
+    with_background_db (fun db -> Visitor.transaction owner db callback)
+  in
+  (* The stream producer uses logical UUIDs. Route its envelope and delivery
+     through the same authenticated channel as PostgreSQL notifications. *)
+  let broadcast_fn thread_id render =
+    let channel = scope ^ thread_id in
+    broadcast_fn channel (fun ~channel input ->
+      match Yojson.Basic.from_string (render ~channel input) with
+      | `Assoc fields -> Yojson.Basic.to_string (`Assoc (("channel", `String channel) :: List.remove_assoc "channel" fields))
+      | _ -> invalid_arg "Invalid stream event")
+  in
   let kind =
     match assoc "kind" action with
     | Some (`String value) -> Ok value
@@ -601,7 +630,8 @@ let handle_mutation with_background_db broadcast_fn request ~db ~action_id ~muta
                                  Lwt.async (fun () ->
                                    Lwt.catch
                                      (fun () ->
-                                        stream_ollama ~broadcast_fn ~with_background_db ~thread_id
+                                        stream_ollama ~visitor:(Option.value ~default:"" (Dream.header request "X-Resync-Visitor"))
+                                          ~broadcast_fn ~with_background_db ~thread_id
                                           ~assistant_message_id ~messages_json ())
                                      (fun exn ->
                                         broadcast_stream_error ~broadcast_fn ~thread_id
@@ -649,7 +679,7 @@ let handle_mutation with_background_db broadcast_fn request ~db ~action_id ~muta
               | Ok thread_id ->
                   Lwt.catch
                     (fun () ->
-                       let* () = delete_thread_and_notify db thread_id in
+                       let* () = RealtimeSchema.Mutations.DeleteThread.exec db thread_id in
                        Lwt.return (Ack (Ok ())))
                     (function
                       | Caqti_error.Exn error ->
@@ -661,11 +691,6 @@ let handle_mutation with_background_db broadcast_fn request ~db ~action_id ~muta
   | Ok "select_thread" ->
       Lwt.return (Ack (Ok ()))
   | Ok _ -> Lwt.return (Ack (Error "Unknown action kind"))
-
-let dispatch_mutation db ~mutation_name action =
-  match mutation_name with
-  | "delete_thread" -> None
-  | _ -> RealtimeSchema.dispatch_mutation db ~mutation_name action
 
 let () =
   let builder =
@@ -693,24 +718,38 @@ let () =
     in
     Caqti_lwt.or_fail result
   in
+  let start_retention () =
+    if Visitor.deployed then begin
+      let expire = Caqti_request.Infix.(Caqti_type.unit ->! Caqti_type.int)
+          "SELECT 1 FROM chat_expire()" in
+      let rec sweep () =
+        let* () = Lwt.catch
+          (fun () -> with_background_db (fun (module Db : Caqti_lwt.CONNECTION) ->
+             let* result = Db.find expire () in
+             let* _ = Caqti_lwt.or_fail result in
+             Lwt.return_unit))
+          (fun _ -> Dream.error (fun log -> log "Chat retention sweep failed"); Lwt.return_unit)
+        in
+        let* () = Lwt_unix.sleep 60. in
+        sweep ()
+      in
+      Lwt.async sweep
+    end
+  in
   let adapter =
     Adapter.pack
       (module Pgnotify_adapter : Adapter.S with type t = Pgnotify_adapter.t)
       (Pgnotify_adapter.create ~db_uri ())
   in
-  builder
-  |> Server_builder.with_packed_adapter adapter
-  |> Server_builder.with_middleware
-    ~resolve_subscription
-    ~load_snapshot:get_config_json
-    ~dispatch_mutation
-    ~handle_mutation:(handle_mutation with_background_db)
-    ~validate_mutation
-  |> Server_builder.with_routes (
-       Server_builder.ui_routes ~doc_root
-       @ [
-           Dream.get "/" (fun req ->
-      let* thread_rows = Dream.sql req (fun db ->
+  (* Only the explicit handler is public: generated SQL dispatch would also
+     expose internal writes such as update_message_content and delete_all. *)
+  let middleware =
+    Middleware.create ~adapter ~resolve_subscription ~load_snapshot:get_config_json
+      ~use_db:Visitor.use_db ~action_store:(module Visitor.Ledger)
+      ~handle_mutation:(handle_mutation with_background_db) ~validate_mutation ()
+  in
+  let home = Dream.get "/" (fun req ->
+      let* thread_rows = Visitor.sql req (fun db ->
         RealtimeSchema.Queries.GetThreads.collect
           db
           RealtimeSchema.Queries.GetThreads.caqti_type
@@ -721,20 +760,22 @@ let () =
       | true -> Dream.redirect req (UniversalRouter.publicPath ("/" ^ threads.(0).id))
       | false ->
           let uuid = UUID.make () in
-          let* _ = Dream.sql req (fun db ->
+          let* _ = Visitor.sql req (fun db ->
             RealtimeSchema.Mutations.CreateThread.exec db (uuid, "New Chat")) in
-          Dream.redirect req (UniversalRouter.publicPath ("/" ^ uuid)));
+          Dream.redirect req (UniversalRouter.publicPath ("/" ^ uuid)))
+  in
+  let tests = if Visitor.deployed then [] else [
     Dream.post "/api/test/delete-thread/:thread_id" (fun request ->
       let thread_id = Dream.param request "thread_id" in
-      let* _ = Dream.sql request (fun db ->
-        delete_thread_and_notify db thread_id) in
+      let* _ = Visitor.sql request (fun db ->
+        RealtimeSchema.Mutations.DeleteThread.exec db thread_id) in
       Dream.json "{\"status\":\"deleted\"}");
     Dream.post "/api/test/create-thread" (fun request ->
       let* body = Dream.body request in
       let json = Yojson.Safe.from_string body in
       let title = try Yojson.Safe.Util.(to_string (member "title" json)) with _ -> "Test Thread" in
       let uuid = UUID.make () in
-      let* _ = Dream.sql request (fun db ->
+      let* _ = Visitor.sql request (fun db ->
         RealtimeSchema.Mutations.CreateThread.exec db (uuid, title)) in
       Dream.respond (Yojson.Safe.to_string (`Assoc [("id", `String uuid); ("title", `String title)])));
     Dream.post "/api/test/add-message" (fun request ->
@@ -744,7 +785,7 @@ let () =
       let role = try Yojson.Safe.Util.(to_string (member "role" json)) with _ -> "assistant" in
       let content = try Yojson.Safe.Util.(to_string (member "content" json)) with _ -> "test message" in
       let message_id = UUID.make () in
-      let* _ = Dream.sql request (fun db ->
+      let* _ = Visitor.sql request (fun db ->
         let* () =
           RealtimeSchema.Mutations.AddMessage.exec db (message_id, thread_id, role, content)
         in
@@ -752,15 +793,15 @@ let () =
       Dream.respond (Yojson.Safe.to_string (`Assoc [("id", `String message_id); ("thread_id", `String thread_id)])));
     Dream.post "/api/test/delete-all-threads" (fun request ->
       let* _ =
-        Dream.sql request (fun db ->
-          let* thread_ids = collect_thread_ids db in
-          let* active_thread_ids = collect_active_thread_view_ids db in
-          let channels = thread_ids @ active_thread_ids in
-          let* () = RealtimeSchema.Mutations.DeleteAllThreads.exec db () in
-          notify_deleted_threads db ~channels ~thread_ids)
+        Visitor.sql request (fun db -> RealtimeSchema.Mutations.DeleteAllThreads.exec db ())
       in
       Dream.json "{\"status\":\"deleted_all\"}");
-    Dream.get "/**" (UniversalRouterDream.handler ~app:EntryServer.app);
-  ]
-  )
+  ] in
+  builder
+  |> Server_builder.with_packed_adapter adapter
+  |> Server_builder.with_pre_start start_retention
+  |> Server_builder.with_routes [Dream.scope "/" [Visitor.guard]
+       (Middleware.route "_events" middleware :: home ::
+        (Server_builder.ui_routes ~doc_root @ tests @
+         [Dream.get "/**" (UniversalRouterDream.handler ~app:EntryServer.app)]))]
   |> Server_builder.run
