@@ -277,7 +277,19 @@ type routeConfig('state) = {
   children: list(routeConfig('state)),
 };
 
+/* HTTP contracts are shared; only the native adapter knows about handlers.
+   Keep them out of React's navigation match and layout traversal. */
+module Endpoint = {
+  type verb = Get | Post;
+  type t = {verb, path: string};
+  let methodName = endpoint => switch (endpoint.verb) {
+  | Get => "GET"
+  | Post => "POST"
+  };
+};
+
 type t('state) = {
+  endpoints: list(Endpoint.t),
   document: documentConfig,
   notFound: option(module NOT_FOUND),
   routes: list(routeConfig('state)),
@@ -548,10 +560,36 @@ let index = (
     (),
   );
 
-let create = (~document: documentConfig=document(), ~notFound=?, routes) => {
-  document,
-  notFound,
-  routes,
+let endpoint = (verb, path): Endpoint.t => {
+  let segments = routeSegments(path);
+  let valid = value => value != "" && value != "." && value != ".."
+    && String.for_all(SearchParams.isUnreserved, value);
+  let names = ref([]);
+  segments |> List.iter(segment => {
+    if (String.starts_with(segment, ~prefix=":")) {
+      let name = String.sub(segment, 1, String.length(segment) - 1);
+      if (!valid(name) || List.mem(name, names^)) {invalid_arg(path);};
+      names := [name, ...names^];
+    } else if (!valid(segment)) {invalid_arg(path);};
+  });
+  if (pathOfSegments(segments) != path) {invalid_arg(path);};
+  {verb, path};
+};
+
+let get = path => endpoint(Endpoint.Get, path);
+let post = path => endpoint(Endpoint.Post, path);
+
+let create = (~document: documentConfig=document(), ~notFound=?, ~endpoints=[], routes) => {
+  let signature = (e: Endpoint.t) => (
+    e.verb,
+    routeSegments(e.path) |> List.map(s => String.starts_with(s, ~prefix=":") ? ":" : s),
+  );
+  let keys = List.map(signature, endpoints);
+  if (List.length(List.sort_uniq(compare, keys)) != List.length(keys)) {
+    invalid_arg("UniversalRouter: duplicate endpoint pattern");
+  };
+  {document,
+  notFound, routes, endpoints};
 };
 
 let serializeHydrationState = (state: hydrationState) =>
@@ -832,6 +870,23 @@ let buildPath = (~patternSegments, ~params=Params.empty, ~searchParams=SearchPar
   let path = pathOfSegments(segments);
   let queryString = SearchParams.toString(searchParams);
   queryString == "" ? path : path ++ "?" ++ queryString;
+};
+
+/* Endpoint parameters are opaque unreserved segments (UUIDs, tokens,
+   slugs). Never let a parameter introduce a path, query or fragment. */
+let endpointPath = (endpoint: Endpoint.t, ~params=Params.empty, ()) => {
+  let patternSegments = routeSegments(endpoint.path);
+  patternSegments |> List.iter(segment => {
+    if (String.starts_with(segment, ~prefix=":")) {
+      let key = String.sub(segment, 1, String.length(segment) - 1);
+      switch (Params.find(key, params)) {
+      | Some(value) when value != "" && value != "." && value != ".."
+          && String.for_all(SearchParams.isUnreserved, value) => ()
+      | _ => invalid_arg("Invalid or missing route parameter: " ++ key)
+      };
+    };
+  });
+  buildPath(~patternSegments, ~params, ()) |> publicPath;
 };
 
 let routeHref = (
