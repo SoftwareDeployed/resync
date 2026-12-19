@@ -1,5 +1,14 @@
 type json = Melange_json.t;
 
+/* Escape the escape marker first. Unlike byte lengths, this encoding agrees
+   across native UTF-8 strings and Melange UTF-16 strings. */
+let escapeQueryParam = value =>
+  value
+  |> String.split_on_char('%')
+  |> String.concat("%25")
+  |> String.split_on_char(':')
+  |> String.concat("%3A");
+
 let rawOfJson = (json: json): Melange_json.t => json;
 let jsonOfRaw = (json: Melange_json.t): json => json;
 
