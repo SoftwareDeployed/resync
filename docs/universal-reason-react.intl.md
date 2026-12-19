@@ -80,6 +80,11 @@ type part = {
 - `make: (~locale=?, ~style=?, ~currency=?, ~minimumFractionDigits=?, ~maximumFractionDigits=?, ~useGrouping=?, unit) => t` - Create a formatter with optional labeled arguments
 - `format: (t, float) => string` - Format a number
 - `formatToParts: (t, float) => list(part)` - Format a number into parts
+
+**SSR:** For both number and date/time formatters, the native `formatToParts` and
+`formatToPartsWithOptions` return one `literal` part containing the complete ICU
+output. Browsers provide individual fields. Use `format` for matching markup
+during hydration and apply per-field styling only after mounting.
 - `formatWithOptions: (~locale=?, ~style=?, ~currency=?, ~minimumFractionDigits=?, ~maximumFractionDigits=?, ~useGrouping=?, float) => string` - One-shot format
 - `formatToPartsWithOptions: (~locale=?, ~style=?, ~currency=?, ~minimumFractionDigits=?, ~maximumFractionDigits=?, ~useGrouping=?, float) => list(part)` - One-shot format to parts
 

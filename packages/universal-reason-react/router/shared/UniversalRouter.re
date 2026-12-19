@@ -314,26 +314,29 @@ type contextValueWithState('state) = {
   matchResult: option(matchResult('state)),
 };
 
-type contextValue = {
-  router: t(unit),
-  basePath: string,
-  pathname: string,
-  search: string,
-  searchParams: SearchParams.t,
-  params: Params.t,
-  matchResult: option(matchResult(unit)),
-};
+type contextValue = contextValueWithState(unit);
 
 let context: React.Context.t(option(contextValue)) = React.createContext(None);
 let provider = React.Context.provider(context);
 
-let castToUnitRouter = (router: t('state)) => (Obj.magic(router): t(unit));
+/* Navigation only needs the state-independent fields. Never expose
+   application resolvers as callbacks accepting unit. */
+let rec navigationRoute = (route: routeConfig('state)): routeConfig(unit) => {
+  ...route,
+  resolveTitleWithState: None,
+  resolveHeadTagsWithState: None,
+  children: List.map(navigationRoute, route.children),
+};
 
-let castToUnitMatchResult = (matchResult: option(matchResult('state))) =>
-  switch (matchResult) {
-  | None => None
-  | Some(result) => Some(Obj.magic(result): matchResult(unit))
-  };
+let navigationRouter = (router: t('state)): t(unit) => {
+  ...router,
+  routes: List.map(navigationRoute, router.routes),
+};
+
+let navigationMatch = (result: matchResult('state)): matchResult(unit) => {
+  ...result,
+  routes: List.map(navigationRoute, result.routes),
+};
 
 let hydrationScriptId = "universal-router-state";
 
@@ -1238,6 +1241,31 @@ let useIsActiveHref = (~href, ~exact=false, ()) => {
   };
 };
 
+let navClassName = (className, activeClassName, isActive) =>
+  switch (className, activeClassName, isActive) {
+  | (Some(base), Some(active), true) => Some(joinClassNames([base, active]))
+  | (None, active, true) => active
+  | _ => className
+  };
+
+let renderLink = (~href, ~replace, ~elementId, ~className, ~children) =>
+  switch%platform () {
+  | Melange =>
+    let handleClick = event => {
+      let open React.Event.Mouse;
+      if (
+        button(event) == 0 && !defaultPrevented(event)
+        && !ctrlKey(event) && !metaKey(event) && !altKey(event) && !shiftKey(event)
+        && href != "" && !isExternalHref(href)
+      ) {
+        preventDefault(event);
+        navigateHref(~replace, href);
+      };
+    };
+    <a id=?elementId className=?className href onClick=handleClick> children </a>;
+  | Native => <a id=?elementId className=?className href> children </a>
+  };
+
 module Link = {
   [@react.component]
   let make = (
@@ -1249,21 +1277,7 @@ module Link = {
   ) => {
     let routerState = useRouterState();
     let hrefValue = resolveHref(~basePath=routerState.basePath, href);
-
-    switch%platform () {
-    | Melange => {
-        let router = useRouter();
-        let handleClick = event => {
-          event->React.Event.toSyntheticEvent->React.Event.Synthetic.preventDefault;
-          replace ? router.replace(href) : router.push(href);
-        };
-        <a id=?elementId className=?className href=hrefValue onClick=handleClick>
-          children
-        </a>;
-      }
-    | Native =>
-      <a id=?elementId className=?className href=hrefValue> children </a>
-    };
+    renderLink(~href=hrefValue, ~replace, ~elementId, ~className, ~children);
   };
 };
 
@@ -1279,14 +1293,7 @@ module NavLink = {
     ~children,
   ) => {
     let isActive = useIsActiveHref(~href, ~exact, ());
-    let mergedClassName =
-      switch (className, activeClassName, isActive) {
-      | (Some(baseClassName), Some(activeClassName), true) =>
-        Some(joinClassNames([baseClassName, activeClassName]))
-      | (Some(baseClassName), _, _) => Some(baseClassName)
-      | (None, Some(activeClassName), true) => Some(activeClassName)
-      | _ => None
-      };
+    let mergedClassName = navClassName(className, activeClassName, isActive);
 
     <Link
       href
@@ -1311,23 +1318,7 @@ module RouteLink = {
   ) => {
     let hrefValue =
       useRouteHref(~id, ~params, ~searchParams, ()) |> Option.value(~default="#");
-
-    switch%platform () {
-    | Melange => {
-        let router = useRouter();
-        let handleClick = event => {
-          event->React.Event.toSyntheticEvent->React.Event.Synthetic.preventDefault;
-          replace
-            ? router.replaceRoute(~id, ~params, ~searchParams, ())
-            : router.pushRoute(~id, ~params, ~searchParams, ());
-        };
-        <a id=?elementId className=?className href=hrefValue onClick=handleClick>
-          children
-        </a>;
-      }
-    | Native =>
-      <a id=?elementId className=?className href=hrefValue> children </a>
-    };
+    renderLink(~href=hrefValue, ~replace, ~elementId, ~className, ~children);
   };
 };
 
@@ -1345,14 +1336,7 @@ module RouteNavLink = {
     ~children,
   ) => {
     let isActive = useIsActiveRoute(~id, ~exact, ());
-    let mergedClassName =
-      switch (className, activeClassName, isActive) {
-      | (Some(baseClassName), Some(activeClassName), true) =>
-        Some(joinClassNames([baseClassName, activeClassName]))
-      | (Some(baseClassName), _, _) => Some(baseClassName)
-      | (None, Some(activeClassName), true) => Some(activeClassName)
-      | _ => None
-      };
+    let mergedClassName = navClassName(className, activeClassName, isActive);
 
     <RouteLink
       id
@@ -1451,7 +1435,7 @@ let make = (
 
   let routerState =
     Some({
-      router: castToUnitRouter(router),
+      router: React.useMemo1(() => navigationRouter(router), [|router|]),
       basePath: effectiveBasePath,
       pathname: currentPathname,
       search,
@@ -1461,7 +1445,7 @@ let make = (
         | Some(result) => result.params
         | None => Params.empty
         },
-      matchResult: castToUnitMatchResult(matchResult),
+      matchResult: Option.map(navigationMatch, matchResult),
     });
 
   switch%platform () {
