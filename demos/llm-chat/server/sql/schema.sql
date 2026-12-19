@@ -37,6 +37,14 @@ CREATE TABLE active_thread_views (
 );
 CREATE INDEX views_by_age ON active_thread_views (viewed_at);
 
+-- Restrict the runtime login even if an outdated query omits its owner filter.
+ALTER TABLE threads ENABLE ROW LEVEL SECURITY;
+ALTER TABLE messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE active_thread_views ENABLE ROW LEVEL SECURITY;
+CREATE POLICY chat_owner ON threads USING (owner_key = current_setting('resync.chat_owner',true));
+CREATE POLICY chat_owner ON messages USING (owner_key = current_setting('resync.chat_owner',true));
+CREATE POLICY chat_owner ON active_thread_views USING (owner_key = current_setting('resync.chat_owner',true));
+
 -- Generic SQL action store requires a text PK (Visitor.Ledger hashes the
 -- authenticated owner, mutation kind and client action id into this key).
 CREATE TABLE IF NOT EXISTS _resync_actions (
@@ -142,7 +150,8 @@ FOR EACH ROW EXECUTE FUNCTION chat_notify_message();
 
 -- Run SELECT chat_expire() every minute from a scheduler even when the
 -- application container is asleep. This schema assumes a dedicated chat DB.
-CREATE OR REPLACE FUNCTION chat_expire() RETURNS void LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION chat_expire() RETURNS void LANGUAGE plpgsql
+SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE cutoff timestamptz := NOW() - interval '24 hours';
 BEGIN
   DELETE FROM active_thread_views WHERE viewed_at < cutoff;
@@ -150,3 +159,4 @@ BEGIN
   DELETE FROM _resync_actions WHERE processed_at < cutoff;
 END;
 $$;
+REVOKE EXECUTE ON FUNCTION chat_expire() FROM PUBLIC;
