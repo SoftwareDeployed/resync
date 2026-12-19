@@ -1,7 +1,7 @@
 (library
  (name universal_reason_react_router_native)
  (public_name resync.universal_reason_react_router_native)
- (modules UniversalRouter UniversalRouterDream)
+ (modules RoutePattern UniversalRouter UniversalRouterDream)
  (wrapped false)
  (libraries
   dream

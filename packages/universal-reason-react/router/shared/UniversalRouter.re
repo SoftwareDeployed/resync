@@ -897,25 +897,7 @@ let mergeHeadTags = (existingHeadTags, nextHeadTags) =>
        List.append(remaining, [headTag]);
      }, existingHeadTags);
 
-let matchPattern = (patternSegments, pathSegments) => {
-  let rec loop = (patternSegments, pathSegments, params) =>
-    switch (patternSegments, pathSegments) {
-    | ([], remainingSegments) => Some((remainingSegments, List.rev(params)))
-    | ([patternSegment, ...remainingPattern], [pathSegment, ...remainingPath]) =>
-      if (String.starts_with(patternSegment, ~prefix=":")) {
-        let key =
-          patternSegment->String.sub(1, String.length(patternSegment) - 1);
-        loop(remainingPattern, remainingPath, [(key, pathSegment), ...params]);
-      } else if (patternSegment == pathSegment) {
-        loop(remainingPattern, remainingPath, params);
-      } else {
-        None;
-      }
-    | _ => None
-    };
-
-  loop(patternSegments, pathSegments, []);
-};
+let matchPattern = RoutePattern.matchPattern;
 
 let matchPath = (~router: t('state), ~pathname, ~searchParams=SearchParams.empty, ()) => {
   let pathSegments = pathname |> normalizePath |> segmentsOfPath;
