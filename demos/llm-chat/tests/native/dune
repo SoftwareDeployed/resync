@@ -4,6 +4,7 @@
  (libraries
   alcotest
   llm_chat_native
+  universal_reason_react_router_native
   universal_reason_react_store_native
   universal_reason_react_uuid_native
   melange-json-native

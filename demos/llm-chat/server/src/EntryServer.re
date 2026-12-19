@@ -14,7 +14,7 @@ let getServerState = (context: UniversalRouterDream.serverContext(LlmChatStore.t
         Lwt.return(UniversalRouterDream.NotFound);
       } else {
         let* threadRow =
-          Dream.sql(request, (module Db: Caqti_lwt.CONNECTION) =>
+          Visitor.sql(request, (module Db: Caqti_lwt.CONNECTION) =>
             RealtimeSchema.Queries.GetThread.find_opt(
               (module Db),
               RealtimeSchema.Queries.GetThread.caqti_type,
@@ -30,7 +30,7 @@ let getServerState = (context: UniversalRouterDream.serverContext(LlmChatStore.t
             updated_at: row.updated_at,
           }: Model.Thread.t);
           let* messageRows =
-            Dream.sql(request, (module Db: Caqti_lwt.CONNECTION) =>
+            Visitor.sql(request, (module Db: Caqti_lwt.CONNECTION) =>
               RealtimeSchema.Queries.GetMessages.collect(
                 (module Db),
                 RealtimeSchema.Queries.GetMessages.caqti_type,
@@ -48,7 +48,7 @@ let getServerState = (context: UniversalRouterDream.serverContext(LlmChatStore.t
               Array.of_list(messageRows),
             );
           let* threadRows =
-            Dream.sql(request, (module Db: Caqti_lwt.CONNECTION) =>
+            Visitor.sql(request, (module Db: Caqti_lwt.CONNECTION) =>
               RealtimeSchema.Queries.GetThreads.collect(
                 (module Db),
                 RealtimeSchema.Queries.GetThreads.caqti_type,
@@ -65,6 +65,7 @@ let getServerState = (context: UniversalRouterDream.serverContext(LlmChatStore.t
               Array.of_list(threadRows),
             );
           let config: Model.t = {
+            visitor_scope: Visitor.scope(request),
             threads,
             current_thread_id: Some(threadId),
             messages,

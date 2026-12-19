@@ -7,6 +7,7 @@
     llm_chat_native
     resync.realtime_schema
     dream
+    digestif
     melange-json-native
     reason_realtime_dream_middleware
     reason_realtime_pgnotify_adapter
