@@ -263,7 +263,34 @@ module type NOT_FOUND = {
   let make: (~pathname: string, unit) => React.element;
 };
 
+type visibility = Public | Internal | TestOnly;
+
+module Endpoint = {
+  type verb = Get | Post | Put | Patch | Delete | Head;
+  type kind = Http | WebSocket | Static;
+  type t = {verb, kind, path: string};
+  let methodName = endpoint => switch (endpoint.verb) {
+  | Get => "GET"
+  | Post => "POST"
+  | Put => "PUT"
+  | Patch => "PATCH"
+  | Delete => "DELETE"
+  | Head => "HEAD"
+  };
+};
+
+/* Shared metadata only. Dream handlers and middleware stay native. */
+type registration = {
+  target: option(Endpoint.t),
+  pattern: string,
+  guards: list(string),
+  exposure: visibility,
+};
+
 type routeConfig('state) = {
+  endpoint: option(Endpoint.t),
+  middleware: list(string),
+  visibility,
   id: option(string),
   path: string,
   layout: option(module LAYOUT),
@@ -277,19 +304,8 @@ type routeConfig('state) = {
   children: list(routeConfig('state)),
 };
 
-/* HTTP contracts are shared; only the native adapter knows about handlers.
-   Keep them out of React's navigation match and layout traversal. */
-module Endpoint = {
-  type verb = Get | Post;
-  type t = {verb, path: string};
-  let methodName = endpoint => switch (endpoint.verb) {
-  | Get => "GET"
-  | Post => "POST"
-  };
-};
-
 type t('state) = {
-  endpoints: list(Endpoint.t),
+  registrations: list(registration),
   document: documentConfig,
   notFound: option(module NOT_FOUND),
   routes: list(routeConfig('state)),
@@ -480,6 +496,8 @@ let propertyTag = (~property, ~content, ()) => PropertyTag(property, content);
 let linkTag = (~rel, ~href, ()) => LinkTag(rel, href);
 
 let route = (
+  ~middleware=[],
+  ~visibility=Public,
   ~id: option(string)=?,
   ~path,
   ~layout=?,
@@ -493,6 +511,9 @@ let route = (
   children,
   (),
 ) => {
+  endpoint: None,
+  middleware,
+  visibility,
   id,
   path: normalizeRoutePath(path),
   layout,
@@ -507,6 +528,8 @@ let route = (
 };
 
 let group = (
+  ~middleware=[],
+  ~visibility=Public,
   ~id: option(string)=?,
   ~path="",
   ~layout=?,
@@ -520,6 +543,8 @@ let group = (
   (),
 ) =>
   route(
+    ~middleware,
+    ~visibility,
     ~id?,
     ~path,
     ~layout?,
@@ -534,6 +559,8 @@ let group = (
   );
 
 let index = (
+  ~middleware=[],
+  ~visibility=Public,
   ~id: option(string)=?,
   ~layout=?,
   ~page,
@@ -546,6 +573,8 @@ let index = (
   (),
 ) =>
   route(
+    ~middleware,
+    ~visibility,
     ~id?,
     ~path="",
     ~layout?,
@@ -560,36 +589,114 @@ let index = (
     (),
   );
 
-let endpoint = (verb, path): Endpoint.t => {
+let parameter = segment => String.starts_with(segment, ~prefix=":");
+
+let validSegment = value =>
+  String.exists(char => char != '.', value)
+  && String.for_all(SearchParams.isUnreserved, value);
+
+let validatePattern = (~staticFiles=false, path) => {
   let segments = routeSegments(path);
-  let valid = value => value != "" && value != "." && value != ".."
-    && String.for_all(SearchParams.isUnreserved, value);
   let names = ref([]);
-  segments |> List.iter(segment => {
-    if (String.starts_with(segment, ~prefix=":")) {
+  let rec check = parts => switch (parts) {
+  | [] => ()
+  | ["**"] when staticFiles => ()
+  | [segment, ...rest] =>
+    if (parameter(segment)) {
       let name = String.sub(segment, 1, String.length(segment) - 1);
-      if (!valid(name) || List.mem(name, names^)) {invalid_arg(path);};
+      if (!validSegment(name) || List.mem(name, names^)) {invalid_arg(path);};
       names := [name, ...names^];
-    } else if (!valid(segment)) {invalid_arg(path);};
-  });
+    } else if (!validSegment(segment)) {invalid_arg(path);};
+    check(rest);
+  };
   if (pathOfSegments(segments) != path) {invalid_arg(path);};
-  {verb, path};
+  check(segments);
+};
+
+let endpoint = (~kind=Endpoint.Http, verb, path): Endpoint.t => {
+  validatePattern(~staticFiles=kind == Endpoint.Static, path);
+  if (kind != Endpoint.Http && verb != Endpoint.Get) {invalid_arg(path);};
+  {verb, path, kind};
 };
 
 let get = path => endpoint(Endpoint.Get, path);
 let post = path => endpoint(Endpoint.Post, path);
+let put = path => endpoint(Endpoint.Put, path);
+let patch = path => endpoint(Endpoint.Patch, path);
+let delete = path => endpoint(Endpoint.Delete, path);
+let head = path => endpoint(Endpoint.Head, path);
+let websocket = path => endpoint(~kind=Endpoint.WebSocket, Endpoint.Get, path);
+let staticFiles = path => endpoint(~kind=Endpoint.Static, Endpoint.Get, path);
+
+let resource = (~middleware=[], ~visibility=Public, endpoint: Endpoint.t) => {
+  ...route(~middleware, ~visibility, ~path=endpoint.path, [], ()),
+  endpoint: Some(endpoint),
+};
+
+let restrict = (parent, child) => switch (parent, child) {
+| (TestOnly, _) | (_, TestOnly) => TestOnly
+| (Internal, _) | (_, Internal) => Internal
+| _ => Public
+};
+
+/* An earlier route may specialize a later one, never shadow it or
+   intersect it at a crossing such as /:x/edit and /new/:y. */
+let conflicts = (earlier, later) => {
+  let rec loop = (a, b, moreSpecific, lessSpecific) => switch (a, b) {
+  | (["**"], _) => true
+  | (_, ["**"]) => lessSpecific
+  | ([], []) => !moreSpecific || lessSpecific
+  | ([x, ...xs], [y, ...ys]) =>
+    if (x == y || (parameter(x) && parameter(y))) {
+      loop(xs, ys, moreSpecific, lessSpecific);
+    } else if (parameter(x)) {
+      loop(xs, ys, moreSpecific, true);
+    } else if (parameter(y)) {
+      loop(xs, ys, true, lessSpecific);
+    } else {false;}
+  | _ => false
+  };
+  loop(routeSegments(earlier), routeSegments(later), false, false);
+};
 
 let create = (~document: documentConfig=document(), ~notFound=?, ~endpoints=[], routes) => {
-  let signature = (e: Endpoint.t) => (
-    e.verb,
-    routeSegments(e.path) |> List.map(s => String.starts_with(s, ~prefix=":") ? ":" : s),
-  );
-  let keys = List.map(signature, endpoints);
-  if (List.length(List.sort_uniq(compare, keys)) != List.length(keys)) {
-    invalid_arg("UniversalRouter: duplicate endpoint pattern");
+  let entries = ref([]);
+  let verb = r => switch (r.target) {
+  | Some(e) => e.verb
+  | None => Endpoint.Get
   };
-  {document,
-  notFound, routes, endpoints};
+  let rec project = (prefix, inherited, parent, nodes) =>
+    nodes |> List.filter_map((node: routeConfig('state)) => {
+      let segments = List.append(prefix, routeSegments(node.path));
+      let pattern = pathOfSegments(segments);
+      let guards = List.append(inherited, node.middleware);
+      let exposure = restrict(parent, node.visibility);
+      let target = node.endpoint;
+      if (target != None || node.page != None) {
+        let staticFiles = switch (target) {
+        | Some(e) => e.kind == Endpoint.Static
+        | None => false
+        };
+        validatePattern(~staticFiles, pattern);
+        let entry = {target, pattern, guards, exposure};
+        entries^ |> List.iter(previous => {
+          if (verb(previous) == verb(entry) && conflicts(previous.pattern, pattern)) {
+            invalid_arg("Conflicting routes: " ++ previous.pattern ++ " and " ++ pattern);
+          };
+        });
+        entries := [entry, ...entries^];
+      };
+      let children = project(segments, guards, exposure, node.children);
+      if (target != None || exposure != Public ||
+          (node.page == None && children == [])) {
+        None;
+      } else {
+        Some({...node, children});
+      };
+    });
+  let nodes = List.append(List.map(e => resource(e), endpoints), routes);
+  let routes = project([], [], Public, nodes);
+  {document, notFound, routes, registrations: List.rev(entries^)};
 };
 
 let serializeHydrationState = (state: hydrationState) =>
@@ -825,7 +932,24 @@ let matchPath = (~router: t('state), ~pathname, ~searchParams=SearchParams.empty
     }
   };
 
-  matchRoutes(router.routes, pathSegments, Params.empty, []);
+  /* Don't navigate a dynamic page over a more specific server resource. */
+  let matches = r =>
+    r.exposure == Public &&
+    (switch (r.target) {
+     | Some(e) => e.verb == Endpoint.Get
+     | None => true
+     }) &&
+    (switch (List.rev(routeSegments(r.pattern))) {
+     | ["**", ...prefix] => matchPattern(List.rev(prefix), pathSegments) != None
+     | _ => switch (matchPattern(routeSegments(r.pattern), pathSegments)) {
+       | Some(([], _)) => true
+       | _ => false
+       }
+     });
+  switch (List.find_opt(matches, router.registrations)) {
+  | Some({target: None, _}) => matchRoutes(router.routes, pathSegments, Params.empty, [])
+  | _ => None
+  };
 };
 
 let matchMountedPath = (
@@ -874,14 +998,22 @@ let buildPath = (~patternSegments, ~params=Params.empty, ~searchParams=SearchPar
 
 /* Endpoint parameters are opaque unreserved segments (UUIDs, tokens,
    slugs). Never let a parameter introduce a path, query or fragment. */
-let endpointPath = (endpoint: Endpoint.t, ~params=Params.empty, ()) => {
-  let patternSegments = routeSegments(endpoint.path);
+let endpointPath = (endpoint: Endpoint.t, ~router=?, ~params=Params.empty, ()) => {
+  let path = switch (router) {
+  | None => endpoint.path
+  | Some(router) =>
+    switch (List.filter(r => r.target == Some(endpoint), router.registrations)) {
+    | [r] => r.pattern
+    | [] => invalid_arg("Unknown endpoint: " ++ endpoint.path)
+    | _ => invalid_arg("Ambiguous endpoint mount: " ++ endpoint.path)
+    }
+  };
+  let patternSegments = routeSegments(path);
   patternSegments |> List.iter(segment => {
     if (String.starts_with(segment, ~prefix=":")) {
       let key = String.sub(segment, 1, String.length(segment) - 1);
       switch (Params.find(key, params)) {
-      | Some(value) when value != "" && value != "." && value != ".."
-          && String.for_all(SearchParams.isUnreserved, value) => ()
+      | Some(value) when validSegment(value) => ()
       | _ => invalid_arg("Invalid or missing route parameter: " ++ key)
       };
     };
