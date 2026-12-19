@@ -46,7 +46,7 @@ let paced = () => {
       let live = liveStreets[Array.length(frame.board)];
       check("replay and live equity match", true, live == PokerArchive.equity(hand, step));
       switch (live) {
-      | Some(value) => check("preflop is sampled", step == 2, value.estimated)
+      | Some(value) => check("known heads-up streets are exact", false, value.estimated)
       | None => Alcotest.fail("missing all-in equity")
       };
     };

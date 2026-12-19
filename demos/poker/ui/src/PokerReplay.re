@@ -49,11 +49,6 @@ let cardIndex = (index, card: PokerTypes.card) => {
   </span>;
 };
 
-let percentage = value => {
-  let tenths = int_of_float(value *. 10. +. 0.5);
-  string_of_int(tenths / 10) ++ "." ++ string_of_int(tenths mod 10) ++ "%";
-};
-
 let seats = (frame: PokerArchive.frame, pockets, equity: option(PokerEquity.t)) =>
   <div className="rr-seats">
     {Array.init(Array.length(frame.players), i => {
@@ -75,8 +70,8 @@ let seats = (frame: PokerArchive.frame, pockets, equity: option(PokerEquity.t)) 
          </span>
          <strong className="rr-percent">
            {switch (equity) {
-            | Some(odds) when pockets[i] != None && !player.folded && !player.busted =>
-              React.string(percentage(odds.percent[i]))
+            | Some(odds) when !player.folded && !player.busted =>
+              React.string(odds.labels[i])
             | _ => React.null
             }}
          </strong>
@@ -86,7 +81,7 @@ let seats = (frame: PokerArchive.frame, pockets, equity: option(PokerEquity.t)) 
      | Some(odds) =>
        <p>
          {React.string(
-            (odds.unknown ? "Estimated showdown equity vs. random hidden hands. "
+            (odds.unknown ? "Estimated equity including all active seats. Hidden hands are modeled as random. "
               : odds.estimated ? "Estimated showdown equity. " : "Exact showdown equity. ")
             ++ "Ties split; side pots excluded."
           )}
