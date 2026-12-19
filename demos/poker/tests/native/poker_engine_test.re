@@ -504,6 +504,74 @@ let tiedPotAndOddChip = () => {
   Alcotest.check(Alcotest.int, "tied pot conserves chips", 6000, PokerEngine.chipTotal(settled));
 };
 
+let preflopRanges = () => {
+  let line = (a, b, position, bet) =>
+    PokerComputer.preflop(~a, ~b, ~opponents=3, ~position, ~bet, ~call=bet,
+      ~potAfterCall=2 * bet + 30).line;
+  let expect = Alcotest.check(Alcotest.string);
+  expect("AKs three-bets", "raise", line(card(14, Hearts), card(13, Hearts), "cutoff", 60));
+  expect("72o folds", "fold", line(card(7, Clubs), card(2, Spades), "button", 20));
+  let marginal = line(card(13, Hearts), card(7, Clubs));
+  expect("early fold", "fold", marginal("under the gun", 20));
+  expect("button opens", "raise", marginal("button", 20));
+  let game = getOk(PokerEngine.startHand(PokerEngine.createGame()));
+  let i = Option.get(game.currentPlayer);
+  let players = Array.mapi((seat, p) => seat == i ? p : {...p, holeCards: [||]}, game.players);
+  Alcotest.check(Alcotest.bool, "no hidden information", true,
+    PokerComputer.chooseAction(game, i) ==
+      PokerComputer.chooseAction({...game, players, deck: [||], rngSeed: 1}, i));
+};
+
+let preflopSample = () => {
+  let deals = 5000;
+  let voluntary = ref(0);
+  let raises = ref(0);
+  let threeBets = ref(0);
+  let opportunities = ref(0);
+  let walks = ref(0);
+  let seed = ref(735421);
+  for (n in 1 to deals) {
+    let lobby = PokerEngine.createGame(~seed=seed^, ());
+    let game = ref(getOk(PokerEngine.startHand({...lobby, dealer: n mod 6, handNumber: n, handOver: true})));
+    seed := game^.rngSeed;
+    let invested = Array.make(6, false);
+    let raised = Array.make(6, false);
+    let bets = ref(0);
+    while (game^.street == Preflop && !game^.handOver) {
+      let i = Option.get(game^.currentPlayer);
+      let action = PokerComputer.chooseAction(game^, i);
+      let next = getOk(PokerEngine.applyAction(game^, i, action));
+      if (bets^ == 1 && PokerEngine.legalOptions(game^, i).canRaise) {
+        incr(opportunities);
+      };
+      if (action != Check && action != Fold) {invested[i] = true;};
+      switch (action) {
+      | RaiseTo(_) | AllIn when game^.players[i].chips + game^.players[i].streetCommitted > game^.currentBet =>
+        if (bets^ == 1) {incr(threeBets);};
+        incr(bets);
+        raised[i] = true;
+      | _ => ()
+      };
+      game := next;
+    };
+    if (!Array.exists(x => x, invested)) {incr(walks);};
+    for (i in 0 to 5) {
+      if (invested[i]) {incr(voluntary);};
+      if (raised[i]) {incr(raises);};
+    };
+  };
+  let within = (label, hits, total, low, high) => {
+    let rate = 100. *. float_of_int(hits) /. float_of_int(total);
+    Alcotest.check(Alcotest.bool, label, true, rate >= low && rate <= high);
+  };
+  within("voluntary participation", voluntary^, deals * 6, 22., 36.);
+  within("preflop raises", raises^, deals * 6, 15., 25.);
+  within("three-bets", threeBets^, opportunities^, 5., 14.);
+  within("walks", walks^, deals, 2., 15.);
+  Printf.printf("Preflop: VPIP %d/%d, PFR %d/%d, 3bet %d/%d, walks %d/%d\n%!",
+    voluntary^, deals * 6, raises^, deals * 6, threeBets^, opportunities^, walks^, deals);
+};
+
 let () =
   Alcotest.run(
     "poker-engine",
@@ -515,6 +583,8 @@ let () =
       ("equity", EquityCases.cases),
       ("history", HistoryCases.cases),
       ("deck", [
+        Alcotest.test_case("starting ranges and privacy", `Quick, preflopRanges),
+        Alcotest.test_case("six-max preflop sample", `Quick, preflopSample),
         Alcotest.test_case("shuffle contains every card once", `Quick, shuffledDeckHasEveryCardOnce),
         Alcotest.test_case("public stock and muck track deals and folds", `Quick, pileAccounting),
       ]),
