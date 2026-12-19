@@ -49,7 +49,7 @@ let onThreadClick =
       _event,
     ) => {
   let _ = selectThread(threadId);
-  router.push("/" ++ threadId);
+  router.push(RouteHandles.Thread.path(~threadId=ThreadId.ofString(threadId), ()));
 };
 
 let onNewChatClick =
@@ -62,7 +62,7 @@ let onNewChatClick =
   let _ =
     createThread({id: uuid, title: "New Chat"})
     |> Js.Promise.then_(_ => {
-         router.push("/" ++ uuid);
+         router.push(RouteHandles.Thread.path(~threadId=ThreadId.ofString(uuid), ()));
          Js.Promise.resolve();
        })
     |> Js.Promise.catch(_ => Js.Promise.resolve());
@@ -449,7 +449,7 @@ module View = {
           setDraft(_ => "");
           let expectedPath =
             switch (store.state.current_thread_id) {
-            | Some(id) => "/" ++ id
+            | Some(id) => RouteHandles.Thread.path(~threadId=ThreadId.ofString(id), ())
             | None => "/"
             };
           if (pathname != expectedPath) {

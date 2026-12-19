@@ -42,23 +42,18 @@ let copy = Caqti_type.(string ->? string) {|
 let headers = ["Cache-Control", "private, no-store"; "Referrer-Policy", "no-referrer";
                "X-Robots-Tag", "noindex, nofollow, noarchive"]
 let missing () = Dream.respond ~headers ~status:`Not_Found "Snapshot unavailable or expired."
-let create request =
-  let id = Dream.param request "id" in
-  if not (StoreChannel.isValidUuid id) then missing () else
+let create ~id request =
+  let id = ThreadId.toString id in
   let token = Dream.to_base64url (Dream.random 32) in
   let* saved = Visitor.sql request (fun (module Db : Caqti_lwt.CONNECTION) ->
     let* result = Db.find_opt publish (Visitor.digest token, id) in
     Caqti_lwt.or_fail result) in
   match saved with
   | None -> missing ()
-  | Some _ -> Dream.respond ~headers (SnapshotRoutes.showPath token)
+  | Some _ -> Dream.respond ~headers (RouteHandles.SharedChat.href ~token:(Option.get (SnapshotToken.parse token)) ())
 
-let with_snapshot query respond request =
-  let token = Dream.param request "token" in
-  if String.length token <> 43 || not (String.for_all (function
-    | 'a'..'z' | 'A'..'Z' | '0'..'9' | '-' | '_' -> true | _ -> false) token)
-  then missing () else
-  let hash = Visitor.digest token in
+let with_snapshot query respond ~token request =
+  let hash = Visitor.digest (SnapshotToken.toString token) in
   let* result = Visitor.sql request (fun (module Db : Caqti_lwt.CONNECTION) ->
     let* result = Db.find set_hash hash in
     let* _ = Caqti_lwt.or_fail result in
@@ -85,13 +80,11 @@ let show _request token transcript =
 <div class="chat-main"><section id="snapshot-messages" class="message-list">%s</section></div>
 </main></div><script type="module" src="%s"></script></body></html>|}
     (Dream.html_escape (UniversalRouter.publicPath "/style.css"))
-    (Dream.html_escape (SnapshotRoutes.forkPath token)) messages
+    (Dream.html_escape (RouteHandles.ForkSnapshot.href ~token ())) messages
     (Dream.html_escape (UniversalRouter.publicPath "/app.js")))
 
-let fork request _token id = Dream.redirect ~headers request (UniversalRouter.publicPath ("/" ^ id))
+let fork request _token id =
+  Dream.redirect ~headers request (RouteHandles.Thread.href ~threadId:(ThreadId.ofString id) ())
 
-let bindings = [
-  SnapshotRoutes.create, create;
-  SnapshotRoutes.show, with_snapshot read show;
-  SnapshotRoutes.fork, with_snapshot copy fork;
-]
+let view = with_snapshot read show
+let copyThread = with_snapshot copy fork

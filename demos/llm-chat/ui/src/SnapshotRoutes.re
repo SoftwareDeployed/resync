@@ -1,8 +1,11 @@
-/* Separate from Routes so ChatPage can link here without importing itself. */
-let create = UniversalRouter.post("/share/:id");
-let show = UniversalRouter.get("/shared/:token");
-let fork = UniversalRouter.post("/shared/:token/fork");
-
-let createPath = id => UniversalRouter.endpointPath(create, ~params=[("id", id)], ());
-let showPath = token => UniversalRouter.endpointPath(show, ~params=[("token", token)], ());
-let forkPath = token => UniversalRouter.endpointPath(fork, ~params=[("token", token)], ());
+/* Validate the server-returned share URL against the generated route before
+   offering it to the clipboard. Never accept an arbitrary redirect. */
+let isSharePath = path =>
+  switch (String.split_on_char('/', path) |> List.rev) {
+  | [raw, ..._] =>
+    switch (SnapshotToken.parse(raw)) {
+    | Some(token) => path == RouteHandles.SharedChat.href(~token, ())
+    | None => false
+    }
+  | [] => false
+  };
