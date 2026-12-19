@@ -15,7 +15,7 @@ module Browser = {
 [@melange_only]
 let publish = (threadId, report) => {
   report(Saving);
-  Browser.fetch(UniversalRouter.publicPath("/share/" ++ threadId), {"method": "POST"})
+  Browser.fetch(SnapshotRoutes.createPath(threadId), {"method": UniversalRouter.Endpoint.methodName(SnapshotRoutes.create)})
   |> Js.Promise.then_(response => {
        if (!Browser.ok(response)) {
          report(Failed);
