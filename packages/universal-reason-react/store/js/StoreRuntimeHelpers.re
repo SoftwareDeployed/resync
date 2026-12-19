@@ -5,7 +5,7 @@ let replayActions = (~confirmed, ~records, ~reduce) => {
     if (index >= length) {
       current;
     } else {
-      let record: StoreActionLedger.t = sorted[index];
+      let record: StoreActionLedger.entry('action) = sorted[index];
       switch (StoreActionLedger.statusOfString(record.status)) {
       | Pending | Syncing =>
           let next = reduce(current, record);
@@ -41,7 +41,7 @@ let rejectStaleCacheResult = (~currentConfirmedState, ~cachedState, ~timestampOf
 
 let filterResumableRecords = (records) => {
   records
-  ->Js.Array.filter(~f=(record: StoreActionLedger.t) =>
+  ->Js.Array.filter(~f=(record: StoreActionLedger.entry('action)) =>
        switch (StoreActionLedger.statusOfString(record.status)) {
        | Pending | Syncing => true
        | _ => false
@@ -51,14 +51,21 @@ let filterResumableRecords = (records) => {
 
 let getPrunableAckedActionIds = (~confirmedTimestamp, ~records) => {
   records
-  ->Js.Array.filter(~f=(record: StoreActionLedger.t) =>
+  ->Js.Array.filter(~f=(record: StoreActionLedger.entry('action)) =>
        switch (StoreActionLedger.statusOfString(record.status)) {
        | Acked => UUID.timestamp(record.id) <= confirmedTimestamp
        | _ => false
        }
      )
-  ->Js.Array.map(~f=(record: StoreActionLedger.t) => record.id);
+  ->Js.Array.map(~f=(record: StoreActionLedger.entry('action)) => record.id);
 };
 
 let shouldApplyScopeGeneration = (~startedGeneration, ~currentGeneration) =>
   startedGeneration == currentGeneration;
+
+/* A read can be obsolete even within one scope (a patch or a second replay
+   request arrived). Identity matters: timestamps can tie. */
+let shouldApplyReplay = (~startedGeneration, ~currentGeneration, ~confirmed, ~current, ~superseded) =>
+  shouldApplyScopeGeneration(~startedGeneration, ~currentGeneration)
+  && confirmed === current
+  && !superseded;
