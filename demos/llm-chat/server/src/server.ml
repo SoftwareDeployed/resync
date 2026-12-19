@@ -800,8 +800,9 @@ let () =
   builder
   |> Server_builder.with_packed_adapter adapter
   |> Server_builder.with_pre_start start_retention
+  |> Server_builder.with_providers ~router:Routes.router ~middleware:["visitor", Visitor.guard]
+       (Server_builder.health_binding :: Server_builder.realtime_binding middleware ::
+        (Server_builder.asset_bindings ~doc_root @ Snapshot.bindings))
   |> Server_builder.with_routes [Dream.scope "/" [Visitor.guard]
-       (Middleware.route "_events" middleware :: home ::
-        (Snapshot.routes @ Server_builder.ui_routes ~doc_root @ tests @
-         [Dream.get "/**" (UniversalRouterDream.handler ~app:EntryServer.app)]))]
+       (home :: (tests @ [Dream.get "/**" (UniversalRouterDream.handler ~app:EntryServer.app)]))]
   |> Server_builder.run
