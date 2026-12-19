@@ -277,29 +277,28 @@ let () =
       ()
   in
   let doc_root = Server_builder.doc_root builder in
-  builder
-  |> Server_builder.with_packed_adapter
-       (Adapter.pack
-          (module VideoChat_adapter : Adapter.S with type t = VideoChat_adapter.t)
-          adapter)
-  |> Server_builder.with_middleware
+  let adapter = Adapter.pack
+      (module VideoChat_adapter : Adapter.S with type t = VideoChat_adapter.t) adapter in
+  let realtime = Middleware.create ~adapter
     ~resolve_subscription
     ~load_snapshot
     ~handle_mutation_without_db:handle_mutation
     ~handle_media
-    ~handle_disconnect
+    ~handle_disconnect () in
+  (* Dream responses are one-shot streams: build a fresh shell per
+     request, never share a response object across requests. *)
+  let shell_body =
+    Printf.sprintf
+      "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Video Chat</title><link rel='stylesheet' href='%s'></head><body><div id='root'></div><script type='text/plain' id='resync-mount'>%s</script><script type='module' src='%s'></script></body></html>"
+      (UniversalRouter.publicPath "/style.css") (UniversalRouter.mountPath ())
+      (UniversalRouter.publicPath "/app.js")
+  in
+  let html_shell _request = Dream.html shell_body in
+  builder
+  |> Server_builder.with_packed_adapter adapter
   |> Server_builder.with_pre_start (fun () -> Lwt.async media_polling_loop)
-  |> Server_builder.with_routes (
-       (* Dream responses are one-shot streams: build a fresh shell per
-          request, never share a response object across requests. *)
-       let shell_body =
-         Printf.sprintf
-           "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Video Chat</title><link rel='stylesheet' href='%s'></head><body><div id='root'></div><script type='text/plain' id='resync-mount'>%s</script><script type='module' src='%s'></script></body></html>"
-           (UniversalRouter.publicPath "/style.css") (UniversalRouter.mountPath ())
-           (UniversalRouter.publicPath "/app.js")
-       in
-       let html_shell _request = Dream.html shell_body in
-       Server_builder.ui_routes ~doc_root
-       @ [ Dream.get "/" html_shell; Dream.get "/room/**" html_shell ]
-     )
+  |> Server_builder.with_providers ~router:Routes.router
+       ~page:html_shell
+       (Server_builder.health_binding :: Server_builder.realtime_binding realtime ::
+        Server_builder.asset_bindings ~doc_root)
   |> Server_builder.run

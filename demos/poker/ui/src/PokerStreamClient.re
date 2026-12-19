@@ -902,7 +902,7 @@ let reconstruct = (events: array((snapshot, option(decisionEvent)))) => {
 
 let connect = (~onOpen, ~onState, ~onClock, ~onStatus, ~onThinking, ~onDecision, ~onServerError, ~onDisconnected, ~onArchive) =>
   rawConnect(
-    UniversalRouter.publicPath("/api/poker/stream"),
+    RouteHandles.Stream.href(),
     onOpen,
     (raw: snapshot) => onState(gameOfRaw(raw.table), raw.room),
     onClock,

@@ -230,6 +230,10 @@ let compileRoutes = (
 let endpointRoutes = (~router, ~visibility=UniversalRouter.Public, ~middleware=[], bindings) =>
   compileRoutes(~router, ~visibility, ~middleware, ~pageHandler=None, bindings);
 
+let mount = (~router, ~page, ~middleware=[], bindings) =>
+  compileRoutes(~router, ~visibility=UniversalRouter.Public, ~middleware,
+    ~pageHandler=Some(page), bindings);
+
 let handler = (~app, request) => {
   let requestPath = requestPath(request);
   let candidateRoots = UniversalRouter.candidateBasePaths(requestPath);
