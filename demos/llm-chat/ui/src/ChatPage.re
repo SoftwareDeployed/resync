@@ -530,9 +530,6 @@ module View = {
                 </div>;
               } else {
                 renderedMessages->Js.Array.map(~f=(message: Model.Message.t) => {
-                  let roleClass =
-                    message.role == "user"
-                      ? "message--user" : "message--assistant";
                   let isLastMessage = {
                     let len = Array.length(renderedMessages);
                     len > 0 && renderedMessages[len - 1].id == message.id;
@@ -543,12 +540,11 @@ module View = {
                     } else {
                       message.content;
                     };
-                  <ChatMessageView
+                  <MessageBubble
                     key={message.id}
                     role={message.role}
                     content
                     isStreaming={isStreaming && isLastMessage}
-                    className={"message " ++ roleClass}
                   />;
                 })
                 ->React.array;

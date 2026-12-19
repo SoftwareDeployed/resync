@@ -11,15 +11,6 @@ body {
   color: #333;
 }
 
-.chat-container {
-  max-width: 800px;
-  margin: 2rem auto;
-  padding: 1.5rem;
-  background: white;
-  border-radius: 8px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-}
-
 .chat-layout {
   display: flex;
   height: 100vh;
@@ -145,9 +136,10 @@ body {
 .share-snapshot button { cursor: pointer; color: #0056b3; }
 .share-snapshot button:hover { background: #e6f2ff; }
 .snapshot-text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.chat-container h1 { margin-bottom: .5rem; }
-.chat-container .new-thread-button { margin-left: 0; }
-.chat-container .message-list { padding: 0; }
+.snapshot-info { padding: 1rem; gap: .75rem; }
+.snapshot-info h1 { font-size: 1rem; }
+.snapshot-info p { font-size: .875rem; line-height: 1.5; color: #555; }
+.snapshot-info button { width: 100%; margin: 0; }
 
 .message-list {
   flex: 1;
@@ -257,6 +249,9 @@ body {
     gap: .5rem;
   }
   .new-thread-button { flex: none; margin: 0; }
+  .snapshot-info { align-items: center; justify-content: space-between; }
+  .snapshot-info p { display: none; }
+  .snapshot-info form { flex: none; }
   .thread-item {
     flex: none;
     min-height: 40px;

@@ -73,18 +73,22 @@ let show _request token transcript =
   let message item =
     let role = if member "role" item = `String "user" then "user" else "assistant" in
     let content = member "content" item |> to_string |> Dream.html_escape in
-    Printf.sprintf {|<div class="message message--%s"><strong>%s</strong><div class="snapshot-text">%s</div></div>|}
-      role (if role = "user" then "User" else "Assistant") content
+    Printf.sprintf {|<div class="message message--%s snapshot-text" data-role="%s">%s</div>|}
+      role role content
   in
   let messages = Yojson.Safe.from_string transcript |> to_list |> List.map message |> String.concat "" in
   Dream.html ~headers (Printf.sprintf {|<!doctype html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Shared conversation</title><link rel="stylesheet" href="%s"></head>
-<body><main class="chat-container"><h1>Shared conversation</h1>
+<body><div id="root"><main class="chat-layout">
+<aside class="thread-sidebar snapshot-info"><h1>Shared conversation</h1>
 <p>Read-only snapshot. Fork it to continue in your own private chat.</p>
-<form method="post" action="%s/fork"><button class="new-thread-button" type="submit">Fork conversation</button></form>
-<section class="message-list">%s</section></main></body></html>|}
-    (Dream.html_escape (UniversalRouter.publicPath "/style.css")) (Dream.html_escape (snapshot_path token)) messages)
+<form method="post" action="%s/fork"><button class="new-thread-button" type="submit">Fork conversation</button></form></aside>
+<div class="chat-main"><section id="snapshot-messages" class="message-list">%s</section></div>
+</main></div><script defer src="%s"></script></body></html>|}
+    (Dream.html_escape (UniversalRouter.publicPath "/style.css"))
+    (Dream.html_escape (snapshot_path token)) messages
+    (Dream.html_escape (UniversalRouter.publicPath "/app.js")))
 
 let fork request _token id = Dream.redirect ~headers request (UniversalRouter.publicPath ("/" ^ id))
 
