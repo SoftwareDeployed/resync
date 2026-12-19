@@ -349,11 +349,29 @@ let bet_context request =
     "cost", `String (if call = 0 then "free check" else if 3 * call >= pot then "expensive"
                       else if 6 * call <= pot then "cheap" else "moderate") ]
 
-let holding_json snapshot =
+let preflop_advice request =
+  let s = request.snapshot in
+  let opponents = List.fold_left (fun n (p : public_player) ->
+      if p.seat = s.acting_seat || p.folded || p.busted then n else n + 1) 0 s.players in
+  match s.acting_player.hole_cards with
+  | [a; b] ->
+      PokerComputer.preflop ~a:(native_card a) ~b:(native_card b)
+        ~opponents ~position:(position s) ~bet:s.current_bet
+        ~call:request.legal_options.call_amount ~potAfterCall:(contestable_after_call request)
+  | _ -> invalid ()
+
+let holding_json request =
+  let snapshot = request.snapshot in
   let hand = holding snapshot in
   let common = [ "starting_hand", `String hand.startingHand ] in
   let street_info =
-    if snapshot.street = "preflop" then [ "low_offsuit_nonpair", `Bool hand.weakOffsuitStart ]
+    if snapshot.street = "preflop" then
+      let advice = preflop_advice request in
+      let pct x = `Float (Float.round (10. *. x) /. 10.) in
+      [ "low_offsuit_nonpair", `Bool hand.weakOffsuitStart;
+        "equity_vs_one_random_pct", pct advice.headsUp;
+        "equity_vs_all_random_pct", pct advice.field;
+        "baseline_line", `String advice.line ]
     else [ "made_hand", `String hand.madeHand;
            "next_card_straight_or_flush_outs", `Int hand.drawCards;
            "cards_to_come", `Int (5 - List.length snapshot.board) ]
@@ -435,13 +453,13 @@ let questions request =
   let preflop = request.snapshot.street = "preflop" in
   let action =
     if preflop then
-      "Which line fits `holding.starting_hand` from `acting_player.position` at this price? Respect large raises with weak offsuit hands."
+      "Use holding.baseline_line as a starting point. Open wider in late position, defend good blind prices, and three-bet strong hands. Adjust for stack depth and prior raises. Random-hand equity is not equity against a raiser's range."
     else
       "Which line best fits `holding` against the betting so far? Fold missed draws and weak hands facing a bad price. On the river there are no more draws."
   in
   let price =
     if preflop then
-      "Is `holding.starting_hand` too weak to pay `price` against the range suggested by the preflop action? Ignore chips already committed."
+      "Is folding better than both calling and raising given position, price, and prior action? Allow for fold equity when opening. The entire field rarely calls an open."
     else
       "Should you fold to `price` given `holding.made_hand`, draws and opponents still in? Unimproved high cards and missed draws rarely justify expensive calls."
   in
@@ -470,7 +488,7 @@ let upstream_body ~model request =
         ("street", `String snapshot.street);
         ("pot", `Int snapshot.pot);
         ("price", bet_context request);
-        ("holding", holding_json snapshot);
+        ("holding", holding_json request);
         ("current_bet", `Int snapshot.current_bet);
         ("min_raise", `Int snapshot.min_raise);
         ("dealer_seat", `Int snapshot.dealer);
@@ -563,6 +581,18 @@ let parse_response ~request body =
         ~call:request.legal_options.call_amount ~stack:request.snapshot.acting_player.stack
         ~potAfterCall:(contestable_after_call request) ~canCheck:request.legal_options.can_check
         ~signals action_choice
+    in
+    (* Don't pass up a routine value open or three-bet with QQ+/AK.
+       Never turn a model fold into a shove or override a large raise. *)
+    let kind, adjustment =
+      if request.snapshot.street = "preflop" && kind = "fold"
+         && request.snapshot.current_bet <= 3 * PokerEngine.bigBlindAmount
+         && List.mem_assoc "raise" m.actions
+         && List.mem (holding request.snapshot).startingHand ["AA"; "KK"; "QQ"; "AKs"; "AKo"]
+         && Option.fold ~none:false ~some:(fun n -> n <= 12 * PokerEngine.bigBlindAmount
+            && n <= request.snapshot.acting_player.stack / 3) sizing
+      then "raise", Some "Preflop value range"
+      else kind, adjustment
     in
     if not (List.mem_assoc kind m.actions) then invalid ();
     let amount = match kind, sizing with

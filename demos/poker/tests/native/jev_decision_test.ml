@@ -201,6 +201,16 @@ let preflop_price () =
   check "no private analysis in log" true (member "holding" public = `Null && member "hole_cards" public = `Null);
   let _, premium = with_cards raised [|card 14 Clubs; card 14 Hearts|] in
   str "not an automatic fold facing a large bet" "call" (play premium "call").kind;
+  let _, opening = with_cards (deal ()) [|card 14 Clubs; card 13 Clubs|] in
+  let info = body opening |> member "state" |> member "holding" in
+  str "AKs opens" "raise" (member "baseline_line" info |> to_string);
+  let heads_up = member "equity_vs_one_random_pct" info |> to_float in
+  let field = member "equity_vs_all_random_pct" info |> to_float in
+  check "random hands dilute equity" true (heads_up > 63. && heads_up < 70. && field < heads_up);
+  let corrected = play opening "fold" in
+  str "no premium open fold" "raise" corrected.kind;
+  str "model provenance retained" "fold" corrected.model_choice;
+  str "no forced call versus huge raise" "fold" (play premium "fold").kind;
   let _, cheap = with_cards (deal ()) seven_five in
   str "no blanket ban on 75o" "call" (play cheap "call").kind
 

@@ -43,7 +43,7 @@ let exact = () => {
 };
 
 let estimates = () => {
-  let known = () => equity(~estimated=true, [||], [|aces, kings|], both);
+  let known = () => equity([||], [|aces, kings|], both);
   let first = known();
   check("preflop repeatable", true, first == known());
   check("aces favored", true, first[0] > 77. && first[0] < 87.);
@@ -56,6 +56,31 @@ let estimates = () => {
   split->Js.Array.forEach(~f=p => near("board plays", 100. /. 3., p));
   let nuts = equity(~estimated=true, ~unknown=true, [|s(10), s(11), s(12), s(13), d(6)|], [|aces, [||]|], both);
   near("unseen hands cannot reuse spade ace", 100., nuts[0]);
+};
+
+/* Independent full enumeration: wins plus half the tied boards. */
+let reportedHands = () => {
+  let verify = (pair, overcards, board, wins, ties, expected) => {
+    let hands = [|pair, [||], overcards, [||]|];
+    let active = [|true, false, true, false|];
+    Array.iteri((i, street) => {
+      let cards = Array.sub(board, 0, street);
+      let result = equity(cards, hands, active);
+      let total = [|1712304., 990., 44., 1.|][i];
+      near("split pot share", 100. *. (wins[i] +. ties[i] /. 2.) /. total, result[0]);
+      let labels = PokerEquity.labels(result);
+      check("displayed pair and overcards", true, (labels[0], labels[2]) == expected[i]);
+      check("folded seat", true, labels[1] == "0.0%");
+    }, [|0, 3, 4, 5|]);
+  };
+  verify([|c(11), d(11)|], [|d(13), d(14)|], [|c(6), h(8), d(7), s(13), h(2)|],
+    [|924221., 687., 2., 0.|], [|7907., 30., 0., 0.|],
+    [|("54.2%", "45.8%"), ("70.9%", "29.1%"), ("4.5%", "95.5%"), ("0.0%", "100.0%")|]);
+  verify([|h(7), d(7)|], [|d(11), d(14)|], [|d(9), s(9), s(2), s(11), s(3)|],
+    [|889876., 689., 2., 0.|], [|7523., 3., 0., 0.|],
+    [|("52.2%", "47.8%"), ("69.7%", "30.3%"), ("4.5%", "95.5%"), ("0.0%", "100.0%")|]);
+  check("three-way tie totals 100%", true,
+    PokerEquity.labels(Array.make(3, 100. /. 3.)) == [|"33.4%", "33.3%", "33.3%"|]);
 };
 
 let invalid = () => {
@@ -95,6 +120,7 @@ let differential = () => {
 let cases = [
   Alcotest.test_case("exact streets, splits and dead cards", `Quick, exact),
   Alcotest.test_case("deterministic preflop and hidden seats", `Quick, estimates),
+  Alcotest.test_case("JJ vs AKs and 77 vs AJs on every street", `Quick, reportedHands),
   Alcotest.test_case("impossible deals", `Quick, invalid),
   Alcotest.test_case("seven-card scorer agrees with PokerHand", `Quick, differential),
 ];

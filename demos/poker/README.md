@@ -26,13 +26,15 @@ The table supports preflop, flop, turn, and river betting; fold, check, call, be
 
 ## Hand history, replay and all-ins
 
+Preflop opponents estimate showdown share against one random hand and against all remaining opponents using 4,096 deterministic deals per starting-hand class and field size. The estimates never use other players’ cards or the actual deck. Local play adjusts for position, suited connectivity, price and raise size. Jev receives the estimates and a suggested line, not an assumption that all opponents will call. A bounded policy can replace a premium-hand fold with a legal value raise; the original answer remains in the decision log.
+
 **Hand history** is available beside or below the live controls at private, Jev and local tables. Select a completed hand to step through its actions, jump to a street, scrub, or play it back. If the Jev panel is enabled, replay also shows the original model choice and any policy adjustment alongside the action. Local moves and fallbacks have no Jev annotation. The live table and turn timer continue. **Return to live table** jumps back to the controls on your turn. After losing your stack, choose **Review hands** before restarting.
 
 Without a database, the browser keeps completed hands in memory until restart, leave or reload. With persistence, the current seat can request completed hands after a reload and copy the hand UUID for a support report. Only cards shown to that viewer at the end of a hand can appear in its replay. An opponent who folded remains hidden on every street, including after face-up testing.
 
 When nobody can bet again, the server exposes the remaining contenders and deals one street every 2.8 seconds before settlement. This includes a covering stack that has matched the final all-in. Open calls or possible side-pot betting keep hands private. No human clock runs during the runout.
 
-Percentages are showdown equity (ties split equally, not side-pot payout estimates). Known hands use exact enumeration from the flop onward. Preflop estimates use 4,096 deterministic samples. Replays use only the board up to that step and the hands eventually shown. Unknown active hands are sampled as random hands and labeled as estimates, not inferred from future cards or Jev confidence. Folded cards are excluded from the calculation.
+Percentages are showdown equity (ties split equally, not side-pot payout estimates). Known heads-up hands use exact enumeration on every street. Known multiway hands are exact from the flop onward. Multiway preflop and hidden-hand estimates use 4,096 deterministic samples. Displayed shares are rounded together to total 100.0%. Replays use only the board up to that step and the hands eventually shown. Unknown active hands are sampled as random hands and labeled as estimates, not inferred from future cards or Jev confidence. Folded cards are excluded from the calculation.
 
 ### PostgreSQL game state
 
