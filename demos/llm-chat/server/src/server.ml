@@ -748,7 +748,7 @@ let () =
       ~use_db:Visitor.use_db ~action_store:(module Visitor.Ledger)
       ~handle_mutation:(handle_mutation with_background_db) ~validate_mutation ()
   in
-  let home = Dream.get "/" (fun req ->
+  let home = fun req ->
       let* thread_rows = Visitor.sql req (fun db ->
         RealtimeSchema.Queries.GetThreads.collect
           db
@@ -762,15 +762,17 @@ let () =
           let uuid = UUID.make () in
           let* _ = Visitor.sql req (fun db ->
             RealtimeSchema.Mutations.CreateThread.exec db (uuid, "New Chat")) in
-          Dream.redirect req (RouteHandles.Thread.href ~threadId:(ThreadId.ofString uuid) ()))
+          Dream.redirect req (RouteHandles.Thread.href ~threadId:(ThreadId.ofString uuid) ())
   in
-  let tests = if Visitor.deployed then [] else [
-    Dream.post "/api/test/delete-thread/:thread_id" (fun request ->
+  let tests = if Visitor.deployed then [] else
+    UniversalRouterDream.endpointRoutes ~router:Routes.router ~visibility:UniversalRouter.TestOnly
+      ~middleware:["visitor", Visitor.guard] [
+    RouteHandles.DeleteThread.endpoint, (fun request ->
       let thread_id = Dream.param request "thread_id" in
       let* _ = Visitor.sql request (fun db ->
         RealtimeSchema.Mutations.DeleteThread.exec db thread_id) in
       Dream.json "{\"status\":\"deleted\"}");
-    Dream.post "/api/test/create-thread" (fun request ->
+    RouteHandles.CreateThread.endpoint, (fun request ->
       let* body = Dream.body request in
       let json = Yojson.Safe.from_string body in
       let title = try Yojson.Safe.Util.(to_string (member "title" json)) with _ -> "Test Thread" in
@@ -778,7 +780,7 @@ let () =
       let* _ = Visitor.sql request (fun db ->
         RealtimeSchema.Mutations.CreateThread.exec db (uuid, title)) in
       Dream.respond (Yojson.Safe.to_string (`Assoc [("id", `String uuid); ("title", `String title)])));
-    Dream.post "/api/test/add-message" (fun request ->
+    RouteHandles.AddMessage.endpoint, (fun request ->
       let* body = Dream.body request in
       let json = Yojson.Safe.from_string body in
       let thread_id = try Yojson.Safe.Util.(to_string (member "thread_id" json)) with _ -> "" in
@@ -791,18 +793,21 @@ let () =
         in
         touch_thread_updated_at db thread_id) in
       Dream.respond (Yojson.Safe.to_string (`Assoc [("id", `String message_id); ("thread_id", `String thread_id)])));
-    Dream.post "/api/test/delete-all-threads" (fun request ->
+    RouteHandles.DeleteAllThreads.endpoint, (fun request ->
       let* _ =
         Visitor.sql request (fun db -> RealtimeSchema.Mutations.DeleteAllThreads.exec db ())
       in
       Dream.json "{\"status\":\"deleted_all\"}");
   ] in
+  let page req =
+    if fst (Dream.split_target (Dream.target req)) = RouteHandles.Chat.path ()
+    then home req else UniversalRouterDream.handler ~app:EntryServer.app req
+  in
   builder
   |> Server_builder.with_packed_adapter adapter
   |> Server_builder.with_pre_start start_retention
-  |> Server_builder.with_providers ~router:Routes.router ~middleware:["visitor", Visitor.guard]
+  |> Server_builder.with_providers ~page ~router:Routes.router ~middleware:["visitor", Visitor.guard]
        (Server_builder.health_binding :: Server_builder.realtime_binding middleware ::
-        (Server_builder.asset_bindings ~doc_root @ RoutesRegistry.bindings))
-  |> Server_builder.with_routes [Dream.scope "/" [Visitor.guard]
-       (home :: (tests @ [Dream.get "/**" (UniversalRouterDream.handler ~app:EntryServer.app)]))]
+        (Server_builder.asset_bindings ~doc_root @ RoutesRegistry.bindings ()))
+  |> Server_builder.with_routes tests
   |> Server_builder.run

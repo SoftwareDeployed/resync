@@ -117,8 +117,11 @@ let ready _ =
 
 let health_binding = UniversalRouter.Health.ready, ready
 
-let with_providers ~router ?(middleware = []) bindings t =
-  let routes = UniversalRouterDream.endpointRoutes ~router ~middleware bindings in
+let with_providers ~router ?page ?(middleware = []) bindings t =
+  let routes = match page with
+    | None -> UniversalRouterDream.endpointRoutes ~router ~middleware bindings
+    | Some page -> UniversalRouterDream.mount ~router ~page ~middleware bindings
+  in
   let mounted_health = List.mem_assoc UniversalRouter.Health.ready bindings in
   { t with extra_routes = t.extra_routes @ routes;
            mounted_health = t.mounted_health || mounted_health }
