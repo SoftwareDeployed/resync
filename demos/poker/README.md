@@ -32,7 +32,7 @@ Without a database, the browser keeps completed hands in memory until restart, l
 
 When nobody can bet again, the server exposes the remaining contenders and deals one street every 2.8 seconds before settlement. This includes a covering stack that has matched the final all-in. Open calls or possible side-pot betting keep hands private. No human clock runs during the runout.
 
-Percentages are showdown equity (ties split equally, not side-pot payout estimates). Known hands use exact enumeration from the flop onward. Preflop estimates use 4,096 deterministic samples. Replays use only the board up to that step and the hands eventually shown. Unknown active hands are sampled as random hands and labeled as estimates, not inferred from future cards or Jev confidence. Folded cards are excluded from the calculation.
+Percentages are showdown equity (ties split equally, not side-pot payout estimates). Known heads-up hands use exact enumeration on every street. Known multiway hands are exact from the flop onward. Multiway preflop and hidden-hand estimates use 4,096 deterministic samples. Displayed shares are rounded together to total 100.0%. Replays use only the board up to that step and the hands eventually shown. Unknown active hands are sampled as random hands and labeled as estimates, not inferred from future cards or Jev confidence. Folded cards are excluded from the calculation.
 
 ### PostgreSQL game state
 

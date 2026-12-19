@@ -468,7 +468,7 @@ let make = () => {
                      faceUp={Array.mem(index, room.faceUpSeats)}
                      equity={switch (liveOdds) {
                      | Some(odds) when PokerEngine.isContender(game.players[index]) =>
-                       Some(PokerReplay.percentage(odds.percent[index]))
+                       Some(odds.labels[index])
                      | _ => None
                      }}
                    />

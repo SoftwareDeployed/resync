@@ -2,9 +2,32 @@ open PokerTypes;
 
 type t = {
   percent: array(float),
+  labels: array(string),
   estimated: bool,
   unknown: bool,
 };
+
+/* Allocate whole tenths together so even three-way chops display 100.0%.
+   Keep the unrounded shares for calculations. Break equal remainders by seat. */
+let displayTenths = percent => {
+  let scaled = percent->Js.Array.map(~f=p => p *. 10.);
+  let tenths = scaled->Js.Array.map(~f=int_of_float);
+  let remaining = 1000 - Array.fold_left((+), 0, tenths);
+  for (_unit in 1 to remaining) {
+    let best = ref(0);
+    let remainder = i => scaled[i] -. float_of_int(tenths[i]);
+    for (i in 1 to Array.length(tenths) - 1) {
+      if (remainder(i) > remainder(best^)) {best := i;};
+    };
+    tenths[best^] = tenths[best^] + 1;
+  };
+  tenths;
+};
+
+let labels = percent =>
+  displayTenths(percent)->Js.Array.map(~f=n =>
+    string_of_int(n / 10) ++ "." ++ string_of_int(n mod 10) ++ "%"
+  );
 
 let suitIndex = suit =>
   switch (suit) {
@@ -96,7 +119,7 @@ let makeScorer = () => {
   };
 };
 
-let calculate = (~board: array(card), ~hands: array(array(card)), ~active: array(bool), ()): option(t) => {
+let compute = (~board: array(card), ~hands: array(array(card)), ~active: array(bool), ()): option(t) => {
   let seats = Array.length(hands);
   let street = Array.length(board);
   if (Array.length(active) != seats || (street != 0 && street != 3 && street != 4 && street != 5)) {
@@ -137,7 +160,7 @@ let calculate = (~board: array(card), ~hands: array(array(card)), ~active: array
       None;
     } else {
       let unknown = missing^ > 0;
-      let estimated = unknown || street == 0;
+      let estimated = unknown || (street == 0 && players^ > 2);
       let score = makeScorer();
       let cards = Array.make(7, {rank: 2, suit: Clubs});
       for (i in 0 to street - 1) {cards[i] = board[i];};
@@ -191,24 +214,43 @@ let calculate = (~board: array(card), ~hands: array(array(card)), ~active: array
           for (i in street to 4) {cards[i] = pool[i - street];};
           showdown();
         };
-      } else if (street == 3) {
-        for (i in 0 to size - 2) {
-          cards[3] = pool[i];
-          for (j in i + 1 to size - 1) {
-            cards[4] = pool[j];
-            showdown();
-          };
-        };
-      } else if (street == 4) {
-        for (i in 0 to size - 1) {
-          cards[4] = pool[i];
-          showdown();
-        };
       } else {
-        showdown();
+        /* Unordered runouts: C(48,5) heads-up, C(45,2) on the flop. */
+        let rec enumerate = (slot, start) =>
+          if (slot == 5) {
+            showdown();
+          } else {
+            for (i in start to size - (5 - slot)) {
+              cards[slot] = pool[i];
+              enumerate(slot + 1, i + 1);
+            };
+          };
+        enumerate(street, 0);
       };
       let percent = shares->Js.Array.map(~f=share => 100. *. share /. float_of_int(trials^));
-      Some({percent, unknown, estimated});
+      Some({percent, labels: labels(percent), unknown, estimated});
     };
   };
+};
+
+/* Replays traverse several preflop actions with identical cards. Only
+   cache the most recent exact heads-up result, never a game's deck. */
+let calculate = {
+  let last = ref(None);
+  (~board, ~hands, ~active, ()) =>
+    if (Array.length(board) != 0) {
+      compute(~board, ~hands, ~active, ());
+    } else {
+      switch (last^) {
+      | Some((known, seats, odds)) when hands == known && active == seats => Some(odds)
+      | _ =>
+        let result = compute(~board, ~hands, ~active, ());
+        switch (result) {
+        | Some(odds) when !odds.estimated =>
+          last := Some((Array.map(Array.copy, hands), Array.copy(active), odds))
+        | _ => ()
+        };
+        result;
+      };
+    };
 };
