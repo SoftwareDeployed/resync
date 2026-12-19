@@ -85,7 +85,7 @@ let show _request token transcript =
 <p>Read-only snapshot. Fork it to continue in your own private chat.</p>
 <form method="post" action="%s/fork"><button class="new-thread-button" type="submit">Fork conversation</button></form></aside>
 <div class="chat-main"><section id="snapshot-messages" class="message-list">%s</section></div>
-</main></div><script defer src="%s"></script></body></html>|}
+</main></div><script type="module" src="%s"></script></body></html>|}
     (Dream.html_escape (UniversalRouter.publicPath "/style.css"))
     (Dream.html_escape (snapshot_path token)) messages
     (Dream.html_escape (UniversalRouter.publicPath "/app.js")))
