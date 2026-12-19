@@ -86,6 +86,9 @@ let setTxOncomplete = (_tx: transaction, _cb) => ();
 let setTxOnerror = (_tx: transaction, _cb) => ();
 
 [@native_only]
+let setTxOnabort = (_tx: transaction, _cb) => ();
+
+[@native_only]
 let txError = (_tx: transaction) => unavailable();
 
 /* ============================================================================
@@ -189,6 +192,10 @@ external setTxOncomplete: (transaction, [@mel.uncurry] (unit => unit)) => unit =
 [@melange_only]
 [@mel.set]
 external setTxOnerror: (transaction, [@mel.uncurry] (unit => unit)) => unit = "onerror";
+
+[@melange_only]
+[@mel.set]
+external setTxOnabort: (transaction, [@mel.uncurry] (unit => unit)) => unit = "onabort";
 
 [@melange_only]
 [@mel.get]

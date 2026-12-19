@@ -4,15 +4,17 @@ type state_record = {
   timestamp: float,
 };
 
-type action_record = {
+type ledger_entry('action) = {
   id: string,
   scopeKey: string,
-  action: StoreJson.json,
+  action: 'action,
   status: string,
   enqueuedAt: float,
   retryCount: int,
   error: option(string),
 };
+
+type action_record = ledger_entry(StoreJson.json);
 
 [@melange_only]
 type database = IndexedDB.database;
@@ -66,22 +68,37 @@ let getStateJs = (db: database, scopeKey: string) => {
 [@native_only]
 let getStateJs = (_db, _scopeKey) => Js.Promise.resolve(Js.Nullable.null);
 
-/* Save state record */
+/* Resolve writes on commit, not request success: a later abort can still
+   roll back a successful request. */
 [@melange_only]
-let setStateJs = (db: database, record: state_record) => {
-  Js.Promise.then_(
-    _done => Js.Promise.resolve(),
-    Js.Promise.make((~resolve, ~reject) => {
-      let tx = IndexedDB.transaction(db, [|"confirmed_state"|], "readwrite");
-      let store = IndexedDB.objectStore(tx, "confirmed_state");
-      let _ = IndexedDB.putRaw(store, record);
-      IndexedDB.setTxOncomplete(tx, () => resolve(. true));
-      IndexedDB.setTxOnerror(tx, () =>
-        reject(. Failure("IndexedDB transaction error"))
-      );
-    }),
-  );
-};
+let writeTransaction = (db, name, write) =>
+  Js.Promise.make((~resolve, ~reject) => {
+    let tx = IndexedDB.transaction(db, [|name|], "readwrite");
+    let fail = () => reject(. Failure("IndexedDB write failed: " ++ name));
+    IndexedDB.setTxOncomplete(tx, () => {
+      let doneValue = ();
+      resolve(. doneValue);
+    });
+    IndexedDB.setTxOnerror(tx, fail);
+    IndexedDB.setTxOnabort(tx, fail);
+    write(IndexedDB.objectStore(tx, name));
+  });
+
+/* Compare in the same read/write transaction so a delayed tab cannot
+   overwrite a newer snapshot. Equal timestamps retain last-write behavior. */
+[@melange_only]
+let setStateJs = (db: database, record: state_record) =>
+  writeTransaction(db, "confirmed_state", store => {
+    let req = IndexedDB.getRaw(store, record.scopeKey);
+    IndexedDB.setOnsuccess(req, () =>
+      switch (Js.Nullable.toOption(IndexedDB.resultAsNullable(req))) {
+      | Some(previous: state_record) when previous.timestamp > record.timestamp => ()
+      | _ =>
+        let _ = IndexedDB.putRaw(store, record);
+        ();
+      }
+    );
+  });
 
 [@native_only]
 let setStateJs = (_db, _record) => Js.Promise.resolve();
@@ -103,20 +120,11 @@ let getActionJs = (_db, _id) => Js.Promise.resolve(Js.Nullable.null);
 
 /* Save action record */
 [@melange_only]
-let putActionJs = (db: database, record: action_record) => {
-  Js.Promise.then_(
-    _done => Js.Promise.resolve(),
-    Js.Promise.make((~resolve, ~reject) => {
-      let tx = IndexedDB.transaction(db, [|"actions"|], "readwrite");
-      let store = IndexedDB.objectStore(tx, "actions");
-      let _ = IndexedDB.putRaw(store, record);
-      IndexedDB.setTxOncomplete(tx, () => resolve(. true));
-      IndexedDB.setTxOnerror(tx, () =>
-        reject(. Failure("IndexedDB transaction error"))
-      );
-    }),
-  );
-};
+let putActionJs = (db: database, record: action_record) =>
+  writeTransaction(db, "actions", store => {
+    let _ = IndexedDB.putRaw(store, record);
+    ();
+  });
 
 [@native_only]
 let putActionJs = (_db, _record) => Js.Promise.resolve();
@@ -144,25 +152,13 @@ let getActionsByScopeJs = (_db, _scopeKey) => Js.Promise.resolve([||]);
 
 /* Delete multiple actions by id */
 [@melange_only]
-let deleteActionsJs = (db: database, ids: array(string)) => {
-  Js.Promise.then_(
-    _done => Js.Promise.resolve(),
-    Js.Promise.make((~resolve, ~reject) => {
-      let tx = IndexedDB.transaction(db, [|"actions"|], "readwrite");
-      let store = IndexedDB.objectStore(tx, "actions");
-      ids->Js.Array.forEach(
-        ~f=id => {
-          let _ = IndexedDB.deleteRaw(store, id);
-          ()
-        },
-      );
-      IndexedDB.setTxOncomplete(tx, () => resolve(. true));
-      IndexedDB.setTxOnerror(tx, () =>
-        reject(. Failure("IndexedDB transaction error"))
-      );
-    }),
+let deleteActionsJs = (db: database, ids: array(string)) =>
+  writeTransaction(db, "actions", store =>
+    ids->Js.Array.forEach(~f=id => {
+      let _ = IndexedDB.deleteRaw(store, id);
+      ();
+    })
   );
-};
 
 [@native_only]
 let deleteActionsJs = (_db, _ids) => Js.Promise.resolve();

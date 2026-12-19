@@ -23,6 +23,20 @@ let int_float_pair = Alcotest.pair Alcotest.int (Alcotest.float 0.0)
 let suite =
   ( "StoreRuntimeBehavior",
     [
+      Alcotest.test_case "query parameter delimiters cannot alias" `Quick (fun () ->
+          let key a b = StoreJson.escapeQueryParam a ^ ":" ^ StoreJson.escapeQueryParam b in
+          Alcotest.(check bool) "embedded colon" false (key "a:b" "c" = key "a" "b:c");
+          Alcotest.(check bool) "literal escape" false (key "%3A" "" = key ":" "");
+          Alcotest.(check string) "unicode" "é%3A%25:" (key "é:%" ""));
+      Alcotest.test_case "typed actions replay without a JSON round trip" `Quick (fun () ->
+          let record id action enqueuedAt : int StoreCache.action_record =
+            { id; action; enqueuedAt; scopeKey = "s"; status = "pending";
+              retryCount = 0; error = None }
+          in
+          let records = [|record "b" 2 2.; record "a" 1 1.|] in
+          let result = StoreRuntimeHelpers.replayActions ~confirmed:0 ~records
+              ~reduce:(fun n record -> n * 10 + record.action) in
+          Alcotest.(check int) "ordered typed payloads" 12 result);
       Alcotest.test_case "replayActions applies no actions when list is empty" `Quick
         (fun () ->
           let confirmed = 100 in
@@ -306,6 +320,17 @@ let suite =
             "Malformed acked action ids should not block pruning"
             [| "legacy-action-id" |]
             result);
+      Alcotest.test_case "replay drops obsolete reads, including same-timestamp updates" `Quick
+        (fun () ->
+          let confirmed = (100, 1000.) in
+          let apply current generation superseded =
+            StoreRuntimeHelpers.shouldApplyReplay ~startedGeneration:1
+              ~currentGeneration:generation ~confirmed ~current ~superseded
+          in
+          Alcotest.(check bool) "unchanged" true (apply confirmed 1 false);
+          Alcotest.(check bool) "new scope" false (apply confirmed 2 false);
+          Alcotest.(check bool) "new snapshot" false (apply (200, 1000.) 1 false);
+          Alcotest.(check bool) "new replay" false (apply confirmed 1 true));
       Alcotest.test_case "shouldApplyScopeGeneration rejects stale scope work" `Quick
         (fun () ->
           Alcotest.(check bool)

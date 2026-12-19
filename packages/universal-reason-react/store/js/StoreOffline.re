@@ -92,6 +92,33 @@ module MakeStoreHooks = (Runtime: StoreHookRuntime) => {
   };
 
   let mutationFn = mutation;
+
+  module Public = {
+    let useQuery = query;
+    let useQueryResult = queryResult;
+    let useQueryStore = queryStore;
+    let useQueryOption = queryOption;
+    let useQueryResultOption = queryResultOption;
+    let useQueryStoreOption = queryStoreOption;
+    let useIsQueryLoading = isQueryLoading;
+    let useIsQueryLoadingOption = isQueryLoadingOption;
+    let useMutation = mutation;
+    let useMutationFn = mutationFn;
+    let useMutationResult = mutationResult;
+  };
+};
+
+let useLifecycleStatus = lifecycle => {
+  let current = () => StoreRuntimeLifecycle.status(lifecycle);
+  let (status, setStatus) = React.useState(current);
+  React.useEffect0(() => {
+    let publish = next => setStatus(_ => next);
+    let id = StoreRuntimeLifecycle.subscribeStatus(lifecycle, publish);
+    /* Boot may finish between render and subscription. */
+    publish(current());
+    Some(() => StoreRuntimeLifecycle.unsubscribeStatus(lifecycle, id));
+  });
+  status;
 };
 
 module type StoreContextRuntime = {
@@ -254,7 +281,6 @@ module Local = {
     let channelRef: ref(option(broadcast_channel)) = ref(None);
     let queryResultListenerIdRef:
       ref(option(QueryCache.loaded_result_listener_id)) = ref(None);
-    let suppressPublishRef: ref(bool) = ref(false);
     let listenersRef: StoreEvents.registry(action) = ref([||]);
 
     let empty = Schema.makeStore(~state=Schema.emptyState, ());
@@ -303,57 +329,81 @@ module Local = {
       | Native => ()
       };
 
-    let setExternalState =
-        (~actions: StoreSource.actions(state), nextState: state) => {
-      suppressPublishRef := true;
+    /* Publication belongs to this update, not the next source notification. */
+    let commit = (~origin, actions: StoreSource.actions(state), nextState) => {
+      confirmedStateRef := nextState;
       actions.set(nextState);
-    };
-
-    let persistState = (~broadcast: bool=true, state: state) =>
-      switch%platform () {
-      | Melange =>
-        confirmedStateRef := state;
-        writeStateRecord(state);
-        if (broadcast) {
-          if (suppressPublishRef.contents) {
-            suppressPublishRef := false;
-          } else {
-            broadcastState(state);
-          };
-        };
-        ()
-      | Native => ()
+      switch (origin) {
+      | `Local =>
+        writeStateRecord(nextState);
+        broadcastState(nextState);
+      | `Peer => writeStateRecord(nextState)
+      | `Cache => ()
       };
+    };
 
     let refreshOptimisticState = () =>
       switch (sourceRef.contents) {
-      | Some(actions) => actions.set(confirmedStateRef.contents)
+      | Some(actions) => commit(~origin=`Local, actions, confirmedStateRef.contents)
       | None => ()
       };
+
+    [@melange_only]
+    let subscribeToPeers = (actions: StoreSource.actions(state)) => {
+      let channel =
+        StoreBroadcast.openChannel("resync.store." ++ Schema.storeName);
+      channelRef := Some(channel);
+      StoreBroadcast.setHandler(channel, message => {
+        switch (StoreJson.tryParse(message)) {
+        | Some(json) =>
+          let scopeKey =
+            StoreJson.requiredField(
+              ~json,
+              ~fieldName="scopeKey",
+              ~decode=Melange_json.Primitives.string_of_json,
+            );
+          let timestamp =
+            StoreJson.requiredField(
+              ~json,
+              ~fieldName="timestamp",
+              ~decode=Melange_json.Primitives.float_of_json,
+            );
+          if (scopeKey == Schema.scopeKeyOfState(actions.get())
+              && timestamp > Schema.timestampOfState(actions.get())) {
+            let nextState =
+              StoreJson.requiredField(
+                ~json,
+                ~fieldName="state",
+                ~decode=Schema.state_of_json,
+              );
+            if (Schema.scopeKeyOfState(nextState) == scopeKey
+                && Schema.timestampOfState(nextState) == timestamp) {
+              commit(~origin=`Peer, actions, nextState);
+            };
+          };
+        | None => ()
+        }
+      });
+    };
 
     let reconcilePersistedState = (actions: StoreSource.actions(state)) =>
       switch%platform () {
       | Melange =>
-        let currentState = actions.get();
+        let scopeKey = Schema.scopeKeyOfState(actions.get());
         Js.Promise.then_(
-          (persistedState: option(StoreCache.state_record(state))) => {
-            switch (persistedState) {
-            | Some(record) =>
-              if (record.timestamp
-                  > Schema.timestampOfState(actions.get())) {
-                setExternalState(~actions, record.state);
-              } else {
-                writeStateRecord(actions.get());
-              }
-            | None => writeStateRecord(actions.get())
+          (persisted: option(StoreCache.state_record(state))) => {
+            let current = actions.get();
+            if (Schema.scopeKeyOfState(current) == scopeKey) {
+              switch (persisted) {
+              | Some(record) when record.timestamp > Schema.timestampOfState(current)
+                  && Schema.scopeKeyOfState(record.state) == scopeKey =>
+                commit(~origin=`Cache, actions, record.state)
+              | _ => writeStateRecord(current)
+              };
             };
             Js.Promise.resolve();
           },
-          Cache.getState(
-            ~storeName=Schema.storeName,
-            ~scopeKey=Schema.scopeKeyOfState(currentState),
-            (),
-          ),
+          Cache.getState(~storeName=Schema.storeName, ~scopeKey, ()),
         )
       | Native => Js.Promise.resolve()
       };
@@ -380,7 +430,6 @@ module Local = {
       | Melange =>
         let source =
           StoreSource.make(
-            ~afterSet=persistState,
             ~mount=
               actions => {
                 sourceRef := Some(actions);
@@ -392,37 +441,7 @@ module Local = {
                   ~refreshOptimisticState,
                   (),
                 );
-                let channel =
-                  StoreBroadcast.openChannel("resync.store." ++ Schema.storeName);
-                channelRef := Some(channel);
-                StoreBroadcast.setHandler(channel, message => {
-                  switch (StoreJson.tryParse(message)) {
-                  | Some(json) =>
-                    let scopeKey =
-                      StoreJson.requiredField(
-                        ~json,
-                        ~fieldName="scopeKey",
-                        ~decode=Melange_json.Primitives.string_of_json,
-                      );
-                    let timestamp =
-                      StoreJson.requiredField(
-                        ~json,
-                        ~fieldName="timestamp",
-                        ~decode=Melange_json.Primitives.float_of_json,
-                      );
-                    if (scopeKey == Schema.scopeKeyOfState(actions.get())
-                        && timestamp > Schema.timestampOfState(actions.get())) {
-                      let nextState =
-                        StoreJson.requiredField(
-                          ~json,
-                          ~fieldName="state",
-                          ~decode=Schema.state_of_json,
-                        );
-                      setExternalState(~actions, nextState);
-                    };
-                  | None => ()
-                  }
-                });
+                subscribeToPeers(actions);
                 let _ =
                   StoreRuntimeLifecycle.trackBoot(
                     lifecycle,
@@ -453,7 +472,7 @@ module Local = {
       switch (guardResult) {
       | Deny(reason) => Error(reason)
       | Allow =>
-        actions.update(state => Schema.reduce(~state, ~action));
+        commit(~origin=`Local, actions, Schema.reduce(~state=currentState, ~action));
         Ok()
       };
     };
@@ -501,51 +520,14 @@ module Local = {
 
     module RuntimeHooks = MakeStoreHooks(HookRuntime);
 
-    let useQuery = RuntimeHooks.query;
-    let useQueryResult = RuntimeHooks.queryResult;
-    let useQueryStore = RuntimeHooks.queryStore;
-    let useQueryOption = RuntimeHooks.queryOption;
-    let useQueryResultOption = RuntimeHooks.queryResultOption;
-    let useQueryStoreOption = RuntimeHooks.queryStoreOption;
-    let useIsQueryLoading = RuntimeHooks.isQueryLoading;
-    let useIsQueryLoadingOption = RuntimeHooks.isQueryLoadingOption;
-    let useMutation = RuntimeHooks.mutation;
-    let useMutationFn = RuntimeHooks.mutationFn;
-    let useMutationResult = RuntimeHooks.mutationResult;
-
-    /* React hook mirroring StoreRuntimeLifecycle.status: re-renders whenever
-       the connection state or pending-work counters change. */
-    let useConnectionStatus = () => {
-      let (statusValue, setStatusValue) =
-        React.useState(() => StoreRuntimeLifecycle.status(lifecycle));
-      React.useEffect0(() => {
-        let listenerId =
-          StoreRuntimeLifecycle.subscribeStatus(
-            lifecycle,
-            s => setStatusValue(_ => s),
-          );
-        Some(() =>
-          StoreRuntimeLifecycle.unsubscribeStatus(lifecycle, listenerId)
-        );
-      });
-      statusValue;
-    };
+    include RuntimeHooks.Public;
+    let useConnectionStatus = () => useLifecycleStatus(lifecycle);
 
     module Hooks = {
+      include RuntimeHooks.Public;
       let useStore = Context.useStore;
       let useStreaming = useStreaming;
       let useConnectionStatus = useConnectionStatus;
-      let useQuery = useQuery;
-      let useQueryResult = useQueryResult;
-      let useQueryStore = useQueryStore;
-      let useQueryOption = useQueryOption;
-      let useQueryResultOption = useQueryResultOption;
-      let useQueryStoreOption = useQueryStoreOption;
-      let useIsQueryLoading = useIsQueryLoading;
-      let useIsQueryLoadingOption = useIsQueryLoadingOption;
-      let useMutation = useMutation;
-      let useMutationFn = useMutationFn;
-      let useMutationResult = useMutationResult;
     };
 
     let flushCache = () => StoreRuntimeLifecycle.whenIdle(lifecycle);
@@ -578,12 +560,6 @@ module Synced = {
 
   [@native_only]
   let clearTimeout = _id => ();
-
-  [@melange_only]
-  external deleteTimer: (Js.Dict.t(int), string) => unit = "delete";
-
-  [@native_only]
-  let deleteTimer = (_dict, _key) => ();
 
   /* SyncController: centralized sync state and listener management.
      Owns connection state, ack timers, typed listener registry, and
@@ -650,13 +626,13 @@ module Synced = {
     let setBroadcastChannel = channel => channelRef := channel;
 
     /* Ack timers */
-    let timersRef: ref(Js.Dict.t(int)) = ref(Js.Dict.empty());
+    let timers: Hashtbl.t(string, int) = Hashtbl.create(8);
 
     let clearAckTimeout = actionId => {
-      switch (timersRef.contents->Js.Dict.get(actionId)) {
+      switch (Hashtbl.find_opt(timers, actionId)) {
       | Some(timerId) =>
         clearTimeout(timerId);
-        deleteTimer(timersRef.contents, actionId);
+        Hashtbl.remove(timers, actionId);
       | None => ()
       };
     };
@@ -664,7 +640,7 @@ module Synced = {
     let scheduleAckTimeout = (actionId, callback) => {
       clearAckTimeout(actionId);
       let timerId = setTimeout(callback, StoreActionLedger.ackTimeoutMs);
-      timersRef.contents->Js.Dict.set(actionId, timerId);
+      Hashtbl.replace(timers, actionId, timerId);
     };
 
     /* Typed listener registry */
@@ -766,15 +742,8 @@ module Synced = {
   };
 
   module Make = (Schema: Schema) => {
-    /* Synced store runtime follows an explicit eventual-consistency model:
-       1. Hydrate from SSR
-       2. Adopt cached confirmed state if newer than SSR
-       3. Replay resumable optimistic actions from cache
-       4. Establish websocket subscription from latest confirmed timestamp
-       5. Apply incoming patches/snapshots to confirmed state, persist to cache
-       6. Re-optimistically replay pending actions over new confirmed state
-       Optimistic state may temporarily diverge from server-confirmed state,
-       but will converge deterministically as acks and patches arrive. */
+    /* Subscribe and read the cache concurrently. Each source updates the
+       confirmed base, then replays pending actions for that scope. */
 
     type state = Schema.state;
     type action = Schema.action;
@@ -809,29 +778,6 @@ module Synced = {
           )
         }
       ));
-
-    /* Bridge helpers: convert between typed cache adapter records and
-       StoreActionLedger.t (= StoreIndexedDB.action_record) so that
-       StoreRuntimeHelpers continues to work uniformly. */
-    let ledgerRecordOfCache = (record: StoreCache.action_record(action)): StoreActionLedger.t => {
-      id: record.id,
-      scopeKey: record.scopeKey,
-      action: Schema.action_to_json(record.action),
-      status: record.status,
-      enqueuedAt: record.enqueuedAt,
-      retryCount: record.retryCount,
-      error: record.error,
-    };
-
-    let cacheRecordOfLedger = (record: StoreActionLedger.t): StoreCache.action_record(action) => {
-      id: record.id,
-      scopeKey: record.scopeKey,
-      action: Schema.action_of_json(record.action),
-      status: record.status,
-      enqueuedAt: record.enqueuedAt,
-      retryCount: record.retryCount,
-      error: record.error,
-    };
 
     let cacheGetState = (~scopeKey, ()) =>
       Cache.getState(~storeName=Schema.storeName, ~scopeKey, ());
@@ -871,7 +817,6 @@ module Synced = {
     let streamingRevisionRef = ref(0);
     [@melange_only]
     let streamingRevisionSignal = Tilia.Core.signal(0);
-    let suppressPublishRef: ref(bool) = ref(false);
     let replayInProgressRef: ref(bool) = ref(false);
     let replayNeededRef: ref(bool) = ref(false);
     let scopeGenerationRef: ref(int) = ref(0);
@@ -899,15 +844,21 @@ module Synced = {
 
     let serializeSnapshot = serializeState;
 
-    let actionOptionOfRecord = record =>
-      switch (record) {
-      | Some(record: StoreActionLedger.t) =>
-        Some(Schema.action_of_json(record.action))
-      | None => None
+    /* Promise completion belongs to the dispatch, not to the current scope's
+       event listeners. A late ack must still settle its original caller. */
+    let mutationWaiters: Hashtbl.t(string, result(unit, string) => unit) =
+      Hashtbl.create(8);
+
+    let finishMutation = (actionId, outcome) =>
+      switch (Hashtbl.find_opt(mutationWaiters, actionId)) {
+      | None => ()
+      | Some(finish) =>
+        Hashtbl.remove(mutationWaiters, actionId);
+        finish(outcome);
       };
 
-    let pendingActionRecordsRef:
-      ref(array(StoreCache.action_record(action))) = ref([||]);
+    let pendingActions: Hashtbl.t(string, StoreCache.action_record(action)) =
+      Hashtbl.create(8);
     let settledActionIdsRef: ref(array(string)) = ref([||]);
 
     let hasSettledActionId = actionId =>
@@ -926,44 +877,16 @@ module Synced = {
           };
       };
 
-    let findPendingActionRecord = actionId => {
-      let records = pendingActionRecordsRef.contents;
-      let rec loop = index =>
-        if (index >= Array.length(records)) {
-          None;
-        } else {
-          let record = records[index];
-          if (record.id == actionId) {
-            Some(record);
-          } else {
-            loop(index + 1);
-          };
-        };
-      loop(0);
-    };
-
     let putPendingActionRecord = (record: StoreCache.action_record(action)) =>
-      pendingActionRecordsRef.contents =
-        pendingActionRecordsRef.contents
-        ->Js.Array.filter(~f=(current: StoreCache.action_record(action)) =>
-            current.id != record.id
-          )
-        ->Js.Array.concat(~other=[|record|]);
-
-    let removePendingActionRecord = actionId =>
-      pendingActionRecordsRef.contents =
-        pendingActionRecordsRef.contents
-        ->Js.Array.filter(~f=(current: StoreCache.action_record(action)) =>
-            current.id != actionId
-          );
+      Hashtbl.replace(pendingActions, record.id, record);
 
     let markActionSettledInMemory = actionId => {
-      removePendingActionRecord(actionId);
+      Hashtbl.remove(pendingActions, actionId);
       rememberSettledActionId(actionId);
     };
 
     let getActionRecord = (~id, ()) =>
-      switch (findPendingActionRecord(id)) {
+      switch (Hashtbl.find_opt(pendingActions, id)) {
       | Some(record) => Js.Promise.resolve(Some(record))
       | None => cacheGetAction(~id, ())
       };
@@ -1014,7 +937,7 @@ module Synced = {
       notifyStreamingChanged();
     };
 
-    let broadcastOptimisticAction = (record: StoreActionLedger.t) =>
+    let broadcastOptimisticAction = (record: StoreCache.action_record(action)) =>
       switch%platform () {
       | Melange =>
         switch (Controller.getBroadcastChannel()) {
@@ -1067,15 +990,46 @@ module Synced = {
               timestamp: Schema.timestampOfState(state),
             }),);
         if (broadcast) {
-          if (suppressPublishRef.contents) {
-            suppressPublishRef := false;
-          } else {
-            broadcastConfirmedState(state);
-          };
+          broadcastConfirmedState(state);
         };
         ();
       | Native => ()
       };
+
+    /* An ack is authoritative even if the local ledger is unavailable.
+       Do not let a failed write strand the caller or reapply a settled row. */
+    let tryLedgerWrite = write =>
+      try(write()) {
+      | error => Js.Promise.reject(error)
+      }
+      |> Js.Promise.catch(_error => {
+           Js.log("StoreRuntime: action persistence failed for " ++ Schema.storeName);
+           Js.Promise.resolve();
+         });
+
+    let replayCachedActions = (~actions: StoreSource.actions(state), ~confirmed, records) => {
+      let idsToDelete =
+        StoreRuntimeHelpers.getPrunableAckedActionIds(
+          ~confirmedTimestamp=Schema.timestampOfState(confirmed),
+          ~records,
+        );
+      let remaining =
+        records->Js.Array.filter(~f=(record: StoreCache.action_record(action)) =>
+          !hasSettledActionId(record.id)
+        );
+      actions.set(
+        StoreRuntimeHelpers.replayActions(
+          ~confirmed,
+          ~records=remaining,
+          ~reduce=(state, record) =>
+            Schema.reduce(~state, ~action=record.action),
+        ),
+      );
+      if (Array.length(idsToDelete) > 0) {
+        let _ = tryLedgerWrite(() => cacheDeleteActions(~ids=idsToDelete, ()));
+        ();
+      };
+    };
 
     let rec refreshOptimisticState = () =>
       switch%platform () {
@@ -1088,35 +1042,20 @@ module Synced = {
           | Some(actions) =>
             replayInProgressRef := true;
             let confirmedState = confirmedStateRef.contents;
-            let confirmedTimestamp = Schema.timestampOfState(confirmedState);
+            let generation = scopeGenerationRef.contents;
+            let stillCurrent = () =>
+              StoreRuntimeHelpers.shouldApplyReplay(
+                ~startedGeneration=generation,
+                ~currentGeneration=scopeGenerationRef.contents,
+                ~confirmed=confirmedState,
+                ~current=confirmedStateRef.contents,
+                ~superseded=replayNeededRef.contents,
+              );
             let _ =
               Js.Promise.then_(
-                cacheRecords => {
-                  let records =
-                    cacheRecords
-                    ->Js.Array.map(~f=ledgerRecordOfCache);
-                  let idsToDelete =
-                    StoreRuntimeHelpers.getPrunableAckedActionIds(
-                      ~confirmedTimestamp,
-                      ~records,
-                    );
-                  let remaining =
-                    StoreRuntimeHelpers.filterResumableRecords(records);
-                  actions.set(
-                    StoreRuntimeHelpers.replayActions(
-                      ~confirmed=confirmedState,
-                      ~records=remaining,
-                      ~reduce=(state, record) =>
-                        Schema.reduce(
-                          ~state,
-                          ~action=Schema.action_of_json(record.action),
-                        ),
-                    ),
-                  );
-                  if (Array.length(idsToDelete) > 0) {
-                    let _ =
-                      cacheDeleteActions(~ids=idsToDelete, ());
-                    ();
+                records => {
+                  if (stillCurrent()) {
+                    replayCachedActions(~actions, ~confirmed=confirmedState, records);
                   };
                   Js.Promise.resolve();
                 },
@@ -1132,7 +1071,9 @@ module Synced = {
                      ++ Schema.storeName
                      ++ ", falling back to confirmed state",
                    );
-                   actions.set(confirmedState);
+                   if (stillCurrent()) {
+                     actions.set(confirmedState);
+                   };
                    Js.Promise.resolve();
                  })
               |> Js.Promise.then_(() => {
@@ -1148,123 +1089,142 @@ module Synced = {
           };
         }
       | Native => ()
-      }
+      };
 
-    and applyExternalConfirmedState =
+    let applyExternalConfirmedState =
         (~actions: StoreSource.actions(state), nextState: state) => {
-      suppressPublishRef := true;
       confirmedStateRef := nextState;
       actions.set(nextState);
       refreshOptimisticState();
-    }
+    };
 
-    and sendQueuedRecord = (record: StoreActionLedger.t) => {
-      let sent =
-        switch (Controller.getConnectionHandle()) {
-        | Some(handle) =>
-          RealtimeClientMultiplexed.Multiplexed.sendAction(
+    let sendToTransport = (record: StoreCache.action_record(action)) =>
+      switch (Controller.getConnectionHandle()) {
+      | None => Ok(false)
+      | Some(handle) =>
+        switch (try(Ok(Schema.action_to_json(record.action))) {
+                | error => Error(Printexc.to_string(error))
+                }) {
+        | Error(message) => Error(message)
+        | Ok(payload) =>
+          /* A socket can close between readyState and send. Keep the
+             durable action pending for reconnect in that case. */
+          try(Ok(RealtimeClientMultiplexed.Multiplexed.sendAction(
             ~actionId=record.id,
-            ~action=record.action,
+            ~action=payload,
             handle,
-          )
-        | None => false
-        };
-      let nextRecord =
-        if (sent) {
-          {
-            ...record,
-            status: StoreActionLedger.statusToString(Syncing),
-          };
-        } else {
-          {
-            ...record,
-            status: StoreActionLedger.statusToString(Pending),
-          };
-        };
-      let cacheRecord = cacheRecordOfLedger(nextRecord);
-      putPendingActionRecord(cacheRecord);
-      let persistPromise = cachePutAction(cacheRecord);
-      if (sent) {
-        Controller.scheduleAckTimeout(
-          nextRecord.id,
-          () => handleAckTimeout(nextRecord.id),
-        );
+          ))) {
+          | _ => Ok(false)
+          }
+        }
       };
-      persistPromise
+
+    let rec dispatch = (action: action) => {
+      let run = () => {
+        let _ = executeDispatchWithId(UUID.make(), action);
+        ();
+      };
+      Controller.isEmitting() ? Controller.queueDispatch(run) : run();
     }
 
-    and failTimedOutAction = (~actionId, ~action) => {
-      let message = "Timed out waiting for acknowledgement";
-      markActionSettledInMemory(actionId);
-      refreshOptimisticState();
+    and sendQueuedRecord = (record: StoreCache.action_record(action)) => {
+      /* The scope can change while persisting a dispatch or waiting to retry.
+         Leave its ledger row for that scope's next subscription. */
+      let currentScope = () =>
+        record.scopeKey == Schema.scopeKeyOfState(confirmedStateRef.contents);
+      if (!currentScope() || hasSettledActionId(record.id)) {
+        Js.Promise.resolve();
+      } else {
+        switch (sendToTransport(record)) {
+        | Error(message) =>
+          settleAction(~shouldApplySideEffects=currentScope, record.id, Some(record), Error(message))
+        | Ok(sent) =>
+          let status = sent ? StoreActionLedger.Syncing : StoreActionLedger.Pending;
+          let nextRecord = {...record, status: StoreActionLedger.statusToString(status)};
+          putPendingActionRecord(nextRecord);
+          if (sent) {
+            Controller.scheduleAckTimeout(record.id, () => handleAckTimeout(record.id));
+          };
+          tryLedgerWrite(() => cachePutAction(nextRecord));
+        };
+      };
+    }
+
+    and finishAction = (~shouldApplySideEffects, ~actionId, ~action, outcome) => {
+      finishMutation(actionId, outcome);
       StoreRuntimeLifecycle.markActionSettled(lifecycle, actionId);
-      emitEvent(
-        StoreEvents.ActionFailed({
-          actionId,
-          action,
-          message,
-        }),
-      );
-      Schema.onActionError(message);
-      Js.Promise.resolve();
+      if (shouldApplySideEffects()) {
+        switch (outcome) {
+        | Ok(()) =>
+          emitEvent(StoreEvents.ActionAcked({actionId, action}));
+          switch (action, Schema.onActionAck) {
+          | (Some(action), Some(onAck)) => onAck(~dispatch, ~action, ~actionId)
+          | _ => ()
+          };
+        | Error(message) =>
+          refreshOptimisticState();
+          emitEvent(StoreEvents.ActionFailed({actionId, action, message}));
+          Schema.onActionError(message);
+        };
+      };
+    }
+
+    and settleAction = (~shouldApplySideEffects, actionId, cacheRecord, outcome) => {
+      if (!hasSettledActionId(actionId) && shouldAcceptAckForCacheRecord(cacheRecord)) {
+        markActionSettledInMemory(actionId);
+        let persist =
+          switch (cacheRecord) {
+          | None => Js.Promise.resolve()
+          | Some(record) =>
+            let (status, error) =
+              switch (outcome) {
+              | Ok(()) => (StoreActionLedger.Acked, None)
+              | Error(message) => (StoreActionLedger.Failed, Some(message))
+              };
+            tryLedgerWrite(() => cachePutAction({
+              ...record,
+              status: StoreActionLedger.statusToString(status),
+              error,
+            }))
+          };
+        persist
+        |> Js.Promise.then_(() => {
+             let action = Option.map((r: StoreCache.action_record(action)) => r.action, cacheRecord);
+             finishAction(~shouldApplySideEffects, ~actionId, ~action, outcome);
+             Js.Promise.resolve();
+           });
+      } else {
+        Js.Promise.resolve();
+      };
     }
 
     and handleAckTimeout = actionId =>
       switch%platform () {
       | Melange =>
         Controller.clearAckTimeout(actionId);
-        let _ =
-          Js.Promise.then_(
-            cacheRecord =>
-              switch (cacheRecord) {
-              | Some(record: StoreCache.action_record(action)) =>
-                switch (StoreActionLedger.statusOfString(record.status)) {
-                | Acked
-                | Failed => Js.Promise.resolve()
-                | Pending
-                | Syncing =>
-                  if (record.retryCount >= StoreActionLedger.maxRetries) {
-                    let ledgerRecord = ledgerRecordOfCache(record);
-                    let failedRecord = {
-                      ...record,
-                      status: StoreActionLedger.statusToString(Failed),
-                      error: Some("Timed out waiting for acknowledgement"),
-                    };
-                    putPendingActionRecord(failedRecord);
-                    Js.Promise.then_(
-                      _ =>
-                        failTimedOutAction(
-                          ~actionId,
-                          ~action=Some(
-                            ledgerRecord.action |> Schema.action_of_json,
-                          ),
-                        ),
-                      cachePutAction(failedRecord),
-                    );
-                  } else {
-                    let nextRecord = {
-                      ...record,
-                      retryCount: record.retryCount + 1,
-                    };
-                    let nextLedger = ledgerRecordOfCache(nextRecord);
-                    putPendingActionRecord(nextRecord);
-                    Js.Promise.then_(
-                      _ => sendQueuedRecord(nextLedger),
-                      cachePutAction(nextRecord),
-                    );
-                  }
-                }
-              | None => failTimedOutAction(~actionId, ~action=None)
-              },
-            getActionRecord(~id=actionId, ()),
-          );
-        ();
+        /* Only sends with an in-memory pending record schedule a timer.
+           Settlement removes it synchronously, so a late timer is a no-op. */
+        switch (Hashtbl.find_opt(pendingActions, actionId)) {
+        | None => ()
+        | Some(record) =>
+          let _ =
+            if (record.retryCount < StoreActionLedger.maxRetries) {
+              sendQueuedRecord({...record, retryCount: record.retryCount + 1});
+            } else {
+              settleAction(
+                ~shouldApplySideEffects=() =>
+                  record.scopeKey == Schema.scopeKeyOfState(confirmedStateRef.contents),
+                actionId,
+                Some(record),
+                Error("Timed out waiting for acknowledgement"),
+              );
+            };
+          ();
+        };
       | Native => ()
-      };
+      }
 
-    /* Core dispatch implementation with ledger persistence and optimistic broadcast.
-       This is the actual workhorse that executes the dispatch. */
-    let rec executeDispatchWithId = (actionId: string, action: action) =>
+    and executeDispatchWithId = (actionId: string, action: action) =>
       switch (sourceRef.contents) {
       | Some(actions) =>
         let currentState = actions.get();
@@ -1278,126 +1238,64 @@ module Synced = {
         | Deny(reason) => Error(reason)
         | Allow =>
           let nextState = Schema.reduce(~state=currentState, ~action);
-          StoreRuntimeLifecycle.markActionPending(lifecycle, actionId);
           let ledgerRecord =
             StoreActionLedger.make(
               ~id=actionId,
               ~scopeKey=Schema.scopeKeyOfState(nextState),
-              ~action=Schema.action_to_json(action),
+              ~action,
               (),
             );
-          let cacheRecord = cacheRecordOfLedger(ledgerRecord);
-          putPendingActionRecord(cacheRecord);
+          StoreRuntimeLifecycle.markActionPending(lifecycle, actionId);
+          putPendingActionRecord(ledgerRecord);
           actions.set(nextState);
-          let sendAndBroadcast = () =>
-            sendQueuedRecord(ledgerRecord)
-            |> Js.Promise.then_(_ => {
-                 broadcastOptimisticAction(ledgerRecord);
-                 Js.Promise.resolve();
-               })
-            |> Js.Promise.catch(_ => {
-                 broadcastOptimisticAction(ledgerRecord);
-                 Js.Promise.resolve();
-               });
           let _ =
-            Js.Promise.then_(
-              _ => sendAndBroadcast(),
-              cachePutAction(cacheRecord),
-            )
-            |> Js.Promise.catch(_ => {
-                 sendAndBroadcast()
+            tryLedgerWrite(() => cachePutAction(ledgerRecord))
+            |> Js.Promise.then_(() => sendQueuedRecord(ledgerRecord))
+            |> Js.Promise.then_(() => {
+                 broadcastOptimisticAction(ledgerRecord);
+                 Js.Promise.resolve();
                });
           Ok(actionId);
         };
       | None => Error("Store is not mounted")
-      }
-
-    and executeDispatch = (action: action) =>
-      executeDispatchWithId(UUID.make(), action)
-
-    /* Public dispatch that respects controller emission gating.
-       When emitted during an active listener batch, dispatch is queued
-       and executed after the batch completes. This prevents reentrancy
-       while preserving FIFO ordering for both typed listeners and legacy callbacks. */
-    and dispatch = (action: action) => {
-      if (Controller.isEmitting()) {
-        Controller.queueDispatch(() => {
-          let _ = executeDispatch(action);
-          ();
-        });
-      } else {
-        let _ = executeDispatch(action);
-        ();
-      }
-    }
-
-    /* Legacy callback dispatch wrapper - calls the main dispatch
-       since both respect emission gating uniformly. */
-    and safeDispatch = (action: action) => dispatch(action);
+      };
 
     let dispatchForMutation = (action: action): Js.Promise.t(unit) =>
       Js.Promise.make((~resolve, ~reject) => {
         let actionId = UUID.make();
-        let listenerIdRef = ref(None);
-        let settledRef = ref(false);
-        let cleanup = () =>
-          switch (listenerIdRef.contents) {
-          | Some(listenerId) =>
-            Controller.unsubscribe(listenerId);
-            listenerIdRef := None;
-          | None => ()
-          };
-        let resolveOnce = () =>
-          if (!settledRef.contents) {
-            settledRef := true;
-            cleanup();
-            let unitValue = ();
-            resolve(. unitValue);
-          };
-        let rejectOnce = error =>
-          if (!settledRef.contents) {
-            settledRef := true;
-            cleanup();
-            reject(. error);
-          };
-        let listener = event =>
-          switch (event) {
-          | StoreEvents.ActionAcked({actionId: ackedActionId, _}) when ackedActionId == actionId =>
-            resolveOnce()
-          | StoreEvents.ActionFailed({actionId: failedActionId, message, _}) when failedActionId == actionId =>
-            rejectOnce(Failure(message))
-          | _ => ()
-          };
-        listenerIdRef := Some(Controller.subscribe(listener));
-        let run = () =>
+        let run = () => {
+          Hashtbl.replace(mutationWaiters, actionId, outcome =>
+            switch (outcome) {
+            | Ok(value) => resolve(. value)
+            | Error(message) => reject(. Failure(message))
+            }
+          );
           try({
             switch (executeDispatchWithId(actionId, action)) {
             | Ok(_) => ()
-            | Error(reason) => rejectOnce(Failure(reason))
+            | Error(reason) => finishMutation(actionId, Error(reason))
             };
           }) {
-          | error => rejectOnce(error)
+          | error =>
+            Hashtbl.remove(mutationWaiters, actionId);
+            reject(. error);
           };
-        if (Controller.isEmitting()) {
-          Controller.queueDispatch(run);
-        } else {
-          run();
         };
+        Controller.isEmitting() ? Controller.queueDispatch(run) : run();
       });
 
-    let resumePendingActions = () =>
+    let resumePendingActions = scopeGeneration =>
       switch%platform () {
       | Melange =>
         let _ =
           Js.Promise.then_(
-            cacheRecords => {
-              let records =
-                cacheRecords
-                ->Js.Array.map(~f=ledgerRecordOfCache);
+            records => {
               StoreActionLedger.sortByEnqueuedAt(records)
-              ->Js.Array.forEach(~f=(record: StoreActionLedger.t) =>
+              ->Js.Array.forEach(~f=(record: StoreCache.action_record(action)) =>
                   if (
-                    StoreActionLedger.shouldSendOnOpen(
+                    isCurrentScopeGeneration(scopeGeneration)
+                    && !hasSettledActionId(record.id)
+                    && StoreActionLedger.shouldSendOnOpen(
                       StoreActionLedger.statusOfString(record.status),
                     )
                   ) {
@@ -1416,126 +1314,24 @@ module Synced = {
       | Native => ()
       };
 
-    let handleAck =
-        (
-          ~shouldApplySideEffects: unit => bool,
-          actionId: string,
-          status: string,
-          error: option(string),
-        ) => {
-      Controller.clearAckTimeout(actionId);
-      switch (status) {
-      | "ok" =>
-        let _ = 
-          Js.Promise.then_(
-            cacheRecord => {
-              if (
-                !hasSettledActionId(actionId)
-                && shouldAcceptAckForCacheRecord(cacheRecord)
-              ) {
-                let ledgerRecord =
-                  Option.map(ledgerRecordOfCache, cacheRecord);
-                let persistPromise =
-                  switch (cacheRecord) {
-                  | Some(record) =>
-                    cachePutAction({
-                      ...record,
-                      status: StoreActionLedger.statusToString(Acked),
-                    })
-                  | None => Js.Promise.resolve()
-                  };
-                markActionSettledInMemory(actionId);
-                Js.Promise.then_(
-                  _ => {
-                    if (shouldApplySideEffects()) {
-                      StoreRuntimeLifecycle.markActionSettled(lifecycle, actionId);
-                      /* Ack ordering contract: the action ledger status is updated
-                         before ActionAcked listeners or legacy callbacks run. */
-                      emitEvent(
-                        StoreEvents.ActionAcked({
-                          actionId,
-                          action: actionOptionOfRecord(ledgerRecord),
-                        }),
-                      );
-                      switch (ledgerRecord) {
-                      | Some(r: StoreActionLedger.t) =>
-                        switch (Schema.onActionAck) {
-                        | Some(onActionAck) =>
-                          onActionAck(
-                            ~dispatch=safeDispatch,
-                            ~action=Schema.action_of_json(r.action),
-                            ~actionId,
-                          )
-                        | None => ()
-                        }
-                      | None => ()
-                      };
-                    };
-                    Js.Promise.resolve();
-                  },
-                  persistPromise,
-                );
-              } else {
-                Js.Promise.resolve();
-              };
-            },
-            getActionRecord(~id=actionId, ()),
-          );
-        ();
-      | "error" =>
-        let message =
-          switch (error) {
-          | Some(message) => message
-          | None => "Mutation failed"
-          };
+    let handleAck = (~shouldApplySideEffects, actionId, status, error) => {
+      let outcome =
+        switch (status) {
+        | "ok" => Some(Ok(()))
+        | "error" => Some(Error(Option.value(~default="Mutation failed", error)))
+        | _ => None
+        };
+      switch (outcome) {
+      | None => ()
+      | Some(outcome) =>
+        Controller.clearAckTimeout(actionId);
         let _ =
-          Js.Promise.then_(
-            cacheRecord => {
-              if (
-                !hasSettledActionId(actionId)
-                && shouldAcceptAckForCacheRecord(cacheRecord)
-              ) {
-                let ledgerRecord =
-                  Option.map(ledgerRecordOfCache, cacheRecord);
-                let persistPromise =
-                  switch (cacheRecord) {
-                  | Some(record) =>
-                    cachePutAction({
-                      ...record,
-                      status: StoreActionLedger.statusToString(Failed),
-                        error: Some(message),
-                      })
-                  | None => Js.Promise.resolve()
-                  };
-                markActionSettledInMemory(actionId);
-                Js.Promise.then_(
-                  _ => {
-                    if (shouldApplySideEffects()) {
-                      refreshOptimisticState();
-                      StoreRuntimeLifecycle.markActionSettled(lifecycle, actionId);
-                      /* Failure ordering contract: emit ActionFailed only after the
-                         ledger status reflects the failed action. */
-                      emitEvent(
-                        StoreEvents.ActionFailed({
-                          actionId,
-                          action: actionOptionOfRecord(ledgerRecord),
-                          message,
-                        }),
-                      );
-                      Schema.onActionError(message);
-                    };
-                    Js.Promise.resolve();
-                  },
-                  persistPromise,
-                );
-              } else {
-                Js.Promise.resolve();
-              };
-            },
-            getActionRecord(~id=actionId, ()),
-          );
+          getActionRecord(~id=actionId, ())
+          |> Js.Promise.catch(_ => Js.Promise.resolve(None))
+          |> Js.Promise.then_(record =>
+               settleAction(~shouldApplySideEffects, actionId, record, outcome)
+             );
         ();
-      | _ => ()
       };
     };
 
@@ -1617,7 +1413,7 @@ module Synced = {
     let handleConnectionError = (message: string) => {
       emitEvent(StoreEvents.ConnectionError(message));
       switch (Schema.onError) {
-      | Some(onError) => onError(~dispatch=safeDispatch)(message)
+      | Some(onError) => onError(~dispatch)(message)
       | None => ()
       };
     };
@@ -1657,10 +1453,10 @@ module Synced = {
                      of demo code so reconnect/open ordering stays centralized. */
                   emitEvent(lifecycleEvent);
                   switch (Schema.onOpen) {
-                  | Some(onOpen) => onOpen(~dispatch=safeDispatch)
+                  | Some(onOpen) => onOpen(~dispatch)
                   | None => ()
                   };
-                  resumePendingActions();
+                  resumePendingActions(scopeGeneration);
                 };
                 resolveScopeReady();
               },
@@ -1711,41 +1507,56 @@ module Synced = {
         Js.Promise.resolve()
       };
 
-    let handleScopeChange = (~actions: StoreSource.actions(state), nextState: state): Js.Promise.t(unit) => {
-      lastHandledScopeRef := Some(Schema.scopeKeyOfState(nextState));
+    /* Stop waiting for the previous scope, but leave its durable rows
+       intact. A late ack can still update them without firing UI callbacks. */
+    let detachOtherScopes = scopeKey => {
+      Hashtbl.iter(
+        (id, record: StoreCache.action_record(action)) =>
+          if (record.scopeKey != scopeKey) {
+            Controller.clearAckTimeout(id);
+            Hashtbl.remove(pendingActions, id);
+            finishMutation(id, Error("Store scope changed; mutation outcome unknown"));
+            StoreRuntimeLifecycle.markActionSettled(lifecycle, id);
+          },
+        Hashtbl.copy(pendingActions),
+      );
+    };
+
+    let restoreScope = (~actions: StoreSource.actions(state), ~scopeGeneration, scopeKey) => {
+      let _ =
+        cacheGetState(~scopeKey, ())
+        |> Js.Promise.catch(_error => {
+             Js.log("StoreRuntime: cannot read cached state for " ++ Schema.storeName);
+             Js.Promise.resolve(None);
+           })
+        |> Js.Promise.then_((cached: option(StoreCache.state_record(state))) => {
+             if (isCurrentScopeGeneration(scopeGeneration)) {
+               let baseState =
+                 StoreRuntimeHelpers.selectHydrationBase(
+                   ~initialState=confirmedStateRef.contents,
+                   ~persistedState=Option.map((r: StoreCache.state_record(state)) => r.state, cached),
+                   ~timestampOfState=Schema.timestampOfState,
+                 );
+               confirmedStateRef := baseState;
+               persistConfirmedState(~broadcast=false, baseState);
+               actions.set(baseState);
+               refreshOptimisticState();
+             };
+             Js.Promise.resolve();
+           });
+      ();
+    };
+
+    let handleScopeChange = (~actions, nextState: state) => {
+      let scopeKey = Schema.scopeKeyOfState(nextState);
+      lastHandledScopeRef := Some(scopeKey);
       let scopeGeneration = nextScopeGeneration();
       Controller.disposeConnectionHandle();
-      let bootPromise = startSubscription(~scopeGeneration, nextState);
-      let _ =
-        cacheGetState(
-          ~scopeKey=Schema.scopeKeyOfState(nextState),
-          (),
-        )
-        |> Js.Promise.then_(
-              (persistedState: option(StoreCache.state_record(state))) => {
-                if (!isCurrentScopeGeneration(scopeGeneration)) {
-                 Js.Promise.resolve();
-               } else {
-                 let persisted =
-                   switch (persistedState) {
-                   | Some(record) => Some(record.state)
-                   | None => None
-                   };
-                 let baseState =
-                   StoreRuntimeHelpers.selectHydrationBase(
-                     ~initialState=nextState,
-                     ~persistedState=persisted,
-                     ~timestampOfState=Schema.timestampOfState,
-                   );
-                 confirmedStateRef := baseState;
-                 persistConfirmedState(~broadcast=false, baseState);
-                 actions.set(baseState);
-                 refreshOptimisticState();
-                 Js.Promise.resolve();
-               };
-             },
-           );
-      bootPromise;
+      confirmedStateRef := nextState;
+      detachOtherScopes(scopeKey);
+      let boot = startSubscription(~scopeGeneration, nextState);
+      restoreScope(~actions, ~scopeGeneration, scopeKey);
+      boot;
     };
 
     let hydrateStore = () => {
@@ -1765,9 +1576,7 @@ module Synced = {
       };
 
       confirmedStateRef := initialState;
-      resolvePendingScopeReady();
-      scopeGenerationRef := 0;
-      pendingScopeReadyRef := None;
+      let _ = nextScopeGeneration();
       Controller.setHasOpened(false);
       Controller.disposeConnectionHandle();
 
@@ -1896,51 +1705,14 @@ module Synced = {
 
     module RuntimeHooks = MakeStoreHooks(HookRuntime);
 
-    let useQuery = RuntimeHooks.query;
-    let useQueryResult = RuntimeHooks.queryResult;
-    let useQueryStore = RuntimeHooks.queryStore;
-    let useQueryOption = RuntimeHooks.queryOption;
-    let useQueryResultOption = RuntimeHooks.queryResultOption;
-    let useQueryStoreOption = RuntimeHooks.queryStoreOption;
-    let useIsQueryLoading = RuntimeHooks.isQueryLoading;
-    let useIsQueryLoadingOption = RuntimeHooks.isQueryLoadingOption;
-    let useMutation = RuntimeHooks.mutation;
-    let useMutationFn = RuntimeHooks.mutationFn;
-    let useMutationResult = RuntimeHooks.mutationResult;
-
-    /* React hook mirroring StoreRuntimeLifecycle.status: re-renders whenever
-       the connection state or pending-work counters change. */
-    let useConnectionStatus = () => {
-      let (statusValue, setStatusValue) =
-        React.useState(() => StoreRuntimeLifecycle.status(lifecycle));
-      React.useEffect0(() => {
-        let listenerId =
-          StoreRuntimeLifecycle.subscribeStatus(
-            lifecycle,
-            s => setStatusValue(_ => s),
-          );
-        Some(() =>
-          StoreRuntimeLifecycle.unsubscribeStatus(lifecycle, listenerId)
-        );
-      });
-      statusValue;
-    };
+    include RuntimeHooks.Public;
+    let useConnectionStatus = () => useLifecycleStatus(lifecycle);
 
     module Hooks = {
+      include RuntimeHooks.Public;
       let useStore = Context.useStore;
       let useStreaming = useStreaming;
       let useConnectionStatus = useConnectionStatus;
-      let useQuery = useQuery;
-      let useQueryResult = useQueryResult;
-      let useQueryStore = useQueryStore;
-      let useQueryOption = useQueryOption;
-      let useQueryResultOption = useQueryResultOption;
-      let useQueryStoreOption = useQueryStoreOption;
-      let useIsQueryLoading = useIsQueryLoading;
-      let useIsQueryLoadingOption = useIsQueryLoadingOption;
-      let useMutation = useMutation;
-      let useMutationFn = useMutationFn;
-      let useMutationResult = useMutationResult;
     };
 
     let flushCache = () => StoreRuntimeLifecycle.whenIdle(lifecycle);
