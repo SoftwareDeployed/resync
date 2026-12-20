@@ -1110,8 +1110,8 @@ let rec websocket_handler t request websocket connection_id current_channels =
     let* () = Lwt.pause () in
     websocket_handler t request websocket connection_id next_channels
 
-let route path t =
-  Dream.get path (fun request ->
+let websocket t request =
+    let path = fst (Dream.split_target (Dream.target request)) in
     Dream.websocket ~close:false (fun websocket ->
       let connection_id = allocate_connection_id () in
       incr connection_count;
@@ -1121,4 +1121,6 @@ let route path t =
         (fun exn ->
           log "conn=%d fatal.error error=%s" connection_id
             (Printexc.to_string exn);
-          Lwt.return_unit)))
+          Lwt.return_unit))
+
+let route path t = Dream.get path (websocket t)
