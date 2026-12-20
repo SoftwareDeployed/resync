@@ -135,25 +135,13 @@ let intent = (kind, fields) =>
 
 [@melange_only]
 module Browser = {
-  type socket;
-  type event;
-  [@mel.new] external connect: string => socket = "WebSocket";
-  [@mel.get] external readyState: socket => int = "readyState";
-  [@mel.scope "WebSocket"] external openState: int = "OPEN";
-  [@mel.send] external send: (socket, string) => unit = "send";
-  [@mel.send] external close: socket => unit = "close";
+
   [@mel.scope "sessionStorage"] external getItem: string => Js.Null.t(string) = "getItem";
   [@mel.scope "sessionStorage"] external setItem: (string, string) => unit = "setItem";
   [@mel.scope "sessionStorage"] external removeItem: string => unit = "removeItem";
   external setTimeout: (unit => unit, int) => int = "setTimeout";
   external clearTimeout: int => unit = "clearTimeout";
-  [@mel.set] external onMessage: (socket, event => unit) => unit = "onmessage";
-  [@mel.set] external onError: (socket, unit => unit) => unit = "onerror";
-  [@mel.set] external onClose: (socket, event => unit) => unit = "onclose";
-  [@mel.get] external code: event => int = "code";
-  [@mel.get] external data: event => Js.Json.t = "data";
-  [@mel.scope "location"] external protocol: string = "protocol";
-  [@mel.scope "location"] external host: string = "host";
+
   [@mel.scope "location"] external origin: string = "origin";
   [@mel.scope "location"] external pathname: string = "pathname";
   [@mel.scope "location"] external search: string = "search";
@@ -482,7 +470,7 @@ module Decode = {
     | ServerError(string);
 
   let message = payload => {
-    let ((_, dict) as envelope) = object_("stream message", Js.Json.parseExn(payload));
+    let ((_, dict) as envelope) = object_("stream message", payload);
     if (field(envelope, "version", integer(1)) != 1) {
       fail("Unsupported poker stream protocol version");
     };
@@ -655,144 +643,122 @@ module Remote = {
 
 [@melange_only]
 let rawConnect = (path, onOpen, onState, onClock, onStatus, onThinking, onDecision, onServerError, onDisconnected, onArchive, reconstruct): t => {
-  let closed = ref(false);
-  let disconnectReported = ref(false);
-  let disconnected = message =>
-    if (!disconnectReported^) {
-      disconnectReported := true;
-      onDisconnected(message);
+  let transport: ref(option(RealtimeClient.Socket.stream_handle)) = ref(None);
+  let ready = () =>
+    switch (transport^) {
+    | Some(stream) => stream.ready()
+    | None => false
     };
-  let socket =
-    try {
-      let protocol = Browser.protocol == "https:" ? "wss://" : "ws://";
-      Some(Browser.connect(protocol ++ Browser.host ++ path));
-    } {
-    | _ => None
+  let send = text =>
+    switch (transport^) {
+    | Some(stream) => stream.sendText(text)
+    | None => ()
     };
-  switch (socket) {
-  | None =>
-    disconnected("Unable to connect to the table stream. Reload to retry.");
-    {sendJson: _ => (), close: () => closed := true};
-  | Some(socket) =>
-    let ready = () => !closed^ && !disconnectReported^ && Browser.readyState(socket) == Browser.openState;
-    let send = text => if (ready()) {Browser.send(socket, text)};
-    let (archive, receive, reset, failPending) = Remote.create(ready, send, onArchive, reconstruct);
-    let first = ref(true);
-    let persistent = ref(false);
-    let attached = ref(false);
-    let enabled = ref(false);
-    let sendJson = text => if (enabled^) {send(text)};
-    let invited = () => Js.String.startsWith(~prefix="#table=", Browser.hash);
-    let joinInvite = () => {
-      /* Keep the capability out of request URLs, access logs and referrers. */
-      if (ready() && invited()) {
-        let code = Js.String.slice(~start=7, Browser.hash);
-        if (!attached^) {Session.save(None)};
-        Browser.replaceState(Browser.state, "", Browser.pathname ++ Browser.search);
-        if (Decode.validInvite(code)) {
-          send(intent("join", [|("code", Js.Json.string(code))|]));
-        } else {
-          onServerError("Invalid table link. Ask the host for a new invite.");
-        };
+  let (archive, receive, reset, failPending) = Remote.create(ready, send, onArchive, reconstruct);
+  let first = ref(true);
+  let persistent = ref(false);
+  let attached = ref(false);
+  let enabled = ref(false);
+  let sendJson = text => if (enabled^) {send(text)};
+  let invited = () => Js.String.startsWith(~prefix="#table=", Browser.hash);
+  let joinInvite = () => {
+    /* Keep the capability out of request URLs, access logs and referrers. */
+    if (ready() && invited()) {
+      let code = Js.String.slice(~start=7, Browser.hash);
+      if (!attached^) {Session.save(None)};
+      Browser.replaceState(Browser.state, "", Browser.pathname ++ Browser.search);
+      if (Decode.validInvite(code)) {
+        send(intent("join", [|("code", Js.Json.string(code))|]));
+      } else {
+        onServerError("Invalid table link. Ask the host for a new invite.");
       };
     };
-    let enable = () => if (!enabled^) {
-      enabled := true;
-      onOpen();
-      /* A same-page invite must not race an outstanding restore either. */
-      Browser.listen("hashchange", joinInvite);
-      joinInvite();
-    };
-    /* A navigation is a transport disconnect, not an explicit leave.
-       Release the writer promptly so the next document can attach. */
-    let hide = () => if (ready()) {Browser.close(socket)};
-    Browser.listen("pagehide", hide);
-    let cleanup = () => {
-      Browser.unlisten("pagehide", hide);
-      Browser.unlisten("hashchange", joinInvite);
-      closed := true;
-      failPending();
-    };
-    let negotiate = (status: status) => {
-      if (first^) {
-        first := false;
-        persistent := status.persistent;
-        if (persistent^) {reset()};
-        /* The opening lobby snapshot may arrive while restoring. Only a
-           session reply may replace or clear the stored credential. */
-        switch (persistent^ && !invited() ? Session.load() : None) {
-        | Some(token) => send(intent("restore", [|("token", Js.Json.string(token))|]))
-        | None => enable()
-        };
-      };
-      onStatus({...status, persistent: persistent^});
-    };
-    Browser.onMessage(socket, event => {
-      if (!closed^ && !disconnectReported^) {
-        switch (Browser.data(event)->Js.Json.decodeString) {
-        | None => ()
-        | Some(payload) =>
-          try {
-            switch (Decode.message(payload)) {
-            | State(snapshot, clock) =>
-              /* Ignore the fresh socket's placeholder lobby while restore
-                 is in flight. Only the authenticated snapshot is playable. */
-              if (enabled^ || attached^) {
-                onState(snapshot);
-                onClock(clock);
-                if (attached^) {enable()};
-              };
-            | Clock(clock) => onClock(clock)
-            | Status(status) => negotiate(status)
-            | Session(token) =>
-              if (persistent^) {
-                Session.save(token);
-                attached := token != None;
-                reset();
-                if (!attached^) {enable()};
-              };
-            | Archive(hands) => if (attached^) {archive(hands)}
-            | Replay(id, number, events) => receive(id, number, events)
-            | Thinking(seat) => onThinking(seat)
-            | JevDecision(decision) => onDecision(decision)
-            | ServerError(message) =>
-              if (persistent^ && !enabled^) {
-                /* A rejected attach is not a revocation. Keep the only
-                   credential in this tab and allow a later reload. */
-                cleanup();
-                disconnected(message ++ " Reload to retry.");
-                Browser.close(socket);
-              } else {
-                onServerError(message);
-              }
-            };
-          } {
-          | _ =>
-            /* JSON parser exceptions can contain part of the credential. */
-            onServerError("Table stream parse error: invalid message");
-          }
-        };
-      };
-    });
-    Browser.onError(socket, () => {
-      cleanup();
-      disconnected("Table stream error. Reload to reconnect.");
-    });
-    Browser.onClose(socket, event => {
-      cleanup();
-      disconnected(Browser.code(event) == 4001
-        ? "Disconnected after 10 minutes of inactivity. Reload to play again."
-        : "Disconnected from the table. Reload to reconnect.");
-    });
-    let close = () => {
-      cleanup();
-      disconnectReported := true;
-      try (Browser.close(socket)) {
-      | _ => ()
-      };
-    };
-    {sendJson, close};
   };
+  let enable = () => if (!enabled^) {
+    enabled := true;
+    onOpen();
+    /* A same-page invite must not race an outstanding restore either. */
+    Browser.listen("hashchange", joinInvite);
+    joinInvite();
+  };
+  let cleanup = () => {
+    Browser.unlisten("hashchange", joinInvite);
+    transport := None;
+    failPending();
+  };
+  let negotiate = (status: status) => {
+    if (first^) {
+      first := false;
+      persistent := status.persistent;
+      if (persistent^) {reset()};
+      /* The opening lobby snapshot may arrive while restoring. Only a
+         session reply may replace or clear the stored credential. */
+      switch (persistent^ && !invited() ? Session.load() : None) {
+      | Some(token) => send(intent("restore", [|("token", Js.Json.string(token))|]))
+      | None => enable()
+      };
+    };
+    onStatus({...status, persistent: persistent^});
+  };
+  let close = () =>
+    switch (transport^) {
+    | Some(stream) =>
+      cleanup();
+      stream.close();
+    | None => ()
+    };
+  let onFrame = payload => {
+    try {
+      switch (Decode.message(payload)) {
+      | State(snapshot, clock) =>
+        /* Ignore the fresh socket's placeholder lobby while restore
+           is in flight. Only the authenticated snapshot is playable. */
+        if (enabled^ || attached^) {
+          onState(snapshot);
+          onClock(clock);
+          if (attached^) {enable()};
+        };
+      | Clock(clock) => onClock(clock)
+      | Status(status) => negotiate(status)
+      | Session(token) =>
+        if (persistent^) {
+          Session.save(token);
+          attached := token != None;
+          reset();
+          if (!attached^) {enable()};
+        };
+      | Archive(hands) => if (attached^) {archive(hands)}
+      | Replay(id, number, events) => receive(id, number, events)
+      | Thinking(seat) => onThinking(seat)
+      | JevDecision(decision) => onDecision(decision)
+      | ServerError(message) =>
+        if (persistent^ && !enabled^) {
+          /* A rejected attach is not a revocation. Keep the only
+             credential in this tab and allow a later reload. */
+          close();
+          onDisconnected(message ++ " Reload to retry.");
+        } else {
+          onServerError(message);
+        }
+      };
+    } {
+    | _ =>
+      /* JSON parser exceptions can contain part of the credential. */
+      onServerError("Table stream parse error: invalid message");
+    }
+  };
+  let onDisconnect = code => {
+    cleanup();
+    onDisconnected(code == 4001
+      ? "Disconnected after 10 minutes of inactivity. Reload to play again."
+      : "Disconnected from the table. Reload to reconnect.");
+  };
+  try {
+    transport := Some(RealtimeClient.Socket.openStream(~eventUrl=path, ~onFrame, ~onDisconnect));
+  } {
+  | _ => onDisconnected("Unable to connect to the table stream. Reload to retry.")
+  };
+  {sendJson, close};
 };
 
 [@native_only]
