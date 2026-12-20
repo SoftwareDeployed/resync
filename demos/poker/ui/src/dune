@@ -14,6 +14,7 @@
    reason-react-ppx))
  (libraries
   poker_js
+  universal_reason_react_store_js
   universal_reason_react_router_js
   melange.belt
   melange.dom
