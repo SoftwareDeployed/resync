@@ -20,8 +20,8 @@ let game socket = let+ f = read socket "state" in member "game" f
 let cards g i = member "players" g |> index i |> member "holeCards"
 let close socket = Dream_pure.Stream.close socket 1000; Lwt.pause ()
 
-let connect ?fixture store =
-  let* response = PokerStream.handler ~store
+let connect ?fixture ?heartbeat_timeout_ms store =
+  let* response = PokerStream.handler ~store ?heartbeat_timeout_ms
       ~configured_key:(fun () -> Option.map (fun _ -> "test") fixture)
       ~configured_model:(fun () -> "offline")
       ~upstream_decision:(fun ~key:_ body -> match fixture with
@@ -57,6 +57,31 @@ let replay socket =
   let+ reply = read socket "replay" in
   check "replay id" (member "requestId" reply = `Int 7);
   member "events" reply |> to_list
+
+(* No close frame from the old socket. Only clients that have sent a ping
+   should expire; the replacement must recover the original private seat. *)
+let heartbeat_restore store =
+  let* host = connect ~heartbeat_timeout_ms:100 store in
+  let* () = send host "host" in
+  let* token = credential host in
+  let* lobby = read host "state" in
+  let room = member "room" lobby in
+  let code = member "code" room in
+  let* () = M.send host {|{ "type" : "ping" }|} in
+  let* _ = read host "pong" in
+  let* eof = Lwt_unix.with_timeout 2. (fun () -> M.receive host) in
+  check "missed heartbeat closes old socket" (eof = None);
+  check "lost host released before reconnect" (not (Hashtbl.mem PokerRoom.tables (to_string code)));
+  let* replacement = restore store token in
+  let* renewed = credential replacement in
+  let* _ = archive replacement in
+  let* restored = read replacement "state" in
+  let seat = member "room" restored in
+  check "recover the same host after heartbeat timeout"
+    (renewed = token && member "code" seat = code && member "host" seat = `Bool true);
+  let* () = close replacement in
+  print_endline "Heartbeat: stale socket released and same lobby host restored OK";
+  Lwt.return_unit
 
 let private_game store =
   let* host = connect store in
@@ -295,5 +320,5 @@ let () =
   let store = PokerStore.create url in
   Lwt_main.run (Lwt_unix.with_timeout 12. (fun () ->
       let* () = PokerStore.check store in
-      Lwt.join [private_game store; reopen_lobby store;
+      Lwt.join [heartbeat_restore store; private_game store; reopen_lobby store;
                 solo store "local"; solo store "jev"; solo store "fallback"]))

@@ -298,13 +298,15 @@ let parse_action = function
          | Ok _ -> invalid "unknown action kind or invalid amount")
   | _ -> invalid "action must be an object"
 
-let parse_intent body =
+let parse_frame body =
   if String.length body = 0 || String.length body > max_intent_bytes then
     invalid "message size must be between 1 and 4096 bytes"
   else
     try
       match Yojson.Safe.from_string body with
+      | `Assoc ["type", `String "ping"] -> Ok `Ping
       | `Assoc fields ->
+          Result.map (fun intent -> `Intent intent) @@
           (match int_field "version" fields with
            | Error error -> Error error
            | Ok version when version <> protocol_version -> invalid "unsupported protocol version"
@@ -361,3 +363,9 @@ let parse_intent body =
                 | Ok _ -> invalid "unknown message type"))
       | _ -> invalid "message must be an object"
     with Yojson.Json_error _ -> invalid "malformed JSON"
+
+let parse_intent body =
+  match parse_frame body with
+  | Ok (`Intent intent) -> Ok intent
+  | Ok `Ping -> invalid "expected a game intent"
+  | Error error -> Error error
