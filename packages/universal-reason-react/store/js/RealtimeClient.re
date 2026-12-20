@@ -9,6 +9,20 @@ let mutationFrameString = (actionId: string, action: StoreJson.json) =>
     }),
   );
 
+/* A session command explicitly names its subscription. It is never
+   accepted by the ordinary, durable mutation dispatch path. */
+let commandFrameString = (~channel, ~actionId, ~sequence, ~action) =>
+  StoreJson.stringify(
+    json => json,
+    StoreJson.Object.make(dict => {
+      StoreJson.Object.setString(dict, "type", "command");
+      StoreJson.Object.setString(dict, "channel", channel);
+      StoreJson.Object.setString(dict, "actionId", actionId);
+      StoreJson.Object.setInt(dict, "sequence", sequence);
+      StoreJson.Object.setJson(dict, "action", action);
+    }),
+  );
+
 [@native_only]
 let mutationFrameString = (_actionId, _action) => "";
 

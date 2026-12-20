@@ -745,7 +745,7 @@ let testSharedOwner = () => {
      subscriptions, real decoder, owner teardown and late-close guards. */
   owner.owner.isConnecting = true;
   independent.owner.isConnecting = true;
-  owner.owner.manual = true;
+  Mux.setManual(owner);
   let updates = ref(0);
   let snapshots = ref(0);
   let acks = ref(0);
@@ -866,7 +866,7 @@ let testWhenIdleWaitsForPendingActionSettlement = () => {
 
 /* Exercise the actual synced runtime without a socket. No IndexedDB exists
    in the test runner, so writes reject, including the terminal ledger write. */
-module AckProbe = StoreOffline.Synced.Make({
+module ProbeSchema = {
   type state = string;
   type action = string;
   type store = string;
@@ -905,7 +905,89 @@ module AckProbe = StoreOffline.Synced.Make({
   let validate = None;
   let queries = None;
   let cache = `IndexedDB;
+};
+
+module AckProbe = StoreOffline.Synced.Make(ProbeSchema);
+module PrivateProbe = StoreOffline.Synced.MakeWithPolicy({
+  include ProbeSchema;
+  let cache = `None;
+  let policy = StoreOffline.Synced.PrivateOnline({
+    onConfirmed: _ => (),
+    onDisconnect: _ => (),
+  });
+  let scopeKeyOfState = _ => "seat";
+  let subscriptionOfState = _ => Some("seat:table");
+  let reduce = (~state as _, ~action as _) => failwith("Optimistic private action");
 });
+
+/* A typed stand-in for just the browser socket. Exercise the actual
+   dispatcher, frame writer, acknowledgement handling and close path. */
+[@mel.obj]
+external testWire: (~readyState: int, ~send: (string => unit), ~close: (unit => unit), unit) => WebSocket.t = "";
+
+let testPrivateOnline = () => {
+  module P = PrivateProbe;
+  let confirmed = ref("initial");
+  P.sourceRef := Some({
+    get: () => confirmed^,
+    set: next => confirmed := next,
+    update: f => confirmed := f(confirmed^),
+    revision: () => 0,
+  });
+  let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
+  Mux.setManual(mux);
+  mux.owner.isConnecting = true;
+  let _ = Mux.subscribe(
+    ~channel="seat:table",
+    ~onClose=P.stopCommands,
+    ~onPatch=P.handlePatch,
+    ~onSnapshot=P.handleSnapshot,
+    ~onAck=(id, status, error) => P.handleAck(~shouldApplySideEffects=() => true, id, status, error),
+    mux,
+  );
+  P.Controller.setConnectionHandle(Some(mux));
+  let writes = ref(0);
+  let send = frame => {
+    let json = StoreJson.tryParse(frame)->Option.get;
+    let field = fieldName =>
+      StoreJson.requiredField(~json, ~fieldName, ~decode=Melange_json.Primitives.string_of_json);
+    if (field("type") == "command" && field("channel") == "table") {incr(writes)};
+  };
+  mux.owner.websocket = Some(testWire(~readyState=1, ~send, ~close=() => (), ()));
+  let rejected = promise => promise |> then_(_ => resolve(false)) |> catch(_ => resolve(true));
+  let dispatch = () => P.dispatchForMutation("bet");
+  let snapshot = value => P.handleSnapshot(Melange_json.Primitives.string_to_json(value));
+  let premature = rejected(dispatch());
+  let noEarlyWrite = writes^ == 0;
+  snapshot("100");
+  let first = dispatch();
+  let id = P.lifecycle.pendingActionIdsRef.contents[0];
+  Socket.receiveFrame(mux.owner, {|{"type":"ack","channel":"other","status":"ok","actionId":"|} ++ id ++ {|"}|});
+  let stillPending = P.status().pendingActions == 1 && confirmed^ == "100" && writes^ == 1;
+  P.handleAck(~shouldApplySideEffects=() => true, id, "ok", None);
+  let lost = rejected(dispatch());
+  /* Commit arrived but its acknowledgement did not. */
+  snapshot("80");
+  Mux.disconnect(mux);
+  let offline = rejected(dispatch());
+  let queued = Mux.sendAction(~actionId="stale", ~action=ProbeSchema.action_to_json("bet"), mux);
+  mux.owner.onConnected();
+  let safe = !queued && Array.length(mux.pending) == 0 && writes^ == 2
+    && confirmed^ == "80" && P.serializeSnapshot("80") == "null"
+    && Hashtbl.length(P.pendingActions) == 0 && Hashtbl.length(P.commands) == 0
+    && P.Controller.getBroadcastChannel() == None && P.status().pendingPersistence == 0
+    && P.status().pendingActions == 0 && Hashtbl.length(P.mutationWaiters) == 0;
+  P.dispose();
+  first
+  |> then_(_ => Js.Promise.all([|premature, lost, offline|]))
+  |> then_(results =>
+       BrowserTestUtils.assertTrue(
+         ~label="Private commands require a snapshot and never replay after a lost ack",
+         noEarlyWrite && stillPending && safe && results == [|true, true, true|],
+         ~details="Premature write, optimistic replay, cross-channel ack or an unsettled mutation",
+       )
+     );
+};
 
 let testAckSettlement = () => {
   let state = ref("initial");
@@ -1140,6 +1222,7 @@ let run = () => {
   |> then_(_ => testPersistenceOpsRunInOrder())
   |> then_(_ => testPersistenceFailure())
   |> then_(_ => testAckSettlement())
+  |> then_(_ => testPrivateOnline())
   |> then_(_ => testBootFailure())
   |> then_(_ => testPrunableAckedActionIdsHandleMalformedUuid())
   |> then_(_ => testPrunableAckedActionIdsHandleCurrentUuidTimestamp())
