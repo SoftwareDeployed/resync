@@ -49,7 +49,7 @@ let onThreadClick =
       _event,
     ) => {
   let _ = selectThread(threadId);
-  router.push("/" ++ threadId);
+  router.push(RouteHandles.Thread.path(~threadId=ThreadId.ofString(threadId), ()));
 };
 
 let onNewChatClick =
@@ -62,7 +62,7 @@ let onNewChatClick =
   let _ =
     createThread({id: uuid, title: "New Chat"})
     |> Js.Promise.then_(_ => {
-         router.push("/" ++ uuid);
+         router.push(RouteHandles.Thread.path(~threadId=ThreadId.ofString(uuid), ()));
          Js.Promise.resolve();
        })
     |> Js.Promise.catch(_ => Js.Promise.resolve());
@@ -449,7 +449,7 @@ module View = {
           setDraft(_ => "");
           let expectedPath =
             switch (store.state.current_thread_id) {
-            | Some(id) => "/" ++ id
+            | Some(id) => RouteHandles.Thread.path(~threadId=ThreadId.ofString(id), ())
             | None => "/"
             };
           if (pathname != expectedPath) {
@@ -507,6 +507,9 @@ module View = {
            ->React.array}
         </div>
         <div className="chat-main">
+          {currentThreadId != "" && Array.length(messages) > 0 && !isStreaming
+             ? <ShareSnapshot key=currentThreadId threadId=currentThreadId />
+             : React.null}
           <div className="message-list" id="message-list">
             {
               if (
@@ -527,9 +530,6 @@ module View = {
                 </div>;
               } else {
                 renderedMessages->Js.Array.map(~f=(message: Model.Message.t) => {
-                  let roleClass =
-                    message.role == "user"
-                      ? "message--user" : "message--assistant";
                   let isLastMessage = {
                     let len = Array.length(renderedMessages);
                     len > 0 && renderedMessages[len - 1].id == message.id;
@@ -540,12 +540,11 @@ module View = {
                     } else {
                       message.content;
                     };
-                  <ChatMessageView
+                  <MessageBubble
                     key={message.id}
                     role={message.role}
                     content
                     isStreaming={isStreaming && isLastMessage}
-                    className={"message " ++ roleClass}
                   />;
                 })
                 ->React.array;

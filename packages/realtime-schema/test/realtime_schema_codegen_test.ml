@@ -49,20 +49,16 @@ let golden_triggers_test () =
       else ())
     golden_trigger_demos
 
-let write_temp_sql name contents =
-  let dir =
-    Filename.concat (Filename.get_temp_dir_name ()) ("realtime_schema_test_" ^ string_of_int (Unix.getpid ()))
-  in
-  if not (Sys.file_exists dir) then Unix.mkdir dir 0o755;
-  let path = Filename.concat dir name in
-  let channel = open_out_bin path in
-  output_string channel contents;
-  close_out channel;
-  dir
-
 let parse_string name contents =
-  let path = write_temp_sql name contents in
-  Realtime_schema_parser.parse_directory (Filename.dirname path)
+  let dir = Filename.temp_dir "realtime_schema_test_" "" in
+  let path = Filename.concat dir name in
+  Fun.protect
+    ~finally:(fun () ->
+      if Sys.file_exists path then Sys.remove path;
+      Unix.rmdir dir)
+    (fun () ->
+      Out_channel.with_open_bin path (fun channel -> output_string channel contents);
+      Realtime_schema_parser.parse_directory dir)
 
 let primary_key_implies_not_null_test () =
   let schema =
@@ -110,6 +106,43 @@ let triggers_exclude_touch_blocks_test () =
         Alcotest.fail ("generated triggers contain dead `UPDATE premise` touch block: " ^ sql_dir))
     golden_trigger_demos
 
+let parameter i : Realtime_schema_types.query_param =
+  { index = i + 1; column_ref = None; payload_key = None;
+    ocaml_type = "string"; sql_type = "text" }
+
+let parameter_identity_test () =
+  let escaped_fields count =
+    let item = Realtime_schema_codegen.params_hash_code_ast
+        ~loc:Ppxlib.Location.none (List.init count parameter) in
+    let calls = ref 0 in
+    let visitor = object
+      inherit Ppxlib.Ast_traverse.iter as super
+      method! expression expr =
+        (match expr.pexp_desc with
+         | Pexp_ident { txt = Ldot (Lident "StoreJson", "escapeQueryParam"); _ } ->
+             incr calls
+         | _ -> ());
+        super#expression expr
+    end in
+    visitor#structure_item item;
+    !calls
+  in
+  Alcotest.(check int) "single parameter keeps its original key" 0 (escaped_fields 1);
+  Alcotest.(check int) "each tuple field is escaped" 3 (escaped_fields 3)
+
+let parameter_limit_test () =
+  let generate n =
+    Realtime_schema_codegen.param_type_expr_ast ~loc:Ppxlib.Location.none
+      ~source_file:"products.sql" ~name:"search_products" (List.init n parameter)
+  in
+  for count = 0 to 7 do ignore (generate count) done;
+  match generate 8 with
+  | _ -> Alcotest.fail "expected a located error for eight parameters"
+  | exception Ppxlib.Location.Error error ->
+      Alcotest.(check string) "diagnostic identifies the SQL declaration"
+        "realtime_schema: products.sql: search_products has 8 parameters; at most 7 are supported"
+        (Ppxlib.Location.Error.message error)
+
 let () =
   let open Alcotest in
   run "realtime_schema_codegen"
@@ -117,6 +150,9 @@ let () =
         [ test_case "matches checked-in golden files" `Quick golden_triggers_test
         ; test_case "contains no premise touch blocks" `Quick triggers_exclude_touch_blocks_test
         ] )
+    ; ( "parameters",
+        [ test_case "escape compound identities" `Quick parameter_identity_test
+        ; test_case "tuple limit reports source" `Quick parameter_limit_test ] )
     ; ( "parser",
         [ test_case "PRIMARY KEY implies NOT NULL" `Quick primary_key_implies_not_null_test ] )
     ]

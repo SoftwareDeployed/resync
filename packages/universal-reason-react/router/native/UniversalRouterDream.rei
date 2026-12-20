@@ -43,4 +43,21 @@ let app:
 
 let resolvedState: resolvedServerState('state) => 'state;
 
+/* Resolve all bindings before serving. The resulting list can be scoped
+   with Dream.scope, including middleware shared with SSR pages. */
+let endpointRoutes:
+  (~router: UniversalRouter.t('state), ~visibility: UniversalRouter.visibility=?,
+   ~middleware: list((string, Dream.middleware))=?,
+   list((UniversalRouter.Endpoint.t, Dream.handler))) => list(Dream.route);
+
+/* Compile public pages and endpoints in declaration order. */
+let routes:
+  (~app: app('state), ~middleware: list((string, Dream.middleware))=?,
+   list((UniversalRouter.Endpoint.t, Dream.handler))) => list(Dream.route);
+
+let mount:
+  (~router: UniversalRouter.t('state), ~page: Dream.handler,
+   ~middleware: list((string, Dream.middleware))=?,
+   list((UniversalRouter.Endpoint.t, Dream.handler))) => list(Dream.route);
+
 let handler: (~app: app('state), Dream.request) => Lwt.t(Dream.response);

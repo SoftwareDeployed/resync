@@ -1,0 +1,124 @@
+open UniversalRouter;
+
+let rejects = f =>
+  switch (f()) {
+  | exception Invalid_argument(_) => ()
+  | _ => failwith("Expected invalid route or parameter")
+  };
+
+module Example = {
+  let make = (~params as _, ~searchParams as _, ()) => React.null;
+};
+
+let () = {
+  let show = get("/shared/:token");
+  let update = post("/shared/:token");
+  let router: t(unit) = create(~endpoints=[show, update], []);
+  let target = endpointPath(show, ~params=[("token", "abc_123")], ());
+  assert(target == "/shared/abc_123");
+  assert(matchPath(~router, ~pathname=target, ()) == None);
+  let respond = prefix => request => Dream.respond(prefix ++ Dream.param(request, "token"));
+  let routes = UniversalRouterDream.endpointRoutes(~router, [
+    (update, respond("post:")),
+    (show, respond("get:")),
+  ]);
+  let dispatch = verb => {
+    let request = Dream.request(~method_=verb, ~target, "");
+    Dream.router(routes, request) |> Lwt_main.run |> Dream.body |> Lwt_main.run;
+  };
+  assert(dispatch(`GET) == "get:abc_123");
+  assert(dispatch(`POST) == "post:abc_123");
+  rejects(() => endpointPath(show, ()));
+  List.iter(token => rejects(() => endpointPath(show, ~params=[("token", token)], ())),
+    ["", "   ", " abc ", ".", "..", "...", "....", "a/b", "a?b", "a#b", "%2f"]);
+  assert(validSegment(".well-known"));
+  assert(validSegment("app.js"));
+  rejects(() => get("/shared/.../edit"));
+  rejects(() => get("/shared/   /edit"));
+  rejects(() => get("/shared/:   /edit"));
+  rejects(() => create(~endpoints=[show, get("/shared/:other")], []));
+  rejects(() => UniversalRouterDream.endpointRoutes(~router, []));
+  rejects(() => UniversalRouterDream.endpointRoutes(~router, [
+    (show, respond("a")), (show, respond("b")),
+  ]));
+};
+
+let () = {
+  let change = patch("/items/:id");
+  let events = websocket("/events");
+  let files = staticFiles("/assets/**");
+  let hidden = post("/frame");
+  let reset = delete("/reset");
+  let router: t(unit) = create([
+    group(~path="shop", ~middleware=["outer"], [
+      index(~page=(module Example), ()),
+      group(~path=":store", ~middleware=["inner"], [
+        resource(change),
+        resource(events),
+        resource(files),
+      ], ()),
+      group(~visibility=Internal, [resource(hidden)], ()),
+      resource(~visibility=TestOnly, reset),
+    ], ()),
+  ]);
+  assert(endpointPath(change, ~router, ~params=[("store", "demo"), ("id", "42")], ()) ==
+    "/shop/demo/items/42");
+  let mixed: t(unit) = create([
+    resource(get("/special")),
+    route(~path=":page", ~page=(module Example), [], ()),
+  ]);
+  assert(matchPath(~router=mixed, ~pathname="/special", ()) == None);
+  assert(matchPath(~router=mixed, ~pathname="/other", ()) != None);
+  assert(matchPath(~router, ~pathname="/shop", ()) != None);
+  assert(matchPath(~router, ~pathname="/shop/demo/events", ()) == None);
+  let log = ref("");
+  let guard = name => next => req => {
+    log := log^ ++ name;
+    next(req);
+  };
+  let middleware = [("outer", guard("A")), ("inner", guard("B"))];
+  let app = UniversalRouterDream.app(
+    ~router,
+    ~getServerState=_ => Lwt.return(UniversalRouterDream.Redirect({location: "/ok", permanent: false})),
+    ~render=(~context as _, ~serverState as _, ()) => React.null,
+    (),
+  );
+  let bindings = [
+    (change, request => Dream.respond(Dream.param(request, "store") ++ Dream.param(request, "id"))),
+    (events, _ => Dream.respond("upgraded")),
+    (files, _ => Dream.respond("asset")),
+  ];
+  rejects(() => UniversalRouterDream.routes(~app, bindings));
+  let routes = UniversalRouterDream.routes(~app, ~middleware, bindings);
+  let run = (~headers=[], routes, verb, target) => {
+    log := "";
+    Dream.router(routes, Dream.request(~method_=verb, ~target, ~headers, "")) |> Lwt_main.run;
+  };
+  let status = response => Dream.status_to_int(Dream.status(response));
+  let body = response => Dream.body(response) |> Lwt_main.run;
+  assert(status(run(routes, `GET, "/shop")) == 303);
+  assert(log^ == "A");
+  assert(body(run(routes, `PATCH, "/shop/demo/items/42")) == "demo42");
+  assert(log^ == "AB");
+  assert(status(run(routes, `GET, "/shop/demo/events")) == 426);
+  assert(body(run(~headers=[("Upgrade", "WebSocket")], routes, `GET, "/shop/demo/events")) == "upgraded");
+  assert(body(run(routes, `GET, "/shop/demo/assets/img/card.svg")) == "asset");
+  assert(status(run(routes, `POST, "/shop/frame")) == 404);
+  assert(status(run(routes, `DELETE, "/shop/reset")) == 404);
+  let privateRoutes = UniversalRouterDream.endpointRoutes(~router, ~visibility=Internal,
+    ~middleware, [(hidden, _ => Dream.respond("frame"))]);
+  assert(body(run(privateRoutes, `POST, "/shop/frame")) == "frame");
+  assert(log^ == "A");
+  let methods = [put("/x"), delete("/x"), head("/x")];
+  let byMethod: t(unit) = create(List.map(e => resource(e), methods));
+  let dispatch = UniversalRouterDream.endpointRoutes(~router=byMethod,
+    List.map(e => (e, _ => Dream.empty(`No_Content)), methods));
+  List.iter(verb => assert(status(run(dispatch, verb, "/x")) == 204), [`PUT, `DELETE, `HEAD]);
+  rejects(() => create([resource(get("/:x")), resource(get("/fixed"))]));
+  rejects(() => create([resource(get("/:x/edit")), resource(get("/new/:id"))]));
+  rejects(() => create([resource(get("/x")), resource(websocket("/x"))]));
+  rejects(() => create([index(~page=(module Example), ()), resource(get("/"))]));
+  rejects(() => create([group(~path=":id", [resource(get("/:id"))], ())]));
+  rejects(() => staticFiles("/assets/**/x"));
+  ignore(create([resource(get("/fixed")), resource(get("/:id"))]));
+};

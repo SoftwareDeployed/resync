@@ -446,7 +446,7 @@ module StoreDef = Store.Frp.Synced.Streaming.Build({
       ~transport={
         subscriptionOfState: (state: state): option(subscription) =>
           switch (state.current_thread_id) {
-          | Some(id) => Some(RealtimeSubscription.thread(id))
+          | Some(id) => Some(RealtimeSubscription.thread(state.visitor_scope ++ id))
           | None => None
           },
         encodeSubscription: RealtimeSubscription.encode,
@@ -465,6 +465,7 @@ module StoreDef = Store.Frp.Synced.Streaming.Build({
       {
         storeName: "llm-chat",
         emptyState: {
+          visitor_scope: "",
           threads: [||],
           current_thread_id: None,
           messages: [||],
@@ -583,8 +584,8 @@ module StoreDef = Store.Frp.Synced.Streaming.Build({
         scopeKeyOfState:
           (state: state) =>
             switch (state.current_thread_id) {
-            | Some(id) => id
-            | None => "default"
+            | Some(id) => state.visitor_scope ++ id
+            | None => state.visitor_scope ++ "default"
             },
         timestampOfState: (state: state) => state.updated_at,
         setTimestamp: (~state: state, ~timestamp: float) => {
