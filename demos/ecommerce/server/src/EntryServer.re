@@ -50,8 +50,8 @@ let getServerState = (context: UniversalRouterDream.serverContext(Store.t)) => {
         Array.of_list(inventoryRows),
       );
     let* order =
-      switch (String.length(context.pathname) >= 7
-             && String.sub(context.pathname, 0, 7) == "/order/") {
+      switch (List.exists((route: UniversalRouter.routeConfig(Store.t)) =>
+        route.id == Some("order"), context.matchResult.routes)) {
       | true =>
         switch (UniversalRouter.Params.find("id", params)) {
         | Some(orderId) when StoreChannel.isValidUuid(orderId) =>

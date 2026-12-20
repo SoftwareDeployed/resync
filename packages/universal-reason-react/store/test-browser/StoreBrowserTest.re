@@ -119,7 +119,7 @@ let testCrossTabBroadcast = (~browser) => {
                  |> then_(_ => pageA->Playwright.click(".todo-button"))
                  /* Wait for optimistic render on page A */
                  |> then_(_ => pageA->Playwright.waitForSelector("text=BroadcastChannel sync todo"))
-                 /* Wait for IDB persistence so broadcast fires */
+                 /* Check durability independently of delivery to the peer. */
                  |> then_(_ => BrowserTestUtils.waitForIDBContent(pageA, ~dbName="todo.simple", ~expectedText="BroadcastChannel sync todo"))
                  /* Page B should receive the broadcast WITHOUT reload */
                  |> then_(_ => pageB->Playwright.waitForSelector("text=BroadcastChannel sync todo"))
@@ -127,6 +127,18 @@ let testCrossTabBroadcast = (~browser) => {
                  |> then_(text =>
                       BrowserTestUtils.assertContains(~label="Cross-tab: page B received broadcast", ~expected="BroadcastChannel sync todo", text)
                       |> then_(_ => BrowserTestUtils.assertContains(~label="Cross-tab: page B stats correct", ~expected="0 of 4 completed", text))
+                    )
+                 /* Receiving a peer update must not suppress the next local edit. */
+                 |> then_(_ => pageB->Playwright.fill(".todo-input", "Reply from tab B"))
+                 |> then_(_ => pageB->Playwright.click(".todo-button"))
+                 |> then_(_ => pageA->Playwright.waitForSelector("text=Reply from tab B"))
+                 |> then_(_ => BrowserTestUtils.bodyText(pageA))
+                 |> then_(text =>
+                      BrowserTestUtils.assertContains(
+                        ~label="Cross-tab: recipient publishes its next edit",
+                        ~expected="0 of 5 completed",
+                        text,
+                      )
                     )
                  |> then_(_ => context->Playwright.closeContext)
                )
@@ -213,6 +225,15 @@ let testUseMutationResultBrowserState = (~browser) => {
        page
        ->Playwright.goto(url)
        |> then_(_ => page->Playwright.waitForSelector("#mutation-hook-app"))
+       |> then_(_ =>
+            waitForExactText(
+              ~page,
+              ~selector="#snapshot-order",
+              ~expected="newer",
+              ~label="IndexedDB ignores older confirmed snapshots",
+              ~attemptsLeft=25,
+            )
+          )
        |> then_(_ => page->Playwright.click("#mutation-rerender"))
        |> then_(_ =>
             waitForExactText(
@@ -791,6 +812,142 @@ let testWhenIdleWaitsForPendingActionSettlement = () => {
      );
 };
 
+/* Exercise the actual synced runtime without a socket. No IndexedDB exists
+   in the test runner, so writes reject, including the terminal ledger write. */
+module AckProbe = StoreOffline.Synced.Make({
+  type state = string;
+  type action = string;
+  type store = string;
+  type subscription = string;
+  type patch = unit;
+  type stream_event = unit;
+  type streaming_state = unit;
+
+  let storeName = "ack-probe";
+  let stateElementId = "ack-probe";
+  let emptyState = "initial";
+  let reduce = (~state, ~action as _) => state;
+  let makeStore = (~state, ~derive as _=?, ()) => state;
+  let scopeKeyOfState = state => state;
+  let timestampOfState = _ => 0.;
+  let setTimestamp = (~state, ~timestamp as _) => state;
+  let state_of_json = Melange_json.Primitives.string_of_json;
+  let state_to_json = Melange_json.Primitives.string_to_json;
+  let action_of_json = Melange_json.Primitives.string_of_json;
+  let action_to_json = Melange_json.Primitives.string_to_json;
+  let subscriptionOfState = _ => None;
+  let encodeSubscription = channel => channel;
+  let eventUrl = "/events";
+  let baseUrl = "";
+  let decodePatch = _ => None;
+  let updateOfPatch = (_, state) => state;
+  let streams = None;
+  let emptyStreamingState = ();
+  let onActionError = _ => ();
+  let onActionAck = None;
+  let onCustom = None;
+  let onMedia = None;
+  let onError = None;
+  let onOpen = None;
+  let onMultiplexedHandle = None;
+  let validate = None;
+  let queries = None;
+  let cache = `IndexedDB;
+});
+
+let testAckSettlement = () => {
+  let state = ref("initial");
+  AckProbe.sourceRef := Some({
+    get: () => state.contents,
+    set: next => state := next,
+    update: f => state := f(state.contents),
+    revision: () => 0,
+  });
+  let dispatch = () => AckProbe.dispatchForMutation("change");
+  let ack = status => {
+    let id = AckProbe.lifecycle.pendingActionIdsRef.contents[0];
+    AckProbe.handleAck(~shouldApplySideEffects=() => false, id, status, Some("denied"));
+  };
+  let first = dispatch();
+  ack("ok");
+  first
+  |> then_(() => {
+       let second = dispatch();
+       ack("error");
+       second |> then_(() => resolve(false)) |> catch(_ => resolve(true));
+     })
+  |> then_(rejected => {
+       let third = dispatch();
+       AckProbe.detachOtherScopes("another");
+       third |> then_(() => resolve(false)) |> catch(_ => resolve(rejected));
+     })
+  |> then_(settled =>
+       BrowserTestUtils.assertTrue(
+         ~label="Synced mutations settle independently of storage and scope callbacks",
+         settled && Hashtbl.length(AckProbe.mutationWaiters) == 0
+         && StoreRuntimeLifecycle.status(AckProbe.lifecycle).pendingActions == 0,
+         ~details="failed to settle or clean up mutation promises",
+       )
+     );
+};
+
+let testBootFailure = () => {
+  let lifecycle = StoreRuntimeLifecycle.make(~storeName="boot-errors", ());
+  let observesFailure = promise =>
+    promise
+    |> then_(_ => resolve(false))
+    |> catch(error =>
+         resolve(
+           switch (Js.Exn.anyToExnInternal(error)) {
+           | Failure(message) => message == "boot failed"
+           | _ => false
+           },
+         )
+       );
+  let early = observesFailure(StoreRuntimeLifecycle.whenReady(lifecycle));
+  StoreRuntimeLifecycle.trackBoot(lifecycle, reject(Failure("boot failed")))
+  |> observesFailure
+  |> then_(boot => early |> then_(before => resolve(boot && before)))
+  |> then_(both =>
+       observesFailure(StoreRuntimeLifecycle.whenIdle(lifecycle))
+       |> then_(after =>
+            BrowserTestUtils.assertTrue(
+              ~label="Boot failure reaches early and late waiters",
+              both && after && !StoreRuntimeLifecycle.status(lifecycle).ready
+              && Array.length(lifecycle.statusListenersRef.contents) == 0,
+              ~details="boot failure was lost or left a subscription",
+            )
+          )
+     );
+};
+
+let testPersistenceFailure = () => {
+  let lifecycle = StoreRuntimeLifecycle.make(~storeName="persistence-errors", ());
+  let failed = StoreRuntimeLifecycle.trackPersistenceOp(lifecycle, () =>
+    raise(Failure("quota exceeded"))
+  );
+  failed
+  |> then_(_ => resolve(false))
+  |> catch(error =>
+       resolve(
+         switch (Js.Exn.anyToExnInternal(error)) {
+         | Failure(message) => message == "quota exceeded"
+         | _ => false
+         },
+       )
+     )
+  |> then_(preserved =>
+       StoreRuntimeLifecycle.trackPersistenceOp(lifecycle, () => resolve(preserved))
+     )
+  |> then_(preserved =>
+       BrowserTestUtils.assertTrue(
+         ~label="Persistence errors preserve their cause and release the queue",
+         preserved && StoreRuntimeLifecycle.status(lifecycle).pendingPersistence == 0,
+         ~details="lost the original failure or stalled the queue",
+       )
+     );
+};
+
 let testPersistenceOpsRunInOrder = () => {
   let lifecycle = StoreRuntimeLifecycle.make(~storeName="browser-persistence", ());
   let _ = StoreRuntimeLifecycle.trackBoot(lifecycle, resolve());
@@ -928,6 +1085,9 @@ let run = () => {
   |> then_(_ => testHydratedProvidersPreserveOuterToInnerOrder())
   |> then_(_ => testWhenIdleWaitsForPendingActionSettlement())
   |> then_(_ => testPersistenceOpsRunInOrder())
+  |> then_(_ => testPersistenceFailure())
+  |> then_(_ => testAckSettlement())
+  |> then_(_ => testBootFailure())
   |> then_(_ => testPrunableAckedActionIdsHandleMalformedUuid())
   |> then_(_ => testPrunableAckedActionIdsHandleCurrentUuidTimestamp())
   |> then_(_ => StoreTestServer.start())

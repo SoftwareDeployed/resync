@@ -263,7 +263,34 @@ module type NOT_FOUND = {
   let make: (~pathname: string, unit) => React.element;
 };
 
+type visibility = Public | Internal | TestOnly;
+
+module Endpoint = {
+  type verb = Get | Post | Put | Patch | Delete | Head;
+  type kind = Http | WebSocket | Static;
+  type t = {verb, kind, path: string};
+  let methodName = endpoint => switch (endpoint.verb) {
+  | Get => "GET"
+  | Post => "POST"
+  | Put => "PUT"
+  | Patch => "PATCH"
+  | Delete => "DELETE"
+  | Head => "HEAD"
+  };
+};
+
+/* Shared metadata only. Dream handlers and middleware stay native. */
+type registration = {
+  target: option(Endpoint.t),
+  pattern: string,
+  guards: list(string),
+  exposure: visibility,
+};
+
 type routeConfig('state) = {
+  endpoint: option(Endpoint.t),
+  middleware: list(string),
+  visibility,
   id: option(string),
   path: string,
   layout: option(module LAYOUT),
@@ -278,6 +305,7 @@ type routeConfig('state) = {
 };
 
 type t('state) = {
+  registrations: list(registration),
   document: documentConfig,
   notFound: option(module NOT_FOUND),
   routes: list(routeConfig('state)),
@@ -314,26 +342,29 @@ type contextValueWithState('state) = {
   matchResult: option(matchResult('state)),
 };
 
-type contextValue = {
-  router: t(unit),
-  basePath: string,
-  pathname: string,
-  search: string,
-  searchParams: SearchParams.t,
-  params: Params.t,
-  matchResult: option(matchResult(unit)),
-};
+type contextValue = contextValueWithState(unit);
 
 let context: React.Context.t(option(contextValue)) = React.createContext(None);
 let provider = React.Context.provider(context);
 
-let castToUnitRouter = (router: t('state)) => (Obj.magic(router): t(unit));
+/* Navigation only needs the state-independent fields. Never expose
+   application resolvers as callbacks accepting unit. */
+let rec navigationRoute = (route: routeConfig('state)): routeConfig(unit) => {
+  ...route,
+  resolveTitleWithState: None,
+  resolveHeadTagsWithState: None,
+  children: List.map(navigationRoute, route.children),
+};
 
-let castToUnitMatchResult = (matchResult: option(matchResult('state))) =>
-  switch (matchResult) {
-  | None => None
-  | Some(result) => Some(Obj.magic(result): matchResult(unit))
-  };
+let navigationRouter = (router: t('state)): t(unit) => {
+  ...router,
+  routes: List.map(navigationRoute, router.routes),
+};
+
+let navigationMatch = (result: matchResult('state)): matchResult(unit) => {
+  ...result,
+  routes: List.map(navigationRoute, result.routes),
+};
 
 let hydrationScriptId = "universal-router-state";
 
@@ -465,6 +496,8 @@ let propertyTag = (~property, ~content, ()) => PropertyTag(property, content);
 let linkTag = (~rel, ~href, ()) => LinkTag(rel, href);
 
 let route = (
+  ~middleware=[],
+  ~visibility=Public,
   ~id: option(string)=?,
   ~path,
   ~layout=?,
@@ -478,6 +511,9 @@ let route = (
   children,
   (),
 ) => {
+  endpoint: None,
+  middleware,
+  visibility,
   id,
   path: normalizeRoutePath(path),
   layout,
@@ -492,6 +528,8 @@ let route = (
 };
 
 let group = (
+  ~middleware=[],
+  ~visibility=Public,
   ~id: option(string)=?,
   ~path="",
   ~layout=?,
@@ -505,6 +543,8 @@ let group = (
   (),
 ) =>
   route(
+    ~middleware,
+    ~visibility,
     ~id?,
     ~path,
     ~layout?,
@@ -519,6 +559,8 @@ let group = (
   );
 
 let index = (
+  ~middleware=[],
+  ~visibility=Public,
   ~id: option(string)=?,
   ~layout=?,
   ~page,
@@ -531,6 +573,8 @@ let index = (
   (),
 ) =>
   route(
+    ~middleware,
+    ~visibility,
     ~id?,
     ~path="",
     ~layout?,
@@ -545,10 +589,151 @@ let index = (
     (),
   );
 
-let create = (~document: documentConfig=document(), ~notFound=?, routes) => {
-  document,
-  notFound,
-  routes,
+let parameter = segment => String.starts_with(segment, ~prefix=":");
+
+let validSegment = value =>
+  String.exists(char => char != '.', value)
+  && String.for_all(SearchParams.isUnreserved, value);
+
+let validatePattern = (~staticFiles=false, path) => {
+  let segments = routeSegments(path);
+  let names = ref([]);
+  let rec check = parts => switch (parts) {
+  | [] => ()
+  | ["**"] when staticFiles => ()
+  | [segment, ...rest] =>
+    if (parameter(segment)) {
+      let name = String.sub(segment, 1, String.length(segment) - 1);
+      if (!validSegment(name) || List.mem(name, names^)) {invalid_arg(path);};
+      names := [name, ...names^];
+    } else if (!validSegment(segment)) {invalid_arg(path);};
+    check(rest);
+  };
+  if (pathOfSegments(segments) != path) {invalid_arg(path);};
+  check(segments);
+};
+
+let endpoint = (~kind=Endpoint.Http, verb, path): Endpoint.t => {
+  validatePattern(~staticFiles=kind == Endpoint.Static, path);
+  if (kind != Endpoint.Http && verb != Endpoint.Get) {invalid_arg(path);};
+  {verb, path, kind};
+};
+
+let get = path => endpoint(Endpoint.Get, path);
+let post = path => endpoint(Endpoint.Post, path);
+let put = path => endpoint(Endpoint.Put, path);
+let patch = path => endpoint(Endpoint.Patch, path);
+let delete = path => endpoint(Endpoint.Delete, path);
+let head = path => endpoint(Endpoint.Head, path);
+let websocket = path => endpoint(~kind=Endpoint.WebSocket, Endpoint.Get, path);
+let staticFiles = path => endpoint(~kind=Endpoint.Static, Endpoint.Get, path);
+
+let resource = (~middleware=[], ~visibility=Public, endpoint: Endpoint.t) => {
+  ...route(~middleware, ~visibility, ~path=endpoint.path, [], ()),
+  endpoint: Some(endpoint),
+};
+
+/* A factory keeps reusable fragments polymorphic in the page store type.
+   Mounts use normal groups, including their visibility and guard inheritance. */
+type fragment('state) = Fragment(unit => list(routeConfig('state)));
+let fragment = build => Fragment(build);
+let mount = (~path="", ~middleware=[], ~visibility=Public, Fragment(build)) => {
+  if (path != "") {validatePattern(normalizeRoutePath(path));};
+  group(~path, ~middleware, ~visibility, build(), ());
+};
+
+module Health = {
+  let ready = get("/readyz");
+  let routes = () => fragment(() => [resource(ready)]);
+};
+
+module Assets = {
+  let files = staticFiles("/static/**");
+  let script = staticFiles("/app.js");
+  let style = staticFiles("/style.css");
+  let favicon = get("/favicon.ico");
+  let routes = () => fragment(() =>
+    [resource(files), resource(script), resource(style), resource(favicon)]
+  );
+};
+
+module Realtime = {
+  let events = websocket("/_events");
+  let frame = post("/api/resync/frame");
+  let routes = (~edge=false, ()) => fragment(() =>
+    edge
+      ? [resource(events), resource(~visibility=Internal, frame)]
+      : [resource(events)]
+  );
+};
+
+let restrict = (parent, child) => switch (parent, child) {
+| (TestOnly, _) | (_, TestOnly) => TestOnly
+| (Internal, _) | (_, Internal) => Internal
+| _ => Public
+};
+
+/* An earlier route may specialize a later one, never shadow it or
+   intersect it at a crossing such as /:x/edit and /new/:y. */
+let conflicts = (earlier, later) => {
+  let rec loop = (a, b, moreSpecific, lessSpecific) => switch (a, b) {
+  /* A fixed static namespace reserves /static before /:id.
+     Don't permit an unqualified wildcard to swallow the remaining routes. */
+  | (["**"], []) => !moreSpecific || lessSpecific
+  | (["**"], _) => true
+  | (_, ["**"]) => lessSpecific
+  | ([], []) => !moreSpecific || lessSpecific
+  | ([x, ...xs], [y, ...ys]) =>
+    if (x == y || (parameter(x) && parameter(y))) {
+      loop(xs, ys, moreSpecific, lessSpecific);
+    } else if (parameter(x)) {
+      loop(xs, ys, moreSpecific, true);
+    } else if (parameter(y)) {
+      loop(xs, ys, true, lessSpecific);
+    } else {false;}
+  | _ => false
+  };
+  loop(routeSegments(earlier), routeSegments(later), false, false);
+};
+
+let create = (~document: documentConfig=document(), ~notFound=?, ~endpoints=[], routes) => {
+  let entries = ref([]);
+  let verb = r => switch (r.target) {
+  | Some(e) => e.verb
+  | None => Endpoint.Get
+  };
+  let rec project = (prefix, inherited, parent, nodes) =>
+    nodes |> List.filter_map((node: routeConfig('state)) => {
+      let segments = List.append(prefix, routeSegments(node.path));
+      let pattern = pathOfSegments(segments);
+      let guards = List.append(inherited, node.middleware);
+      let exposure = restrict(parent, node.visibility);
+      let target = node.endpoint;
+      if (target != None || node.page != None) {
+        let staticFiles = switch (target) {
+        | Some(e) => e.kind == Endpoint.Static
+        | None => false
+        };
+        validatePattern(~staticFiles, pattern);
+        let entry = {target, pattern, guards, exposure};
+        entries^ |> List.iter(previous => {
+          if (verb(previous) == verb(entry) && conflicts(previous.pattern, pattern)) {
+            invalid_arg("Conflicting routes: " ++ previous.pattern ++ " and " ++ pattern);
+          };
+        });
+        entries := [entry, ...entries^];
+      };
+      let children = project(segments, guards, exposure, node.children);
+      if (target != None || exposure != Public ||
+          (node.page == None && children == [])) {
+        None;
+      } else {
+        Some({...node, children});
+      };
+    });
+  let nodes = List.append(List.map(e => resource(e), endpoints), routes);
+  let routes = project([], [], Public, nodes);
+  {document, notFound, routes, registrations: List.rev(entries^)};
 };
 
 let serializeHydrationState = (state: hydrationState) =>
@@ -712,25 +897,7 @@ let mergeHeadTags = (existingHeadTags, nextHeadTags) =>
        List.append(remaining, [headTag]);
      }, existingHeadTags);
 
-let matchPattern = (patternSegments, pathSegments) => {
-  let rec loop = (patternSegments, pathSegments, params) =>
-    switch (patternSegments, pathSegments) {
-    | ([], remainingSegments) => Some((remainingSegments, List.rev(params)))
-    | ([patternSegment, ...remainingPattern], [pathSegment, ...remainingPath]) =>
-      if (String.starts_with(patternSegment, ~prefix=":")) {
-        let key =
-          patternSegment->String.sub(1, String.length(patternSegment) - 1);
-        loop(remainingPattern, remainingPath, [(key, pathSegment), ...params]);
-      } else if (patternSegment == pathSegment) {
-        loop(remainingPattern, remainingPath, params);
-      } else {
-        None;
-      }
-    | _ => None
-    };
-
-  loop(patternSegments, pathSegments, []);
-};
+let matchPattern = RoutePattern.matchPattern;
 
 let matchPath = (~router: t('state), ~pathname, ~searchParams=SearchParams.empty, ()) => {
   let pathSegments = pathname |> normalizePath |> segmentsOfPath;
@@ -784,7 +951,24 @@ let matchPath = (~router: t('state), ~pathname, ~searchParams=SearchParams.empty
     }
   };
 
-  matchRoutes(router.routes, pathSegments, Params.empty, []);
+  /* Don't navigate a dynamic page over a more specific server resource. */
+  let matches = r =>
+    r.exposure == Public &&
+    (switch (r.target) {
+     | Some(e) => e.verb == Endpoint.Get
+     | None => true
+     }) &&
+    (switch (List.rev(routeSegments(r.pattern))) {
+     | ["**", ...prefix] => matchPattern(List.rev(prefix), pathSegments) != None
+     | _ => switch (matchPattern(routeSegments(r.pattern), pathSegments)) {
+       | Some(([], _)) => true
+       | _ => false
+       }
+     });
+  switch (List.find_opt(matches, router.registrations)) {
+  | Some({target: None, _}) => matchRoutes(router.routes, pathSegments, Params.empty, [])
+  | _ => None
+  };
 };
 
 let matchMountedPath = (
@@ -829,6 +1013,31 @@ let buildPath = (~patternSegments, ~params=Params.empty, ~searchParams=SearchPar
   let path = pathOfSegments(segments);
   let queryString = SearchParams.toString(searchParams);
   queryString == "" ? path : path ++ "?" ++ queryString;
+};
+
+/* Endpoint parameters are opaque unreserved segments (UUIDs, tokens,
+   slugs). Never let a parameter introduce a path, query or fragment. */
+let endpointPath = (endpoint: Endpoint.t, ~router=?, ~params=Params.empty, ()) => {
+  let path = switch (router) {
+  | None => endpoint.path
+  | Some(router) =>
+    switch (List.filter(r => r.target == Some(endpoint), router.registrations)) {
+    | [r] => r.pattern
+    | [] => invalid_arg("Unknown endpoint: " ++ endpoint.path)
+    | _ => invalid_arg("Ambiguous endpoint mount: " ++ endpoint.path)
+    }
+  };
+  let patternSegments = routeSegments(path);
+  patternSegments |> List.iter(segment => {
+    if (String.starts_with(segment, ~prefix=":")) {
+      let key = String.sub(segment, 1, String.length(segment) - 1);
+      switch (Params.find(key, params)) {
+      | Some(value) when validSegment(value) => ()
+      | _ => invalid_arg("Invalid or missing route parameter: " ++ key)
+      };
+    };
+  });
+  buildPath(~patternSegments, ~params, ()) |> publicPath;
 };
 
 let routeHref = (
@@ -1238,6 +1447,31 @@ let useIsActiveHref = (~href, ~exact=false, ()) => {
   };
 };
 
+let navClassName = (className, activeClassName, isActive) =>
+  switch (className, activeClassName, isActive) {
+  | (Some(base), Some(active), true) => Some(joinClassNames([base, active]))
+  | (None, active, true) => active
+  | _ => className
+  };
+
+let renderLink = (~href, ~replace, ~elementId, ~className, ~children) =>
+  switch%platform () {
+  | Melange =>
+    let handleClick = event => {
+      let open React.Event.Mouse;
+      if (
+        button(event) == 0 && !defaultPrevented(event)
+        && !ctrlKey(event) && !metaKey(event) && !altKey(event) && !shiftKey(event)
+        && href != "" && !isExternalHref(href)
+      ) {
+        preventDefault(event);
+        navigateHref(~replace, href);
+      };
+    };
+    <a id=?elementId className=?className href onClick=handleClick> children </a>;
+  | Native => <a id=?elementId className=?className href> children </a>
+  };
+
 module Link = {
   [@react.component]
   let make = (
@@ -1249,21 +1483,7 @@ module Link = {
   ) => {
     let routerState = useRouterState();
     let hrefValue = resolveHref(~basePath=routerState.basePath, href);
-
-    switch%platform () {
-    | Melange => {
-        let router = useRouter();
-        let handleClick = event => {
-          event->React.Event.toSyntheticEvent->React.Event.Synthetic.preventDefault;
-          replace ? router.replace(href) : router.push(href);
-        };
-        <a id=?elementId className=?className href=hrefValue onClick=handleClick>
-          children
-        </a>;
-      }
-    | Native =>
-      <a id=?elementId className=?className href=hrefValue> children </a>
-    };
+    renderLink(~href=hrefValue, ~replace, ~elementId, ~className, ~children);
   };
 };
 
@@ -1279,14 +1499,7 @@ module NavLink = {
     ~children,
   ) => {
     let isActive = useIsActiveHref(~href, ~exact, ());
-    let mergedClassName =
-      switch (className, activeClassName, isActive) {
-      | (Some(baseClassName), Some(activeClassName), true) =>
-        Some(joinClassNames([baseClassName, activeClassName]))
-      | (Some(baseClassName), _, _) => Some(baseClassName)
-      | (None, Some(activeClassName), true) => Some(activeClassName)
-      | _ => None
-      };
+    let mergedClassName = navClassName(className, activeClassName, isActive);
 
     <Link
       href
@@ -1311,23 +1524,7 @@ module RouteLink = {
   ) => {
     let hrefValue =
       useRouteHref(~id, ~params, ~searchParams, ()) |> Option.value(~default="#");
-
-    switch%platform () {
-    | Melange => {
-        let router = useRouter();
-        let handleClick = event => {
-          event->React.Event.toSyntheticEvent->React.Event.Synthetic.preventDefault;
-          replace
-            ? router.replaceRoute(~id, ~params, ~searchParams, ())
-            : router.pushRoute(~id, ~params, ~searchParams, ());
-        };
-        <a id=?elementId className=?className href=hrefValue onClick=handleClick>
-          children
-        </a>;
-      }
-    | Native =>
-      <a id=?elementId className=?className href=hrefValue> children </a>
-    };
+    renderLink(~href=hrefValue, ~replace, ~elementId, ~className, ~children);
   };
 };
 
@@ -1345,14 +1542,7 @@ module RouteNavLink = {
     ~children,
   ) => {
     let isActive = useIsActiveRoute(~id, ~exact, ());
-    let mergedClassName =
-      switch (className, activeClassName, isActive) {
-      | (Some(baseClassName), Some(activeClassName), true) =>
-        Some(joinClassNames([baseClassName, activeClassName]))
-      | (Some(baseClassName), _, _) => Some(baseClassName)
-      | (None, Some(activeClassName), true) => Some(activeClassName)
-      | _ => None
-      };
+    let mergedClassName = navClassName(className, activeClassName, isActive);
 
     <RouteLink
       id
@@ -1451,7 +1641,7 @@ let make = (
 
   let routerState =
     Some({
-      router: castToUnitRouter(router),
+      router: React.useMemo1(() => navigationRouter(router), [|router|]),
       basePath: effectiveBasePath,
       pathname: currentPathname,
       search,
@@ -1461,7 +1651,7 @@ let make = (
         | Some(result) => result.params
         | None => Params.empty
         },
-      matchResult: castToUnitMatchResult(matchResult),
+      matchResult: Option.map(navigationMatch, matchResult),
     });
 
   switch%platform () {

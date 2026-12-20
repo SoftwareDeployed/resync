@@ -5,12 +5,12 @@ let make = () => {
 
   let createRoom = () => {
     let newRoomId = UUID.make();
-    router.push("/room/" ++ newRoomId);
+    router.push(RouteHandles.Room.path(~roomId=newRoomId, ()));
   };
 
   let joinRoom = () => {
-    if (roomId != "") {
-      router.push("/room/" ++ roomId);
+    if (UniversalRouter.validSegment(roomId)) {
+      router.push(RouteHandles.Room.path(~roomId, ()));
     };
   };
 
@@ -55,7 +55,7 @@ let make = () => {
           <button
             id="join-room-button"
             onClick={_ => joinRoom()}
-            disabled={roomId == ""}
+            disabled={!UniversalRouter.validSegment(roomId)}
             className="bg-green-600 hover:bg-green-700 disabled:bg-gray-600 disabled:cursor-not-allowed text-white font-semibold py-3 px-4 rounded-lg transition duration-200">
             <Lucide.IconLogIn size=20 />
           </button>

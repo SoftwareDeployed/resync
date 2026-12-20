@@ -5,7 +5,8 @@ type t = {
   port : int;
   cloudflare : bool;
   adapter : Adapter.packed option;
-  middleware : Dream.route option;
+  middleware : Dream.route list;
+  mounted_health : bool;
   extra_routes : Dream.route list;
   pre_start : (unit -> unit) list;
 }
@@ -53,7 +54,8 @@ let make
     port;
     cloudflare = Cloudflare_compat.parse (Sys.getenv_opt "RESYNC_CLOUDFLARE");
     adapter = None;
-    middleware = None;
+    middleware = [];
+    mounted_health = false;
     extra_routes = [];
     pre_start = [];
   }
@@ -64,6 +66,9 @@ let db_uri t = t.db_uri
 
 let with_packed_adapter adapter t = { t with adapter = Some adapter }
 
+
+let realtime_binding middleware =
+  UniversalRouter.Realtime.events, Middleware.websocket middleware
 
 let with_middleware
     ~resolve_subscription
@@ -87,18 +92,39 @@ let with_middleware
       let extra_routes =
         Cloudflare_compat.addFrameRoute ~enabled:t.cloudflare ~token:edge_token middleware t.extra_routes
       in
-      { t with extra_routes; middleware = Some (Middleware.route "_events" middleware) }
+      let router = UniversalRouter.(create [mount (Realtime.routes ())]) in
+      let routes = UniversalRouterDream.endpointRoutes ~router [realtime_binding middleware] in
+      { t with extra_routes; middleware = routes }
 
 
 let with_routes routes t = { t with extra_routes = t.extra_routes @ routes }
 
 (* Shared routes every demo UI needs: static assets under doc_root, the
    esbuild bundle pair, and a favicon. *)
+let asset_bindings ~doc_root =
+  let open UniversalRouter.Assets in
+  [ files, Dream.static doc_root
+  ; script, (fun req -> Dream.from_filesystem doc_root "Index.re.js" req)
+  ; style, (fun req -> Dream.from_filesystem doc_root "Index.re.css" req)
+  ; favicon, (fun _ -> Dream.respond ~status:`No_Content "") ]
+
 let ui_routes ~doc_root =
-  [ Dream.get "/static/**" (Dream.static doc_root)
-  ; Dream.get "/app.js" (fun req -> Dream.from_filesystem doc_root "Index.re.js" req)
-  ; Dream.get "/style.css" (fun req -> Dream.from_filesystem doc_root "Index.re.css" req)
-  ; Dream.get "/favicon.ico" (fun _ -> Dream.respond ~status:`No_Content "") ]
+  let router = UniversalRouter.(create [mount (Assets.routes ())]) in
+  UniversalRouterDream.endpointRoutes ~router (asset_bindings ~doc_root)
+
+let ready _ =
+  Dream.respond ~status:`OK ~headers:[("Access-Control-Allow-Origin", "*")] "ok"
+
+let health_binding = UniversalRouter.Health.ready, ready
+
+let with_providers ~router ?page ?(middleware = []) bindings t =
+  let routes = match page with
+    | None -> UniversalRouterDream.endpointRoutes ~router ~middleware bindings
+    | Some page -> UniversalRouterDream.mount ~router ~page ~middleware bindings
+  in
+  let mounted_health = List.mem_assoc UniversalRouter.Health.ready bindings in
+  { t with extra_routes = t.extra_routes @ routes;
+           mounted_health = t.mounted_health || mounted_health }
 
 let with_pre_start f t = { t with pre_start = f :: t.pre_start }
 
@@ -111,14 +137,12 @@ let run t =
             Printf.eprintf "Failed to connect notification listener: %s\n%!" msg)
    | None -> ());
   List.iter (fun f -> f ()) (List.rev t.pre_start);
-  (* /readyz may be probed cross-origin by widgets embedding this server's
-     realtime endpoint from another app, so allow any origin. *)
-  let ready _ =
-    Dream.respond ~status:`OK ~headers:[("Access-Control-Allow-Origin", "*")] "ok"
+  (* Compatibility for apps not yet mounting Health explicitly. *)
+  let health = if t.mounted_health then [] else
+    let router = UniversalRouter.(create [mount (Health.routes ())]) in
+    UniversalRouterDream.endpointRoutes ~router [health_binding]
   in
-  let readyz_route = Dream.get "/readyz" ready in
-  let middleware_routes = match t.middleware with Some m -> [ m ] | None -> [] in
-  let all_routes = middleware_routes @ [ readyz_route ] @ t.extra_routes in
+  let all_routes = t.middleware @ health @ t.extra_routes in
   let app = Cloudflare_compat.wrap ~enabled:t.cloudflare ~ready (Dream.router all_routes) in
   let with_pool =
     match t.db_uri with
