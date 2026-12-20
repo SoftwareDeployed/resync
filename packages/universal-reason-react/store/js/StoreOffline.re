@@ -741,9 +741,23 @@ module Synced = {
     let cache: [ | `IndexedDB | `None ];
   };
 
-  module Make = (Schema: Schema) => {
-    /* Subscribe and read the cache concurrently. Each source updates the
-       confirmed base, then replays pending actions for that scope. */
+  /* One policy selects all the safety properties together. NoCache alone
+     still permits optimistic replay, retries, and cross-tab propagation. */
+  type policy('state) =
+    | OfflineFirst
+    | PrivateOnline({onConfirmed: 'state => unit, onDisconnect: int => unit});
+
+  module type PolicySchema = {
+    include Schema;
+    let policy: policy(state);
+  };
+
+  module MakeWithPolicy = (Schema: PolicySchema) => {
+    module Mux = RealtimeClientMultiplexed.Multiplexed;
+    let privateOnline = switch (Schema.policy) {
+    | OfflineFirst => false
+    | PrivateOnline(_) => true
+    };
 
     type state = Schema.state;
     type action = Schema.action;
@@ -761,7 +775,7 @@ module Synced = {
     module NoOpCache = StoreCache.NoCache(Schema);
     module Cache =
       (val (
-        switch (Schema.cache) {
+        switch (privateOnline ? `None : Schema.cache) {
         | `IndexedDB =>
           (
             module IDBCache:
@@ -840,7 +854,7 @@ module Synced = {
     let streaming = streamingRef.contents;
 
     let serializeState = (state: state) =>
-      StoreJson.stringify(Schema.state_to_json, state);
+      privateOnline ? "null" : StoreJson.stringify(Schema.state_to_json, state);
 
     let serializeSnapshot = serializeState;
 
@@ -893,6 +907,59 @@ module Synced = {
 
     /* Emit through the controller for stable snapshot and queued dispatch */
     let emitEvent = (event: store_event) => Controller.emit(event);
+
+    /* Command IDs live only until a reply or disconnect. In particular,
+       do not put the action (which may contain a credential) in a ledger. */
+    let commandSequence = ref(0);
+    let commandChannel = ref(None: option(string));
+    let commands: Hashtbl.t(string, action) = Hashtbl.create(4);
+
+    let settleCommand = (id, outcome) =>
+      switch (Hashtbl.find_opt(commands, id)) {
+      | None => None
+      | Some(action) =>
+        Hashtbl.remove(commands, id);
+        Controller.clearAckTimeout(id);
+        finishMutation(id, outcome);
+        StoreRuntimeLifecycle.markActionSettled(lifecycle, id);
+        Some(action);
+      };
+
+    let stopCommands = () => {
+      commandChannel := None;
+      commandSequence := 0;
+      Hashtbl.iter((id, _) =>
+        settleCommand(id, Error("Session ended; command outcome unknown"))->ignore,
+        Hashtbl.copy(commands),
+      );
+    };
+
+    let sendCommand = (id, action) =>
+      switch (Controller.getConnectionHandle(), commandChannel^) {
+      | (Some(handle), Some(channel)) =>
+        let sequence = commandSequence^ + 1;
+        let sent = try {
+          let frame = RealtimeClient.commandFrameString(
+            ~channel, ~actionId=id, ~sequence, ~action=Schema.action_to_json(action),
+          );
+          Mux.sendFrame(~frame, handle);
+        } {
+        | _ => false
+        };
+        if (sent) {
+          commandSequence := sequence;
+          Hashtbl.replace(commands, id, action);
+          Controller.scheduleAckTimeout(id, () =>
+            if (Hashtbl.mem(commands, id)) {Mux.disconnect(handle)}
+          );
+          StoreRuntimeLifecycle.markActionPending(lifecycle, id);
+          Ok(id);
+        } else {
+          Mux.disconnect(handle);
+          Error("Command was not sent");
+        };
+      | _ => Error("No confirmed session")
+      };
 
     let clearPendingScopeReady = scopeGeneration =>
       switch (pendingScopeReadyRef.contents) {
@@ -1236,6 +1303,7 @@ module Synced = {
           );
         switch (validationResult) {
         | Deny(reason) => Error(reason)
+        | Allow when privateOnline => sendCommand(actionId, action)
         | Allow =>
           let nextState = Schema.reduce(~state=currentState, ~action);
           let ledgerRecord =
@@ -1323,6 +1391,21 @@ module Synced = {
         };
       switch (outcome) {
       | None => ()
+      | Some(outcome) when privateOnline =>
+        if (shouldApplySideEffects()) {
+          switch (settleCommand(actionId, outcome)) {
+          | None => ()
+          | Some(action) =>
+            switch (outcome) {
+            | Ok(()) =>
+              emitEvent(StoreEvents.ActionAcked({actionId, action: Some(action)}));
+              Option.iter(ack => ack(~dispatch, ~action, ~actionId), Schema.onActionAck);
+            | Error(message) =>
+              emitEvent(StoreEvents.ActionFailed({actionId, action: Some(action), message}));
+              Schema.onActionError(message);
+            };
+          };
+        }
       | Some(outcome) =>
         Controller.clearAckTimeout(actionId);
         let _ =
@@ -1332,6 +1415,18 @@ module Synced = {
                settleAction(~shouldApplySideEffects, actionId, record, outcome)
              );
         ();
+      };
+    };
+
+    let applyConfirmed = state => {
+      confirmedStateRef := state;
+      switch (Schema.policy) {
+      | OfflineFirst =>
+        persistConfirmedState(~broadcast=true, state);
+        refreshOptimisticState();
+      | PrivateOnline({onConfirmed, _}) =>
+        Option.iter((source: StoreSource.actions(state)) => source.set(state), sourceRef^);
+        onConfirmed(state);
       };
     };
 
@@ -1355,9 +1450,15 @@ module Synced = {
            replay complete before any future snapshot-adjacent events fire. Raw
            snapshot transport frames are intentionally not part of the public
            event surface. */
-        confirmedStateRef := snapshotState;
-        persistConfirmedState(~broadcast=true, snapshotState);
-        refreshOptimisticState();
+        if (privateOnline) {
+          /* The server-supplied snapshot cannot change which channel a
+             command targets. Use the subscription we actually selected. */
+          commandChannel := Option.map(
+            subscription => RealtimeClient.channelIdOfSubscription(Schema.encodeSubscription(subscription)),
+            Schema.subscriptionOfState(confirmedStateRef^),
+          );
+        };
+        applyConfirmed(snapshotState);
       };
     };
 
@@ -1372,9 +1473,7 @@ module Synced = {
         /* Ordering contract: patch application, persistence, and optimistic
            replay complete before any patch-adjacent events fire. Raw patch
            frames stay internal to the synced runtime. */
-        confirmedStateRef := nextConfirmedState;
-        persistConfirmedState(~broadcast=true, nextConfirmedState);
-        refreshOptimisticState();
+        applyConfirmed(nextConfirmedState);
         /* Reconcile streaming state after confirmed patch */
         switch (Schema.streams) {
         | Some({reconcilePatch, _}) =>
@@ -1435,8 +1534,9 @@ module Synced = {
               ~eventUrl=Schema.eventUrl,
               ~baseUrl=Schema.baseUrl,
             );
+          if (privateOnline) {Mux.setManual(multiplexed)};
           let _ =
-            RealtimeClientMultiplexed.Multiplexed.subscribe(
+            Mux.subscribe(
               ~channel=Schema.encodeSubscription(subscription),
               ~updatedAt=Schema.timestampOfState(state),
               ~onOpen=() => {
@@ -1456,17 +1556,25 @@ module Synced = {
                   | Some(onOpen) => onOpen(~dispatch)
                   | None => ()
                   };
-                  resumePendingActions(scopeGeneration);
+                  if (!privateOnline) {resumePendingActions(scopeGeneration)};
                 };
                 resolveScopeReady();
               },
               ~onClose=() =>
                 if (isCurrentScopeGeneration(scopeGeneration)) {
+                  if (privateOnline) {
+                    stopCommands();
+                    resolveScopeReady();
+                  };
                   StoreRuntimeLifecycle.markConnectionWaiting(lifecycle);
                   emitEvent(StoreEvents.Close);
+                  switch (Schema.policy) {
+                  | OfflineFirst => ()
+                  | PrivateOnline({onDisconnect, _}) => onDisconnect(Mux.closeCode(multiplexed))
+                  };
                 },
               ~onPatch=(~payload, ~timestamp) =>
-                if (isCurrentScopeGeneration(scopeGeneration)) {
+                if (isCurrentScopeGeneration(scopeGeneration) && (!privateOnline || commandChannel^ != None)) {
                   handlePatch(~payload, ~timestamp);
                 },
               ~onSnapshot=snapshotJson =>
@@ -1550,17 +1658,21 @@ module Synced = {
     let handleScopeChange = (~actions, nextState: state) => {
       let scopeKey = Schema.scopeKeyOfState(nextState);
       lastHandledScopeRef := Some(scopeKey);
+      if (privateOnline) {stopCommands()};
       let scopeGeneration = nextScopeGeneration();
       Controller.disposeConnectionHandle();
       confirmedStateRef := nextState;
       detachOtherScopes(scopeKey);
       let boot = startSubscription(~scopeGeneration, nextState);
-      restoreScope(~actions, ~scopeGeneration, scopeKey);
+      if (!privateOnline) {restoreScope(~actions, ~scopeGeneration, scopeKey)};
       boot;
     };
 
     let hydrateStore = () => {
-      let initialState =
+      if (privateOnline) {stopCommands()};
+      let initialState = if (privateOnline) {
+        Schema.emptyState;
+      } else {
         switch%platform () {
         | Melange =>
           switch (
@@ -1573,6 +1685,7 @@ module Synced = {
           | None => Schema.emptyState
           }
         | Native => Schema.emptyState
+        }
       };
 
       confirmedStateRef := initialState;
@@ -1603,59 +1716,61 @@ module Synced = {
             ~mount=
               actions => {
                 sourceRef := Some(actions);
-                Local.replaceLoadedQueryResultListener(
-                  ~listenerIdRef=queryResultListenerIdRef,
-                  ~queryCache=UseQuery.getQueryCache(),
-                  ~queriesConfig=Schema.queries,
-                  ~confirmedStateRef,
-                  ~refreshOptimisticState,
-                  (),
-                );
-                let channel =
-                  StoreBroadcast.openChannel("resync.store." ++ Schema.storeName);
-                Controller.setBroadcastChannel(Some(channel));
-                StoreBroadcast.setHandler(channel, message => {
-                  switch (StoreJson.tryParse(message)) {
-                  | Some(json) =>
-                    let messageType =
-                      StoreJson.optionalField(
-                        ~json,
-                        ~fieldName="type",
-                        ~decode=Melange_json.Primitives.string_of_json,
-                      );
-                    let scopeKey =
-                      StoreJson.requiredField(
-                        ~json,
-                        ~fieldName="scopeKey",
-                        ~decode=Melange_json.Primitives.string_of_json,
-                      );
-                    let currentConfirmedState = confirmedStateRef.contents;
-                    if (scopeKey
-                        == Schema.scopeKeyOfState(currentConfirmedState)) {
-                      switch (messageType) {
-                      | Some("optimistic_action") => refreshOptimisticState()
-                      | _ =>
-                        let timestamp =
-                          StoreJson.requiredField(
-                            ~json,
-                            ~fieldName="timestamp",
-                            ~decode=Melange_json.Primitives.float_of_json,
-                          );
-                        if (timestamp
-                            > Schema.timestampOfState(currentConfirmedState)) {
-                          let nextState =
+                if (!privateOnline) {
+                  Local.replaceLoadedQueryResultListener(
+                    ~listenerIdRef=queryResultListenerIdRef,
+                    ~queryCache=UseQuery.getQueryCache(),
+                    ~queriesConfig=Schema.queries,
+                    ~confirmedStateRef,
+                    ~refreshOptimisticState,
+                    (),
+                  );
+                  let channel =
+                    StoreBroadcast.openChannel("resync.store." ++ Schema.storeName);
+                  Controller.setBroadcastChannel(Some(channel));
+                  StoreBroadcast.setHandler(channel, message => {
+                    switch (StoreJson.tryParse(message)) {
+                    | Some(json) =>
+                      let messageType =
+                        StoreJson.optionalField(
+                          ~json,
+                          ~fieldName="type",
+                          ~decode=Melange_json.Primitives.string_of_json,
+                        );
+                      let scopeKey =
+                        StoreJson.requiredField(
+                          ~json,
+                          ~fieldName="scopeKey",
+                          ~decode=Melange_json.Primitives.string_of_json,
+                        );
+                      let currentConfirmedState = confirmedStateRef.contents;
+                      if (scopeKey
+                          == Schema.scopeKeyOfState(currentConfirmedState)) {
+                        switch (messageType) {
+                        | Some("optimistic_action") => refreshOptimisticState()
+                        | _ =>
+                          let timestamp =
                             StoreJson.requiredField(
                               ~json,
-                              ~fieldName="state",
-                              ~decode=Schema.state_of_json,
+                              ~fieldName="timestamp",
+                              ~decode=Melange_json.Primitives.float_of_json,
                             );
-                          applyExternalConfirmedState(~actions, nextState);
+                          if (timestamp
+                              > Schema.timestampOfState(currentConfirmedState)) {
+                            let nextState =
+                              StoreJson.requiredField(
+                                ~json,
+                                ~fieldName="state",
+                                ~decode=Schema.state_of_json,
+                              );
+                            applyExternalConfirmedState(~actions, nextState);
+                          };
                         };
                       };
-                    };
-                  | None => ()
-                  }
-                });
+                    | None => ()
+                    }
+                  });
+                };
                 let bootPromise = handleScopeChange(~actions, initialState);
                 let _ =
                   StoreRuntimeLifecycle.trackBoot(lifecycle, bootPromise)
@@ -1671,6 +1786,26 @@ module Synced = {
         );
       | Native => Schema.makeStore(~state=initialState, ())
       };
+    };
+
+    let dispose = () => {
+      nextScopeGeneration()->ignore;
+      Controller.disposeConnectionHandle();
+      stopCommands();
+      Hashtbl.iter((id, _) => {
+        Controller.clearAckTimeout(id);
+        finishMutation(id, Error("Store disposed; mutation outcome unknown"));
+        StoreRuntimeLifecycle.markActionSettled(lifecycle, id);
+      }, Hashtbl.copy(pendingActions));
+      Hashtbl.clear(pendingActions);
+      Option.iter(BroadcastChannel.close, Controller.getBroadcastChannel());
+      Controller.setBroadcastChannel(None);
+      Option.iter(id => QueryCache.unlistenLoadedResults(~t=UseQuery.getQueryCache(), id), queryResultListenerIdRef^);
+      queryResultListenerIdRef := None;
+      sourceRef := None;
+      confirmedStateRef := Schema.emptyState;
+      streamingRef := Schema.emptyStreamingState;
+      StoreRuntimeLifecycle.markConnectionNotApplicable(lifecycle);
     };
 
     module Events = {
@@ -1727,5 +1862,13 @@ module Synced = {
       StoreRuntimeLifecycle.subscribeStatus(lifecycle, callback);
     let unsubscribeStatus = id =>
       StoreRuntimeLifecycle.unsubscribeStatus(lifecycle, id);
+  };
+
+  /* Existing functor consumers keep offline-first behavior. */
+  module Make = (Input: Schema) => {
+    include MakeWithPolicy({
+      include Input;
+      let policy = OfflineFirst;
+    });
   };
 };

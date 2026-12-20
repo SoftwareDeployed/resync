@@ -11,10 +11,10 @@ The current store model is runtime-first:
 - `StoreBuilder.buildLocal` builds a local-only runtime store
 - `StoreBuilder.buildSynced` builds a realtime runtime store
 - `StoreBuilder.buildCrud` builds a realtime runtime store with CRUD patches
-- SSR always hydrates synchronously from the server-rendered payload
+- hydration is synchronous; private sessions start empty rather than reading an SSR payload
 - IndexedDB is the browser persistence layer
 - local-only stores persist confirmed snapshots to IndexedDB and sync across tabs with `BroadcastChannel`
-- synced stores persist confirmed snapshots and an action ledger in IndexedDB, then reconcile with websocket acks, patches, and snapshots
+- synced stores are offline-first by default, with an opt-in `PrivateOnline` policy for server-authoritative sessions without persistence or replay
 
 The `Store` namespace re-exports common helpers (`Store.Json`, `Store.Crud`, `Store.Patch`, `Store.Runtime`, `Store.Sync`, and `Store.Frp`) so components and store modules can import one top-level namespace when desired.
 
@@ -333,7 +333,7 @@ Additional pipeline steps (after `withJson`):
 1. `StoreBuilder.withGuardTree(~guardTree)` — optional validation before sync wiring
 2. `StoreBuilder.withSync(...)` — wire transport, patches, hooks, and optional streams. If the store has no streams, pass `~emptyStreamingState=()`.
 
-Behavior:
+Default behavior (`OfflineFirst`):
 
 - hydrates synchronously from SSR
 - reconciles the newer confirmed snapshot from IndexedDB after mount
@@ -397,6 +397,46 @@ include (
 type t = store;
 module Context = StoreDef.Context;
 ```
+
+#### Private, online-only sessions
+
+Use `buildSynced` with this optional argument to **`withSync`** when the server
+alone can confirm a command and repeating it would be unsafe:
+
+```reason
+~policy=StoreOffline.Synced.PrivateOnline({
+  onConfirmed: state => renderProjection(state),
+  onDisconnect: code => offerReconnect(code),
+}),
+```
+
+| Policy | Authority | Local storage and other tabs | On disconnect |
+| --- | --- | --- | --- |
+| `OfflineFirst` (default) | Confirmed base plus optimistic reducer | SSR, IndexedDB and BroadcastChannel | Resume subscriptions and retry pending actions with their original IDs |
+| `PrivateOnline` | Only server snapshots and patches | Empty initial state, memory only, no cross-tab updates; serialization returns `"null"` | Reject pending commands; no automatic reconnect or replay |
+
+The private policy is a single choice, not a cache toggle. It does not change
+`buildLocal` or `buildCrud`. Give each private session its own store instance.
+Keep the scope and subscription stable and non-secret. Never put credentials
+in a channel, query key, URL or SSR payload. Do not share this manual
+connection with stores that require automatic retries.
+
+- Mount with `StoreDef.hydrateStore()`. A socket opening is not proof of
+  authorization. Wait for `onConfirmed` before enabling commands. The server
+  must return a viewer-specific snapshot on the selected channel.
+- Use `StoreDef.dispatchForMutation(action)` to observe the outcome. Before
+  the first matching snapshot or after disconnect this rejects without a
+  send. Otherwise the client sends one `command` frame with `channel`,
+  `sequence`, `actionId` and `action`. The server must understand this
+  protocol; an ordinary mutation endpoint is not sufficient.
+- Only a matching `ack` settles a command as accepted or rejected. A missing
+  ack closes the session after the deadline; the effect may already have
+  committed. Keep the last projection read-only, then dispose and start a
+  new session to fetch current state. Never resend to find out.
+- Call `StoreDef.dispose()` on unmount. It closes the owned connection and
+  rejects outstanding callers without invoking the recovery UI. These two
+  methods are available on the returned synced module, not the narrower
+  `Runtime.Exports` interface.
 
 ### `StoreBuilder.buildCrud`
 
@@ -525,7 +565,7 @@ This means SSR stays server-first and there is no promise-gated boot path.
 - the confirmed state is written to IndexedDB
 - a broadcast message is sent to sibling tabs for the same store
 
-### Synced runtime
+### Synced runtime (default offline-first policy)
 
 - `dispatch(action)` reduces optimistically
 - the typed action is serialized and stored in the IndexedDB action ledger
