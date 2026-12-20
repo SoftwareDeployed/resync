@@ -19,7 +19,7 @@ let show_jev_decisions =
   | None | Some "true" -> true
   | Some _ -> false
 
-let handler ?store ~configured_model ~configured_key ~upstream_decision request =
+let handler ?store ?(heartbeat_timeout_ms = 15_000) ~configured_model ~configured_key ~upstream_decision request =
   let origin = Dream.header request "origin" in
   let host = Dream.header request "host" in
   if not (PokerProtocol.origin_allowed ~origin ~host) then
@@ -42,6 +42,18 @@ let handler ?store ~configured_model ~configured_key ~upstream_decision request 
       let clock = PokerClock.create (fun () ->
           Int64.to_int (Int64.div (Mtime_clock.elapsed_ns ()) 1_000_000L)) in
       let changed = Lwt_condition.create () in
+      (* Only heartbeat-capable clients opt into this transport lease. A lost
+         close frame must not hold a saved seat until the ten-minute idle alarm.
+         Keep it out of the player clock and the persisted checkpoint. *)
+      let heartbeat_deadline = ref None in
+      let due () =
+        match PokerClock.due clock, !heartbeat_deadline with
+        | `Disconnect, _ -> `Idle
+        | _, Some deadline when clock.now () >= deadline -> `Lost
+        | `Fold, _ -> `Fold
+        | `Wait ms, None -> `Wait ms
+        | `Wait ms, Some deadline -> `Wait (min ms (max 0 (deadline - clock.now ())))
+      in
       let decision_in_flight = ref false in
       let next_hand_in_flight = ref false in
       let epoch = ref 0 in
@@ -350,7 +362,10 @@ let handler ?store ~configured_model ~configured_key ~upstream_decision request 
       let receive body =
         match PokerProtocol.parse_frame body with
         (* Transport heartbeats never count as player activity. *)
-        | Ok `Ping -> send_text (Yojson.Safe.to_string (`Assoc ["type", `String "pong"]))
+        | Ok `Ping ->
+            heartbeat_deadline := Some (clock.now () + heartbeat_timeout_ms);
+            Lwt_condition.signal changed ();
+            send_text (Yojson.Safe.to_string (`Assoc ["type", `String "pong"]))
         | Error message -> send_error message; Lwt.return_unit
         | Ok (`Intent (Restore token)) when !membership = None && (!game).handNumber = 0 ->
             (match store with
@@ -378,10 +393,12 @@ let handler ?store ~configured_model ~configured_key ~upstream_decision request 
             (fun _exn -> Lwt.return_none)
         in
         let* ok = ready () in
-        if not ok then Lwt.return `Closed else
-        match incoming, PokerClock.due clock with
-        | None, _ -> Lwt.return `Closed
-        | _, `Disconnect -> Lwt.return `Idle
+        if !closed || not ok then Lwt.return `Closed else
+        (* Check before processing buffered frames: a late ping cannot revive
+           an expired writer when the event loop or network resumes. *)
+        match incoming, due () with
+        | None, _ | _, `Lost -> Lwt.return `Closed
+        | _, `Idle -> Lwt.return `Idle
         | Some _, `Fold ->
             (* Don't allow a late packet to win a race with a due alarm. *)
             (match expire_turn () with Ok () -> receive_loop () | Error _ -> Lwt.return `Closed)
@@ -393,9 +410,10 @@ let handler ?store ~configured_model ~configured_key ~upstream_decision request 
          can start our turn while receive_loop is blocked in Dream.receive. *)
       let rec watch () =
         let* ok = ready () in
-        if not ok then Lwt.return `Closed else
-        match PokerClock.due clock with
-        | `Disconnect -> Lwt.return `Idle
+        if !closed || not ok then Lwt.return `Closed else
+        match due () with
+        | `Lost -> Lwt.return `Closed
+        | `Idle -> Lwt.return `Idle
         | `Fold ->
             (match expire_turn () with Ok () -> watch () | Error _ -> Lwt.return `Closed)
         | `Wait ms ->

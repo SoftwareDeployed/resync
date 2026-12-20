@@ -606,6 +606,9 @@ module Socket = {
             state.isConnecting = false;
             clearPingInterval(state);
             state.pingIntervalId = Some(setInterval(sendPing, Float.to_int(pingIntervalMs)));
+            /* Opt into the server's heartbeat lease before a session can
+               acquire a seat, even if the very first interval is missed. */
+            if (state.stream != None) {sendPing()};
             /* Send select for all active subscriptions */
             let subs = Js.Dict.entries(state.subscriptions);
             for (i in 0 to Array.length(subs) - 1) {
