@@ -1,0 +1,35 @@
+(copy_files (files ../shared/RoutePattern.re))
+
+(melange.emit
+ (target worker)
+ (module_systems (esm "re.js"))
+ (modules RoutePattern EdgeMatcher)
+ (preprocess (pps melange.ppx))
+ (libraries melange.js))
+
+(rule
+ (targets matcher.mjs)
+ (deps (:entry worker/packages/universal-reason-react/router/edge/EdgeMatcher.re.js)
+       (alias melange))
+ (action (run esbuild %{entry}
+   --bundle --format=esm --platform=neutral --minify --outfile=matcher.mjs)))
+
+(executable
+ (name Collect)
+ (modules Collect)
+ (modes native)
+ (libraries route_manifest_gen yojson))
+
+(rule
+ (targets routes.json transport.json)
+ (deps
+  (:manifests
+   ../../../../demos/llm-chat/routes/routes.json
+   ../../../../demos/poker/routes/routes.json
+   ../../../../demos/todo/routes/routes.json
+   ../../../../demos/video-chat/routes/routes.json
+   ../../../../demos/todo-multiplayer/routes/routes.json
+   ../../../../demos/ecommerce/routes/routes.json))
+ (action (run %{exe:Collect.exe} %{env:RESYNC_REV=local} %{manifests})))
+
+(alias (name edge) (deps matcher.mjs routes.json))

@@ -156,7 +156,7 @@ let checkout_handler request =
                      (inventory_id, quantity)))
               items
           in
-          Dream.redirect ~status:`See_Other request (UniversalRouter.publicPath ("/order/" ^ order_id)))
+          Dream.redirect ~status:`See_Other request (RouteHandles.Order.href ~id:order_id ()))
   | _ -> bad_request "Invalid form submission."
 
 let () =
@@ -175,24 +175,26 @@ let () =
       (module Pgnotify_adapter : Adapter.S with type t = Pgnotify_adapter.t)
       (Pgnotify_adapter.create ~db_uri ())
   in
+  let realtime = Middleware.create ~adapter
+    ~resolve_subscription
+    ~load_snapshot:get_config_json () in
+  let tests =
+    if Cloudflare_compat.parse (Sys.getenv_opt "RESYNC_CLOUDFLARE") then []
+    else UniversalRouterDream.endpointRoutes ~router:Routes.router ~visibility:UniversalRouter.TestOnly
+      [RouteHandles.InventoryTest.endpoint, (fun req ->
+        let item_id = Dream.param req "id" in
+        let quantity = Dream.param req "quantity" |> int_of_string in
+        let* () = Dream.sql req (fun db ->
+          RealtimeSchema.Mutations.UpdateQuantity.exec db (item_id, quantity)) in
+        Dream.respond ~status:`OK "updated")]
+  in
   builder
   |> Server_builder.with_packed_adapter adapter
-  |> Server_builder.with_middleware
-    ~resolve_subscription
-    ~load_snapshot:get_config_json
-    ?edge_token:(Sys.getenv_opt "RESYNC_EDGE_TOKEN")
-  |> Server_builder.with_routes (
-       Server_builder.ui_routes ~doc_root
-       @ [
-           Dream.get "/api/test/inventory/:id/quantity/:quantity" (fun req ->
-             let item_id = Dream.param req "id" in
-             let quantity = Dream.param req "quantity" |> int_of_string in
-             let* () = Dream.sql req (fun db ->
-               RealtimeSchema.Mutations.UpdateQuantity.exec db (item_id, quantity)) in
-             Dream.respond ~status:`OK "updated");
-           Dream.post "/api/checkout" checkout_handler;
-           Dream.get "/" (UniversalRouterDream.handler ~app:EntryServer.app);
-           Dream.get "/**" (UniversalRouterDream.handler ~app:EntryServer.app);
-         ]
-     )
+  |> Server_builder.with_routes (Cloudflare_compat.addFrameRoute
+       ~enabled:(Cloudflare_compat.parse (Sys.getenv_opt "RESYNC_CLOUDFLARE"))
+       ~token:(Sys.getenv_opt "RESYNC_EDGE_TOKEN") realtime tests)
+  |> Server_builder.with_providers ~router:Routes.router
+       ~page:(UniversalRouterDream.handler ~app:EntryServer.app)
+       (Server_builder.health_binding :: Server_builder.realtime_binding realtime ::
+        (Server_builder.asset_bindings ~doc_root @ RoutesRegistry.bindings ~checkout:checkout_handler ()))
   |> Server_builder.run

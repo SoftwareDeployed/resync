@@ -20,5 +20,10 @@ let router: UniversalRouter.t(TodoStore.t) =
         (),
       ),
     ~notFound=(module NotFoundPage),
-    [UniversalRouter.index(~id="home", ~page=(module HomePageWrapper), ())],
+    RouteTree.routes(
+      ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
+        ~id, ~path, ~middleware, ~page=(module HomePageWrapper), [], (),
+      ),
+      (),
+    ),
   );
