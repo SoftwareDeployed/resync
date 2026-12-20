@@ -16,16 +16,18 @@ type t('a) = {
 let make = (~afterSet=((_next: 'a) => ()), ~mount: option(actions('a) => unit)=?, initial: 'a) : t('a) => {
   let currentValue = ref(initial);
   let revisionValue = ref(0);
-  let setValueRef = ref((next: 'a) => {
+  let publish = ref((_next: 'a) => ());
+  let set = next => {
     currentValue := next;
-    revisionValue := revisionValue.contents + 1;
+    incr(revisionValue);
+    publish.contents(next);
     afterSet(next);
-  });
+  };
 
   let actions = {
     get: () => currentValue.contents,
-    set: next => setValueRef.contents(next),
-    update: reducer => setValueRef.contents(reducer(currentValue.contents)),
+    set,
+    update: reducer => set(reducer(currentValue.contents)),
     revision: () => revisionValue.contents,
   };
 
@@ -33,11 +35,10 @@ let make = (~afterSet=((_next: 'a) => ()), ~mount: option(actions('a) => unit)=?
     switch%platform () {
     | Melange =>
       Tilia.Core.source(. initial, (. _value, setValue) => {
-        setValueRef := next => {
-          currentValue := next;
-          setValue(next);
-          afterSet(next);
-        };
+        /* Tilia binds on first read, which may follow a snapshot or cache
+           restore. Publish the latest value without repeating afterSet. */
+        publish := setValue;
+        if (revisionValue.contents > 0) {setValue(currentValue.contents)};
       })
     | Native => initial
     };

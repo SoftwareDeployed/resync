@@ -213,6 +213,66 @@ let rec waitForExactText = (~page, ~selector, ~expected, ~label, ~attemptsLeft) 
        }
      );
 
+/* Real browser store, with the peer controlled by Playwright. A private
+   command is deliberately never acknowledged. Only the normal offline
+   store should replay its seeded action after the next mount. */
+module PolicyTest = {
+  type socket;
+  [@mel.send] external routeWebSocket: (Playwright.page, string, socket => unit) => Js.Promise.t(unit) = "routeWebSocket";
+  [@mel.send] external onMessage: (socket, string => unit) => unit = "onMessage";
+  [@mel.send] external send: (socket, string) => unit = "send";
+  [@mel.send] external addScript: (Playwright.page, {. "path": string}) => Js.Promise.t(unit) = "addScriptTag";
+  let (let*) = (promise, f) => then_(f, promise);
+
+  let run = browser => {
+    let commands = ref([||]);
+    let replays = ref(0);
+    let connections = ref(0);
+    let* page = Playwright.newPage(browser);
+    let* () = routeWebSocket(page, "**/_events", socket => {
+      incr(connections);
+      onMessage(socket, frame => {
+        let json = StoreJson.parse(frame);
+        let field = fieldName =>
+          StoreJson.requiredField(~json, ~fieldName, ~decode=Melange_json.Primitives.string_of_json);
+        switch (field("type")) {
+        | "ping" => send(socket, {|{"type":"pong"}|})
+        | "select" when field("subscription") == "private" =>
+          send(socket, {|{"type":"snapshot","channel":"private","payload":"confirmed"}|})
+        | "command" =>
+          commands := (commands^)->Js.Array.concat(~other=[|field("action")|])
+        | "mutation" =>
+          if (field("action") == "add todo") {incr(replays)};
+          send(socket, StoreJson.stringify(value => value, StoreJson.Object.make(dict => {
+            StoreJson.Object.setString(dict, "type", "ack");
+            StoreJson.Object.setString(dict, "channel", "todos");
+            StoreJson.Object.setString(dict, "actionId", field("actionId"));
+            StoreJson.Object.setString(dict, "status", "ok");
+          })));
+        | _ => ()
+        };
+      });
+    });
+    let* _ = Playwright.goto(page, StoreTestServer.baseUrl ++ "/readyz");
+    let* () = addScript(page, {"path": Playwright.cwd()
+      ++ "/packages/universal-reason-react/store/test-browser/generated/StorePolicyApp.bundle.js"});
+    let* _ = Playwright.waitForSelectorWithTimeout(
+      page, "body[data-policy-result]", ~timeout=15000,
+    );
+    let* outcome = BrowserTestUtils.bodyText(page);
+    let* () = BrowserTestUtils.assertTrue(
+      ~label="Mounted private sessions isolate storage, time out and dispose",
+      outcome == "Policy checks passed",
+      ~details=outcome,
+    );
+    BrowserTestUtils.assertTrue(
+      ~label="No private retransmission; the default synced store still replays a pending todo",
+      commands^ == [|"timeout", "dispose"|] && replays^ == 1 && connections^ == 3,
+      ~details="Unexpected private sends, automatic reconnect, or missing todo replay",
+    );
+  };
+};
+
 let testUseMutationResultBrowserState = (~browser) => {
   let url =
     "file://"
@@ -1252,6 +1312,7 @@ let run = () => {
             |> then_(_ => testCrossTabBroadcast(~browser))
             |> then_(_ => testOptionalQueryHooksPreserveHookOrder(~browser))
             |> then_(_ => testUseMutationResultBrowserState(~browser))
+            |> then_(_ => PolicyTest.run(browser))
             |> then_(_ => browser->Playwright.close)
           )
      })
