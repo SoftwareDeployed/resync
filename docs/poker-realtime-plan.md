@@ -21,20 +21,22 @@ Do not replay [#7](https://github.com/SoftwareDeployed/resync/pull/7): its equit
 ### A — `poker/realtime-session` → `feat/edge-transport-paths` · reusable transport bridge
 
 - [x] Add `RealtimeClient.Socket.openStream` for an exclusive ordered session. Reuse URL construction, the current-socket guard, heartbeat, JSON decoder, `routeMessage` and cleanup. Do not send store selects or run the query readiness probe on this path.
-- [x] Count decoded pongs, not game traffic, as heartbeat responses on the session path. Notify the owner once on timeout, error or close, preserving close codes. Explicit disposal must not reconnect.
+- [x] Ping on open, then every five seconds. Count decoded pongs, not game traffic, as heartbeat responses on the session path. Notify the owner once on timeout, error or close, preserving close codes. Explicit disposal must not reconnect.
 - [x] Add a store test for JSON whitespace, non-pong frames, timeout boundaries, one disconnect callback and state removal. Preserve existing query behavior.
 
 ### B — `poker/heartbeat-server` → A · backwards-compatible server
 
 - [x] In `PokerProtocol.parse_frame`, distinguish transport ping from bounded versioned game intents. Reject extra ping fields. Preserve `parse_intent` for game-only callers.
 - [x] Send pong through the ordered `PokerStream` writer without invoking the game engine, journal or `PokerClock.activity`. Test parsing in `poker_protocol_test.ml`.
-- [ ] Before rollout, prove repeated pings do not extend a player's idle lease; an old non-pinging client must still work. Deploy B before clients that require pongs.
+- [x] Start a separate 15-second server lease only after the first ping. Expire a silent writer even without a close frame. Check the deadline before processing buffered input. Verify a replacement can reclaim the same host seat and a live duplicate is still refused (`persistence/session_test.ml`). Older non-pinging clients retain the original idle policy.
+- [ ] Before rollout, verify the full ten-minute player idle close with heartbeats running. Deploy B before clients that require pongs.
 
 ### C — `poker/reconnect-ui` → B · consume the bridge
 
 - [x] Add the Melange store dependency. Replace poker-owned WebSocket bindings with `openStream`; retain mount-aware `/api/poker/stream`, invite handling, restore-before-play, archive cleanup and the native SSR stub.
 - [x] Keep the existing manual Reconnect action accessible when disconnected, including when the empty-stack dialog previously covered the controls. Preserve the idle-specific message for code 4001.
-- [ ] Exercise a healthy connection, a silent server, a normal close, an idle close, reloading a saved seat and explicit leave. Verify one Reconnect action and no stale action sent after recovery. A 5 s tick with a strict >15 s threshold is not an exact 15 s deadline; hidden tabs may throttle timers.
+- [x] Pause the local server without closing the socket. Verify one Reconnect action, then resume and reconnect. Confirm the same private lobby invite, explicit leave across reload and the same hand and hole cards in a persisted solo game. Also check a fresh deal after reconnect in memory-only mode.
+- [ ] Exercise idle code 4001 and background-tab throttling in the browser. A 5 s tick with a strict >15 s threshold is not an exact 15 s deadline. Confirm no command is replayed after a lost acknowledgement.
 
 ### D — `poker/realtime-plan` → C · migration review and acceptance criteria
 
