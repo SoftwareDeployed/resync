@@ -348,13 +348,15 @@ let handler ?store ~configured_model ~configured_key ~upstream_decision request 
       (* Replay is a read, not a turn or lease extension. Ignore credentials
          submitted after joining or dealing; a socket cannot switch owners. *)
       let receive body =
-        match PokerProtocol.parse_intent body with
+        match PokerProtocol.parse_frame body with
+        (* Transport heartbeats never count as player activity. *)
+        | Ok `Ping -> send_text (Yojson.Safe.to_string (`Assoc ["type", `String "pong"]))
         | Error message -> send_error message; Lwt.return_unit
-        | Ok (Restore token) when !membership = None && (!game).handNumber = 0 ->
+        | Ok (`Intent (Restore token)) when !membership = None && (!game).handNumber = 0 ->
             (match store with
              | None -> send_error "Sessions are not enabled."; Lwt.return_unit
              | Some db -> restore ~retry:[0.25; 0.5; 1.; 1.5] db token)
-        | Ok (Replay (number, request_id)) ->
+        | Ok (`Intent (Replay (number, request_id))) ->
             (match journal () with
              | None -> send_error "No saved hands."; Lwt.return_unit
              | Some log ->
@@ -362,8 +364,8 @@ let handler ?store ~configured_model ~configured_key ~upstream_decision request 
                  pending := Some (log, seat, number, request_id);
                  if not !reading then begin reading := true; Lwt.async read_replay end;
                  Lwt.return_unit)
-        | Ok Leave when Option.is_some !membership -> leave (Option.get !membership)
-        | Ok intent ->
+        | Ok (`Intent Leave) when Option.is_some !membership -> leave (Option.get !membership)
+        | Ok (`Intent intent) ->
             (match handle_intent intent with
              | Error message -> send_error message
              | Ok () -> (match intent with Set_mode _ -> () | _ -> PokerClock.activity clock));
