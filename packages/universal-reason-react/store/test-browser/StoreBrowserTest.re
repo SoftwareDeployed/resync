@@ -686,6 +686,34 @@ let testQueryCacheKeepsHydratedQueryWithoutTransport = () => {
   );
 };
 
+module Socket = RealtimeClient.Socket;
+
+let testSessionHeartbeat = () => {
+  let state = Socket.getOrCreateState(~eventUrl="/test-session", ~baseUrl="");
+  let frames = ref(0);
+  let disconnects = ref(0);
+  let stream: Socket.stream = {
+    onFrame: _ => incr(frames),
+    onDisconnect: _ => incr(disconnects),
+  };
+  state.stream = Some(stream);
+  state.connectionState.last_pong = 0.0;
+  Socket.receiveFrame(state, {|{"type":"state"}|});
+  let silent = state.connectionState.last_pong == 0.0;
+  Socket.receiveFrame(state, {|{ "type" : "pong" }|});
+  let alive = state.connectionState.last_pong > 0.0;
+  Socket.finishStream(state, 1006);
+  Socket.finishStream(state, 1006);
+  BrowserTestUtils.assertTrue(
+    ~label="Session heartbeat separates game frames from pongs and disconnects once",
+    silent && alive && frames^ == 1 && disconnects^ == 1
+    && !Socket.heartbeatExpired(15000.0, 0.0)
+    && Socket.heartbeatExpired(20000.0, 0.0)
+    && Socket.InternalForTests.activeStateCount() == 0,
+    ~details="Invalid heartbeat timeout, frame routing, or cleanup",
+  );
+};
+
 let testRealtimeClientKeepsStatesPerUrl = () => {
   RealtimeClient.Socket.InternalForTests.resetStates();
   RealtimeClient.Socket.InternalForTests.touchState(
@@ -896,6 +924,7 @@ let run = () => {
   |> then_(_ => testQueryCacheErrorsUncachedQueryWithoutTransport())
   |> then_(_ => testQueryCacheKeepsHydratedQueryWithoutTransport())
   |> then_(_ => testRealtimeClientKeepsStatesPerUrl())
+  |> then_(_ => testSessionHeartbeat())
   |> then_(_ => testHydratedProvidersPreserveOuterToInnerOrder())
   |> then_(_ => testWhenIdleWaitsForPendingActionSettlement())
   |> then_(_ => testPersistenceOpsRunInOrder())
