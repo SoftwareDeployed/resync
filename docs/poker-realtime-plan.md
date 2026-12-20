@@ -14,7 +14,11 @@ Goal: a lost connection must stop play and offer recovery. The longer-term targe
 
 ## Current stack
 
-### A — `poker/realtime-session` → `main` · reusable transport bridge
+Merge in dependency order: [#13](https://github.com/SoftwareDeployed/resync/pull/13) → [#14](https://github.com/SoftwareDeployed/resync/pull/14) → [#16](https://github.com/SoftwareDeployed/resync/pull/16) → [#17](https://github.com/SoftwareDeployed/resync/pull/17) → [#18](https://github.com/SoftwareDeployed/resync/pull/18) → [#19](https://github.com/SoftwareDeployed/resync/pull/19). #13 supplies the generated `RouteHandles.Stream.href()` and Dream binding for poker as part of the six-demo router stack. #14 adds the corresponding edge transport inventory. Review A–D against #14, not against `main`, to exclude the earlier stack from the poker diff.
+
+Do not replay [#7](https://github.com/SoftwareDeployed/resync/pull/7): its equity commit `82f8a2c` has the same stable patch ID as `800fcfb`, already merged through [#15](https://github.com/SoftwareDeployed/resync/pull/15). The older PR branch also carries unrelated pre-rebase history. No branch needs to be deleted or rewritten.
+
+### A — `poker/realtime-session` → `feat/edge-transport-paths` · reusable transport bridge
 
 - [x] Add `RealtimeClient.Socket.openStream` for an exclusive ordered session. Reuse URL construction, the current-socket guard, heartbeat, JSON decoder, `routeMessage` and cleanup. Do not send store selects or run the query readiness probe on this path.
 - [x] Count decoded pongs, not game traffic, as heartbeat responses on the session path. Notify the owner once on timeout, error or close, preserving close codes. Explicit disposal must not reconnect.
@@ -85,7 +89,7 @@ Run from the repository root with the project toolchain. Building a browser targ
 ```sh
 dune build @poker-app @poker-server @store-browser-tests
 dune runtest demos/poker/tests/native
-dune runtest packages/reason-realtime/dream-middleware/test
+dune exec packages/reason-realtime/dream-middleware/test/dream_middleware_test.exe
 pnpm run store:test:browser
 pnpm run video-chat:test:browser
 # Only with POKER_TEST_DB_URL pointing to an initialized disposable local DB:
