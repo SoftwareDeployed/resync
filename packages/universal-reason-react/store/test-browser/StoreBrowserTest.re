@@ -927,6 +927,8 @@ let testWhenIdleWaitsForPendingActionSettlement = () => {
 /* Exercise the actual synced runtime without a socket. No IndexedDB exists
    in the test runner, so writes reject, including the terminal ledger write. */
 module ProbeSchema = {
+  open Melange_json.Primitives;
+
   type state = string;
   type action = string;
   type store = string;
@@ -943,10 +945,10 @@ module ProbeSchema = {
   let scopeKeyOfState = state => state;
   let timestampOfState = _ => 0.;
   let setTimestamp = (~state, ~timestamp as _) => state;
-  let state_of_json = Melange_json.Primitives.string_of_json;
-  let state_to_json = Melange_json.Primitives.string_to_json;
-  let action_of_json = Melange_json.Primitives.string_of_json;
-  let action_to_json = Melange_json.Primitives.string_to_json;
+  let state_of_json = string_of_json;
+  let state_to_json = string_to_json;
+  let action_of_json = string_of_json;
+  let action_to_json = string_to_json;
   let subscriptionOfState = _ => None;
   let encodeSubscription = channel => channel;
   let eventUrl = "/events";
@@ -985,6 +987,36 @@ module PrivateProbe = StoreOffline.Synced.MakeWithPolicy({
 [@mel.obj]
 external testWire: (~readyState: int, ~send: (string => unit), ~close: (unit => unit), unit) => WebSocket.t = "";
 
+let testActionIds = () => {
+  let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
+  let action = ProbeSchema.action_to_json("change");
+  let id = UUID.make();
+  let bad = id ++ ":1";
+  let rejects = f =>
+    try {
+      f()->ignore;
+      false;
+    } {
+    | Invalid_argument(_) => true
+    };
+  let rejected =
+    rejects(() => Mux.sendAction(~actionId=bad, ~action, mux))
+    && rejects(() =>
+         RealtimeClient.commandFrameString(
+           ~channel="table", ~actionId=bad, ~sequence=1, ~action,
+         )
+       )
+    && Array.length(mux.pending) == 0;
+  let queued = !Mux.sendAction(~actionId=id, ~action, mux)
+    && Array.length(mux.pending) == 1 && fst(mux.pending[0]) == id;
+  Mux.dispose(mux);
+  BrowserTestUtils.assertTrue(
+    ~label="Only UUID action IDs reach the transport queue",
+    rejected && queued,
+    ~details="A malformed action ID was accepted or the original UUID was lost",
+  );
+};
+
 let testPrivateOnline = () => {
   module P = PrivateProbe;
   let confirmed = ref("initial");
@@ -1007,11 +1039,21 @@ let testPrivateOnline = () => {
   );
   P.Controller.setConnectionHandle(Some(mux));
   let writes = ref(0);
+  let keys = ref([||]);
   let send = frame => {
     let json = StoreJson.tryParse(frame)->Option.get;
     let field = fieldName =>
       StoreJson.requiredField(~json, ~fieldName, ~decode=Melange_json.Primitives.string_of_json);
-    if (field("type") == "command" && field("channel") == "table") {incr(writes)};
+    if (field("type") == "command" && field("channel") == "table") {
+      incr(writes);
+      let sequence = StoreJson.requiredField(
+        ~json, ~fieldName="sequence", ~decode=Melange_json.Primitives.int_of_json,
+      );
+      let key = field("actionId");
+      if (sequence == writes^ && UUID.isValidKey(key)) {
+        keys := (keys^)->Js.Array.concat(~other=[|key|]);
+      };
+    };
   };
   mux.owner.websocket = Some(testWire(~readyState=1, ~send, ~close=() => (), ()));
   let rejected = promise => promise |> then_(_ => resolve(false)) |> catch(_ => resolve(true));
@@ -1030,9 +1072,10 @@ let testPrivateOnline = () => {
   snapshot("80");
   Mux.disconnect(mux);
   let offline = rejected(dispatch());
-  let queued = Mux.sendAction(~actionId="stale", ~action=ProbeSchema.action_to_json("bet"), mux);
+  let queued = Mux.sendAction(~actionId=UUID.make(), ~action=ProbeSchema.action_to_json("bet"), mux);
   mux.owner.onConnected();
   let safe = !queued && Array.length(mux.pending) == 0 && writes^ == 2
+    && Array.length(keys^) == 2 && (keys^)[0] == id && (keys^)[1] != id
     && confirmed^ == "80" && P.serializeSnapshot("80") == "null"
     && Hashtbl.length(P.pendingActions) == 0 && Hashtbl.length(P.commands) == 0
     && P.Controller.getBroadcastChannel() == None && P.status().pendingPersistence == 0
@@ -1282,6 +1325,7 @@ let run = () => {
   |> then_(_ => testPersistenceOpsRunInOrder())
   |> then_(_ => testPersistenceFailure())
   |> then_(_ => testAckSettlement())
+  |> then_(_ => testActionIds())
   |> then_(_ => testPrivateOnline())
   |> then_(_ => testBootFailure())
   |> then_(_ => testPrunableAckedActionIdsHandleMalformedUuid())

@@ -62,6 +62,8 @@ let handle = (t: Middleware.t, ~token, request) =>
       Middleware.assoc_string("type", frame),
       Middleware.assoc_string("subscription", frame),
     ) {
+    | (Some("mutation"), _) when Middleware.action_id_of_frame(frame) == None =>
+      Dream.respond(~status=`Bad_Request, "")
     | (Some(("select" | "mutation") as kind), Some(selection)) =>
       let* resolved = t.resolve_subscription(request, selection);
       switch (resolved) {
