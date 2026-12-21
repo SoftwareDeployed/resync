@@ -5,6 +5,7 @@
   middleware_behavior_test
   action_id_test
   transport_contract_test
+  delivery_test
   cloudflare_compat_test
   action_store_test
   test_db)
