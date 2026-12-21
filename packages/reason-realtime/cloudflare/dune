@@ -2,4 +2,4 @@
  (target worker)
  (module_systems (esm "re.js"))
  (preprocess (pps melange.ppx))
- (libraries melange.js))
+ (libraries melange.js universal_reason_react_uuid_js))

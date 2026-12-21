@@ -866,6 +866,11 @@ let assoc_json key = function
   | `Assoc fields -> List.assoc_opt key fields
   | _ -> None
 
+let action_id_of_frame json =
+  match assoc_string "actionId" json with
+  | Some id when UUID.isValidKey id -> Some id
+  | _ -> None
+
 let handle_json_message_with_io ?connection_id t request current_channels json ~send ~close
     ~subscribe ~unsubscribe =
   let label =
@@ -922,7 +927,7 @@ let handle_json_message_with_io ?connection_id t request current_channels json ~
       log "%sunsubscribe.missing_channel" label;
       Lwt.return current_channels)
   | Some "mutation" -> (
-      match (assoc_string "actionId" json, assoc_json "action" json) with
+      match (action_id_of_frame json, assoc_json "action" json) with
       | Some action_id, Some action -> (
           let mutation_name =
             match action with
@@ -948,7 +953,10 @@ let handle_json_message_with_io ?connection_id t request current_channels json ~
                 label mutation_name action_id channel;
               let run_and_ack () =
                 let* result =
-                  run_mutation_with_guard t request ~action_id ~mutation_name action
+                  (* Match PostgreSQL UUID equality in every ledger, but echo
+                     the original spelling for the caller's ack correlation. *)
+                  run_mutation_with_guard t request
+                    ~action_id:(String.lowercase_ascii action_id) ~mutation_name action
                 in
                 let* next =
                   send_mutation_result ~send ~channel ~action_id current_channels result
@@ -976,17 +984,16 @@ let handle_json_message_with_io ?connection_id t request current_channels json ~
                | None -> run_and_ack ()
                  )
          )
-      | _ ->
-          let action_id =
-            match assoc_string "actionId" json with
-            | Some action_id -> action_id
-            | None -> ""
+      | id, _ ->
+          let action_id = Option.value ~default:"" id in
+          let error =
+            match id, assoc_json "actionId" json with
+            | None, Some _ -> "Invalid mutation frame: actionId must be a valid UUID"
+            | _ -> "Invalid mutation frame"
           in
-          log "%smutation.invalid_frame action=%s" label action_id;
+          log "%smutation.invalid_frame" label;
           let* () =
-            send
-              (ack_message ~channel:(get_channel ()) ~action_id ~status:"error"
-                 ~error:"Invalid mutation frame" ())
+            send (ack_message ~channel:(get_channel ()) ~action_id ~status:"error" ~error ())
           in
           let* () = close () in
           Lwt.return current_channels
@@ -1037,8 +1044,7 @@ let handle_message_with_io ?connection_id t request current_channels message ~se
   incr message_count;
   log_stats t;
   let start = Unix.gettimeofday () in
-  log "%smessage.received len=%d preview=%s" label (String.length message)
-    (String.sub message 0 (min 200 (String.length message)));
+  log "%smessage.received len=%d" label (String.length message);
   let result =
     match message with
     | "ping" ->
