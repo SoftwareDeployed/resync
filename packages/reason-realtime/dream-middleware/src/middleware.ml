@@ -23,14 +23,28 @@ type t = {
 let create ~adapter ~resolve_subscription ~load_snapshot ?handle_mutation
     ?handle_mutation_without_db ?dispatch_mutation ?validate_mutation
     ?handle_media ?handle_disconnect
-    ?(action_store = (module Sql_action_store : Action_store.S))
+    ?action_store ?authorize_action ?scoped_action_store
     ?(use_db = Dream.sql) () =
+  if Option.is_some action_store && Option.is_some authorize_action then
+    invalid_arg "Use scoped_action_store with authorize_action, not action_store";
+  if Option.is_some scoped_action_store && Option.is_none authorize_action then
+    invalid_arg "scoped_action_store requires authorize_action";
+  if Option.is_some scoped_action_store && Option.is_none dispatch_mutation
+     && Option.is_none handle_mutation && Option.is_some handle_mutation_without_db then
+    invalid_arg "scoped_action_store requires a database handler";
+  let action_store =
+    Option.value action_store ~default:(module Sql_action_store : Action_store.S)
+  in
+  let scoped_action_store =
+    Option.value scoped_action_store ~default:(module Sql_action_store : Action_store.Scoped)
+  in
   let membership =
     Membership.create ~adapter ~handle_disconnect ~make_delivery:Connection.make_delivery
   in
   let broadcast = Membership.broadcast_fn membership in
   let execute =
-    Actions.create ~broadcast ~action_store ~use_db ~handle_mutation
+    Actions.create ~broadcast ~action_store ~scoped_action_store ~authorize_action
+      ~use_db ~handle_mutation
       ~handle_mutation_without_db ~dispatch_mutation ~validate_mutation
   in
   let media = Option.map (fun handler -> handler broadcast) handle_media in

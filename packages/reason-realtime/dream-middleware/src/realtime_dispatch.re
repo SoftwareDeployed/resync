@@ -21,7 +21,7 @@ let send_result = (~channel, ~action_id, ~send, result) => {
 let mutation = (~execute: Realtime_actions.t, ~channel, ~send, ~close, request, frame) =>
   switch (frame) {
   | Frame.Mutation(_, action) =>
-    let* result = execute(request, action);
+    let* result = execute(request, ~channel, action);
     send_result(~channel, ~action_id=action.action_id, ~send, result);
   | InvalidMutation(action_id, error) =>
     let* () = send(Frame.ack(~channel, ~action_id, ~status="error", ~error, ()));
