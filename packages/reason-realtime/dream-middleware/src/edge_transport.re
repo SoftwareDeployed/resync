@@ -17,24 +17,22 @@ let snapshot = (t: Middleware.t, request, channel) => {
   ));
 };
 
-let mutate = (t, request, channel, frame) => {
+let mutate = (t: Middleware.t, request, channel, frame) => {
   /* Use the normal validation, SQL transaction, action ledger and ack path.
      An unknown outcome must never be turned into a successful ack. */
   let result = ref(None);
-  let* _ =
-    Middleware.handle_json_message_with_io(
-      t,
+  let* () =
+    Realtime_dispatch.mutation(
+      ~execute=t.execute,
+      ~channel,
       request,
-      [channel],
-      frame,
+      Realtime_frame.decode_mutation(frame),
       ~send=
         message => {
           result := Some(Yojson.Basic.from_string(message));
           Lwt.return_unit;
         },
       ~close=() => Lwt.return_unit,
-      ~subscribe=_ => Lwt.return_none,
-      ~unsubscribe=_ => Lwt.return_unit,
     );
   switch (result^) {
   | Some(ack) when Middleware.assoc_string("type", ack) == Some("ack") =>

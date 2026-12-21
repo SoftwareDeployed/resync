@@ -1,1 +1,4 @@
-let () = Alcotest.run "dream-middleware" [ Middleware_behavior_test.suite; Action_id_test.suite; Action_store_test.suite; Cloudflare_compat_test.suite ]
+let () =
+  Alcotest.run "dream-middleware"
+    [ Middleware_behavior_test.suite; Action_id_test.suite; Transport_contract_test.suite;
+      Delivery_test.suite; Action_store_test.suite; Cloudflare_compat_test.suite ]
