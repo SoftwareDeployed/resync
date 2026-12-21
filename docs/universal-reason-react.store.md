@@ -569,8 +569,8 @@ This means SSR stays server-first and there is no promise-gated boot path.
 
 - `dispatch(action)` reduces optimistically
 - the typed action is serialized and stored in the IndexedDB action ledger
-- the runtime sends `{type: "mutation", actionId, action}` over the websocket
-- server responds with `{type: "ack", actionId, status, error?}`
+- the runtime sends `{type: "mutation", channel, actionId, action}` over the websocket
+- server responds with `{type: "ack", channel, actionId, status, error?}`
 - successful acks mark the action as acknowledged without applying the reducer a second time
 - snapshots and patches advance confirmed state from server-delivered data
 - optimistic state is rebuilt from confirmed state plus remaining pending actions
@@ -580,6 +580,20 @@ UUID, even for identical payloads sent after a reconnect. A new dispatch
 gets a new ID. Low-level callers must supply a valid hyphenated UUID
 (version 1–8, RFC 9562 variant). A malformed key fails locally instead of
 being queued or replaced. Private commands send `sequence` separately.
+
+The client matches the UUID case-insensitively and checks the channel.
+Only the subscription that sent the write receives the first matching
+`ok` or `error`, even when sibling listeners share its channel. Disposal
+and disconnect release the pending route. Use `Multiplexed.sendMutation`
+with the originating subscription for low-level writes on a shared handle;
+the legacy `sendAction` cannot pick between multiple subscriptions.
+
+The offline-first runtime owns retry scheduling; the socket does not queue
+a second copy. On reconnect it reconciles pending writes with the scoped
+IndexedDB ledger. If a peer tab already settled a row, the original caller
+gets that result without reopening the row. If both tabs send concurrently,
+the server still needs an execution guard. `PrivateOnline` never takes this
+path: a lost reply leaves an unknown outcome and requires a fresh snapshot.
 
 A server acknowledgment settles the mutation even if recording its status locally fails.
 Storage is best effort: a failed write is logged and a queued action may not survive
