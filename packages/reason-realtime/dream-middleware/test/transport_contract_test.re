@@ -108,6 +108,75 @@ let concurrent = () => {
   Alcotest.(check(int, "one execution", 1, calls^));
 };
 
+let concurrent_commit = () => {
+  let calls = ref(0);
+  let effects = ref(0);
+  let order = ref([]);
+  let (gate, release) = Lwt.task();
+  let runtime = F.make_runtime(
+    ~handle_mutation_without_db=(_, _, ~action_id as _, ~mutation_name as _, _) => {
+      incr(calls);
+      let* () = gate;
+      Lwt.return(Mutation_result.Ack_after_commit(() => {
+        incr(effects);
+        order := ["effect", ...order^];
+        Lwt.return_unit;
+      }));
+    },
+    F.Fake_adapter.create(),
+  );
+  let request = frame(54);
+  let ack = Middleware.ack_message(~channel="scope", ~action_id=F.action_id(54), ~status="ok", ());
+  Lwt_main.run({
+    let first = socket(runtime, request, ~on_send=_ => order := ["ack", ...order^], ());
+    let retry = edge(runtime, request);
+    let abandoned = socket(runtime, request, ());
+    Lwt.cancel(abandoned);
+    Alcotest.(check(bool, "original is still running", true, Lwt.is_sleeping(first)));
+    Alcotest.(check(bool, "edge awaits original", true, Lwt.is_sleeping(retry)));
+    Lwt.wakeup_later(release, ());
+    let* (_, replies) = first;
+    Alcotest.(check(list(string), "original ack", [ack], replies));
+    let* response = retry;
+    let* () = check_edge(response, ack, ~snapshot=true);
+    let* (_, replay) = socket(runtime, request, ());
+    Alcotest.(check(list(string), "later replay", [ack], replay));
+    Lwt.return_unit;
+  });
+  Alcotest.(check(int, "one execution", 1, calls^));
+  Alcotest.(check(int, "only the original gets the effect", 1, effects^));
+  Alcotest.(check(list(string), "original acknowledgement before effect", ["ack", "effect"], List.rev(order^)));
+};
+
+let runtime_receipts = () => {
+  let calls = ref(0);
+  let make = () => F.make_runtime(
+    ~handle_mutation_without_db=(_, _, ~action_id as _, ~mutation_name as _, _) => {
+      incr(calls);
+      if (calls^ == 1) {
+        Lwt.return(Mutation_result.NoAck);
+      } else if (calls^ == 2) {
+        Lwt.fail_with("handler failed");
+      } else {
+        Lwt.return(Mutation_result.Ack(Ok(())));
+      };
+    },
+    F.Fake_adapter.create(),
+  );
+  let first = make();
+  let send = runtime => snd(Lwt_main.run(socket(runtime, frame(55), ())));
+  Alcotest.(check(list(string), "NoAck releases claim", [], send(first)));
+  let error = Middleware.ack_message(
+    ~channel="scope", ~action_id=F.action_id(55), ~status="error",
+    ~error=Printexc.to_string(Failure("handler failed")), (),
+  );
+  Alcotest.(check(list(string), "retry can fail", [error], send(first)));
+  Alcotest.(check(list(string), "failure retained", [error], send(first)));
+  let ok = Middleware.ack_message(~channel="scope", ~action_id=F.action_id(55), ~status="ok", ());
+  Alcotest.(check(list(string), "other runtime is independent", [ok], send(make())));
+  Alcotest.(check(int, "handler count", 3, calls^));
+};
+
 let no_ack = () => {
   let calls = ref(0);
   let order = ref([]);
@@ -175,6 +244,8 @@ let suite = (
     Alcotest.test_case("legacy and JSON frames", `Quick, frames),
     Alcotest.test_case("both transports validate before execution", `Quick, validation),
     Alcotest.test_case("concurrent edge and socket rejection replay", `Quick, concurrent),
+    Alcotest.test_case("concurrent retries do not repeat commit effects", `Quick, concurrent_commit),
+    Alcotest.test_case("runtime-local retries and exception replay", `Quick, runtime_receipts),
     Alcotest.test_case("NoAck, retry and one post-ack effect", `Quick, no_ack),
     Alcotest.test_case("first and last listener transitions", `Quick, membership),
   ],

@@ -14,29 +14,6 @@ type dispatch_mutation =
   (db, ~mutation_name: string, Yojson.Basic.t) => option(Lwt.t(result(unit, string)));
 type t = (Dream.request, Realtime_frame.mutation) => Lwt.t(Mutation_result.t);
 
-/* Install the promise before invoking a handler that may yield. Only retain
-   the final ack, not an effect or the submitted action. */
-let in_memory = (receipts, ~mutation_name, ~action_id, run) => {
-  let key = (mutation_name, action_id);
-  switch (Hashtbl.find_opt(receipts, key)) {
-  | Some(promise) => promise
-  | None =>
-    let (pending, wake) = Lwt.wait();
-    Hashtbl.add(receipts, key, pending);
-    Lwt.async(() => {
-      let* result = Lwt.catch(run, exn => Lwt.return(Ack(Error(Printexc.to_string(exn)))));
-      switch (result) {
-      | NoAck => Hashtbl.remove(receipts, key)
-      | Ack_after_commit(_) => Hashtbl.replace(receipts, key, Lwt.return(Ack(Ok(()))))
-      | Ack(_) => Hashtbl.replace(receipts, key, Lwt.return(result))
-      };
-      Lwt.wakeup_later(wake, result);
-      Lwt.return_unit;
-    });
-    pending;
-  };
-};
-
 let create = (
   ~broadcast: broadcast_fn,
   ~action_store: (module Action_store.S),
@@ -47,13 +24,19 @@ let create = (
   ~validate_mutation,
 ): t => {
   module Store = (val action_store: Action_store.S);
-  let receipts = Hashtbl.create(128);
+  let receipts = In_memory_action_store.create();
 
   let execute = (request, ~action_id, ~mutation_name, action) =>
     switch (dispatch_mutation, handle_mutation, handle_mutation_without_db) {
     | (None, None, Some(handler)) =>
-      in_memory(receipts, ~mutation_name, ~action_id, () =>
-        handler(broadcast, request, ~action_id, ~mutation_name, action)
+      /* The original owns the post-ack callback. A disconnected caller
+         must not cancel a running write or invalidate the shared receipt.
+         Unlike a rolled-back DB transaction, a no-DB exception is final. */
+      In_memory_action_store.with_receipts(receipts, ~mutation_name, ~action_id, () =>
+        Lwt.catch(
+          () => Lwt.no_cancel(handler(broadcast, request, ~action_id, ~mutation_name, action)),
+          exn => Lwt.return(Ack(Error(Printexc.to_string(exn)))),
+        )
       )
     | _ =>
       let guarded = db =>
