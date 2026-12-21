@@ -57,13 +57,15 @@ let make_runtime
   ?(resolve_subscription = fun _request selection -> Lwt.return_some selection)
   ?(load_snapshot = fun _request channel ->
     Lwt.return (Printf.sprintf "{\"channel\":\"%s\"}" channel))
-  ?handle_mutation ?handle_mutation_without_db ?handle_media ?(action_store = (module In_memory_action_store : Action_store.S))
+  ?handle_mutation ?handle_mutation_without_db ?handle_media ?handle_disconnect
+  ?validate_mutation ?dispatch_mutation ?(action_store = (module In_memory_action_store : Action_store.S))
   ?(use_db = fun _request _callback ->
     Alcotest.fail "Unexpected database access in middleware test")
   adapter_state =
   let packed = Adapter.pack (module Fake_adapter) adapter_state in
   Middleware.create ~adapter:packed ~resolve_subscription ~load_snapshot
-  ?handle_mutation ?handle_mutation_without_db ?handle_media ~action_store ~use_db ()
+  ?handle_mutation ?handle_mutation_without_db ?handle_media ?handle_disconnect
+  ?validate_mutation ?dispatch_mutation ~action_store ~use_db ()
 
 let rec wait_until ?(remaining = 100) predicate =
   if predicate () then Lwt.return_unit

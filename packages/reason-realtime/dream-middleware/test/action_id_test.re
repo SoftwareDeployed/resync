@@ -35,7 +35,8 @@ let receive = (runtime, id) => {
 
 let reject = () => {
   let dbCalls = ref(0);
-  let app = Fixture.make_runtime(
+  let runtime = Fixture.make_runtime(
+    ~validate_mutation=(_, _) => Alcotest.fail("Unexpected validation"),
     ~resolve_subscription=(_, _) => Alcotest.fail("Unexpected edge resolution"),
     ~use_db=(_, _) => {
       incr(dbCalls);
@@ -43,10 +44,6 @@ let reject = () => {
     },
     Fixture.Fake_adapter.create(()),
   );
-  let runtime: Middleware.t = {
-    ...app,
-    validate_mutation: Some((_, _) => Alcotest.fail("Unexpected validation")),
-  };
   let error = Middleware.ack_message(
     ~channel="scope", ~action_id="", ~status="error",
     ~error="Invalid mutation frame: actionId must be a valid UUID", (),
