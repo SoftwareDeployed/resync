@@ -5,9 +5,10 @@
   Adapter Middleware Cloudflare_compat Edge_transport
   Realtime_frame Realtime_dispatch Realtime_actions
   Realtime_delivery Realtime_membership Realtime_connection
-  Mutation_result Action_store Sql_action_store In_memory_action_store
+  Mutation_result Action_claim Action_store Action_guard Scoped_receipts Sql_action_store In_memory_action_store
   Server_builder Mutation_json)
+ (private_modules Scoped_receipts)
  (modules_without_implementation action_store)
  (wrapped false)
-  (libraries universal_reason_react_router_native universal_reason_react_uuid_native dream eqaf lwt.unix caqti caqti.classic caqti-lwt)
+  (libraries universal_reason_react_router_native universal_reason_react_uuid_native dream digestif eqaf mtime.clock lwt.unix caqti caqti.classic caqti-lwt)
   (instrumentation (backend bisect_ppx)))

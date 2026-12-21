@@ -77,6 +77,8 @@ let with_middleware
     ?handle_mutation
     ?handle_mutation_without_db
     ?dispatch_mutation
+    ?authorize_action
+    ?scoped_action_store
     ?validate_mutation
     ?handle_media
     ?handle_disconnect
@@ -87,7 +89,8 @@ let with_middleware
       let middleware =
         Middleware.create ~adapter ~resolve_subscription ~load_snapshot
           ?handle_mutation ?handle_mutation_without_db ?dispatch_mutation
-          ?validate_mutation ?handle_media ?handle_disconnect ()
+          ?authorize_action ?scoped_action_store ?validate_mutation
+          ?handle_media ?handle_disconnect ()
       in
       let extra_routes =
         Cloudflare_compat.addFrameRoute ~enabled:t.cloudflare ~token:edge_token middleware t.extra_routes

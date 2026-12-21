@@ -15,7 +15,7 @@ Goal: a lost connection must stop play and offer recovery. The longer-term targe
 
 ## Current stack
 
-Merge in dependency order: [#13](https://github.com/SoftwareDeployed/resync/pull/13) → [#14](https://github.com/SoftwareDeployed/resync/pull/14) → [#16](https://github.com/SoftwareDeployed/resync/pull/16) → [#17](https://github.com/SoftwareDeployed/resync/pull/17) → [#18](https://github.com/SoftwareDeployed/resync/pull/18) → [#19](https://github.com/SoftwareDeployed/resync/pull/19) → [#20](https://github.com/SoftwareDeployed/resync/pull/20) → [#22](https://github.com/SoftwareDeployed/resync/pull/22) → [#25](https://github.com/SoftwareDeployed/resync/pull/25) → [#26](https://github.com/SoftwareDeployed/resync/pull/26) → [#27](https://github.com/SoftwareDeployed/resync/pull/27) → `resync/action-ack-routing`. #13 supplies the generated `RouteHandles.Stream.href()` and Dream binding for poker as part of the six-demo router stack. #14 adds the corresponding edge transport inventory. Review A–D against #14, not against `main`, to exclude the earlier stack from the poker diff.
+Merge in dependency order: [#13](https://github.com/SoftwareDeployed/resync/pull/13) → [#14](https://github.com/SoftwareDeployed/resync/pull/14) → [#16](https://github.com/SoftwareDeployed/resync/pull/16) → [#17](https://github.com/SoftwareDeployed/resync/pull/17) → [#18](https://github.com/SoftwareDeployed/resync/pull/18) → [#19](https://github.com/SoftwareDeployed/resync/pull/19) → [#20](https://github.com/SoftwareDeployed/resync/pull/20) → [#22](https://github.com/SoftwareDeployed/resync/pull/22) → [#25](https://github.com/SoftwareDeployed/resync/pull/25) → [#26](https://github.com/SoftwareDeployed/resync/pull/26) → [#27](https://github.com/SoftwareDeployed/resync/pull/27) → [#28](https://github.com/SoftwareDeployed/resync/pull/28) → `resync/scoped-action-guards`. #13 supplies the generated `RouteHandles.Stream.href()` and Dream binding for poker as part of the six-demo router stack. #14 adds the corresponding edge transport inventory. Review A–D against #14, not against `main`, to exclude the earlier stack from the poker diff.
 
 Do not replay [#7](https://github.com/SoftwareDeployed/resync/pull/7): its equity commit `82f8a2c` has the same stable patch ID as `800fcfb`, already merged through [#15](https://github.com/SoftwareDeployed/resync/pull/15). The older PR branch also carries unrelated pre-rebase history. No branch needs to be deleted or rewritten.
 
@@ -85,14 +85,14 @@ The target is **one committed effect per authenticated key within the ledger's r
 
 - [x] Use `In_memory_action_store` for no-DB handlers with one receipt table per middleware runtime. Give only the original caller the after-commit callback, including when an edge request races the socket. Cover cancellation, failed outcomes, `NoAck` and independent runtimes.
 
-### R2b — Scope and persist execution guards · after R2a and the remaining R1 work
+### R2b — Scope and persist execution guards · stacked on [#28](https://github.com/SoftwareDeployed/resync/pull/28)
 
-- [ ] Extend `Action_store` rather than adding a second ledger. Route Dream mutations, edge-forwarded mutations and authorized session commands through one claim/result contract. Retain the `Sql_action_store` transaction path and support existing custom stores.
-- [ ] Authenticate and authorize before looking up a result. Scope the key by server-resolved principal and resource, not socket ID or channel alone. Bind the operation kind and canonical payload fingerprint to that key. Reject a different request under the same key without exposing a prior result or retaining private payloads.
-- [ ] Concurrent duplicates share one execution. Return the original success or business rejection without repeating after-commit hooks or broadcasts. Define when a rolled-back claim may retry; never report an ambiguous commit as a known failure or success.
-- [ ] For PostgreSQL, atomically claim the key, apply the write and save its outcome in one transaction. Provide a migration and rollback path for generic and per-mutation ledgers, legacy rows and restricted runtime roles. Test with two connections, a dropped ack and a process restart on disposable local PostgreSQL.
-- [ ] Bound in-memory receipts and document retention for both backends. Keep the ordered session's last processed sequence independent of reply eviction. Reject stale positions after eviction; resync if the outcome is unavailable. Do not promise restart protection for memory-only stores.
-- [ ] Run the same duplicate, conflict, concurrent delivery, failure, scope-isolation and expiry cases against both backends. Verify `NoAck`, cancellation and late failures cannot repeat a committed effect or overwrite a successful receipt.
+- [x] Extend `Action_store` rather than adding a second ledger. Route Dream mutations, edge-forwarded mutations and authorized session commands through one claim/result contract. Retain the `Sql_action_store` transaction path and support existing custom stores.
+- [x] Authenticate and authorize before looking up a result. Scope the key by server-resolved principal and resource, not socket ID or channel alone. Bind the operation kind and canonical payload fingerprint to that key. Reject a different request under the same key without exposing a prior result or retaining private payloads.
+- [x] Concurrent duplicates share one execution. Return the original success or business rejection without repeating after-commit hooks or broadcasts. Define when a rolled-back claim may retry; never report an ambiguous commit as a known failure or success.
+- [x] For PostgreSQL, atomically claim the key, apply the write and save its outcome in one transaction. Provide a migration and rollback path for generic and per-mutation ledgers, legacy rows and restricted runtime roles. Test with two connections, a dropped ack and a process restart on disposable local PostgreSQL.
+- [x] Bound in-memory receipts and document retention for both backends. Keep the ordered session's last processed sequence independent of reply eviction. Persist it even for business rejections in PostgreSQL. Reject stale positions after eviction or restart; resync if the outcome is unavailable. Do not promise restart protection for memory-only stores.
+- [x] Run the same duplicate, conflict, concurrent delivery, failure, scope-isolation and expiry cases against both backends. Verify `NoAck`, cancellation and late failures cannot repeat a committed effect or overwrite a successful receipt.
 
 ### R3 — Deduplicate inbound events per subscriber · after R2
 
@@ -107,7 +107,7 @@ The target is **one committed effect per authenticated key within the ledger's r
 
 - [ ] Add opt-in attach/detach lifecycle in `Realtime_membership` and `Realtime_connection`, wired through `Middleware.create`. Bind a server-assigned session generation to connection and subscription. Keep `handle_disconnect` last-channel semantics for existing callers.
 - [ ] Route authorized commands and replies by explicit subscription, not list order. Preserve old single-channel clients. Use private attach frames rather than logging credentials in `select`. Deliver targeted snapshots and use R3 for private events.
-- [ ] Apply R1 UUID validation to incoming commands before invoking the shared R2 guard. Keep attachment generation and sequence checks separate. Test lost acks, duplicate success and rejection, conflicting payloads and more than 4,096 commands without disconnecting sibling subscriptions.
+- [ ] Apply R1 UUID validation to incoming commands before invoking the shared R2 guard. Keep attachment generation and sequence checks separate. Return the authorized scope's last processed position on attach so a replacement client can continue from it. Test lost acks, duplicate success and rejection, conflicting payloads and more than 4,096 commands without disconnecting sibling subscriptions.
 - [ ] Expire dead connections with a server-side lease independent of player actions. Handle unsubscribe, receive EOF, failed send and expiry idempotently. A late disconnect must not evict a newer attachment. Do not silently drop session-control messages under backpressure; require resync on loss.
 - [ ] Test two participants in one room, two channels on one socket, one leaving, a delayed old close, a failed attach, lease expiry and a surviving sibling subscription. Verify last-channel callbacks still fire once.
 
@@ -122,7 +122,7 @@ The target is **one committed effect per authenticated key within the ledger's r
 ### I — Move the UI to the shared store · after H
 
 - [ ] Define `PokerStore` with `buildSynced` and the private policy. Map authoritative snapshots to visible state, typed commands to mutations, and clocks/AI/replay to scoped events. Drive `HomePage` connectivity from the store. Keep presentation state local.
-- [ ] Use normal store dispatch and subscriptions. No poker-owned ID generator, retry loop or seen-event cache. Verify a duplicated frame cannot apply chips twice, two legitimate events from one hand both render, and a second click on an expired turn is rejected even with a fresh ID.
+- [ ] Use normal store dispatch and subscriptions. Initialize the shared store's command sequence from the authorized attachment. No poker-owned ID generator, retry loop or seen-event cache. Verify a duplicated frame cannot apply chips twice, two legitimate events from one hand both render, and a second click on an expired turn is rejected even with a fresh ID.
 - [ ] Distinguish connecting, restoring, playable, disconnected and expired. Suppress placeholder lobby data and controls until authenticated. Keep the resume secret tab-local, clear it on revocation, and do not retry rejected restores indefinitely. Never replay a bet.
 - [ ] Switch one client at a time behind a rollout flag. Test independent browsers and same-origin tabs, SSR hydration, loss while acting, temporary network loss, return from sleep, manual reconnect, archive ownership and an unrelated query sharing the connection. Assert one socket and no private state leakage.
 
@@ -144,6 +144,12 @@ dune runtest packages/reason-realtime/cloudflare/test
 dune exec packages/realtime-schema/test/realtime_schema_codegen_test.exe
 pnpm run store:test:browser
 pnpm run video-chat:test:browser
+
+# R2b: private disposable PostgreSQL, no DB_URL or application schema needed.
+# Run as non-root with initdb, pg_ctl and psql on PATH.
+testdir=packages/reason-realtime/dream-middleware/test
+dune build "$testdir/scoped_postgres_test.exe"
+bash "$testdir/postgres/run.sh" "_build/default/$testdir/scoped_postgres_test.exe"
 
 # H–J: poker parity and cutover
 dune build @poker-app @poker-server
