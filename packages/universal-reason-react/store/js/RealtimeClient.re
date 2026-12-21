@@ -6,11 +6,12 @@ let setActionId = (dict, actionId) => {
 };
 
 [@melange_only]
-let mutationFrameString = (actionId: string, action: StoreJson.json) =>
+let mutationFrameString = (~channel=?, actionId: string, action: StoreJson.json) =>
   StoreJson.stringify(
     json => json,
     StoreJson.Object.make(dict => {
       StoreJson.Object.setString(dict, "type", "mutation");
+      Option.iter(StoreJson.Object.setString(dict, "channel"), channel);
       setActionId(dict, actionId);
       StoreJson.Object.setJson(dict, "action", action);
     }),
@@ -31,7 +32,7 @@ let commandFrameString = (~channel, ~actionId, ~sequence, ~action) =>
   );
 
 [@native_only]
-let mutationFrameString = (_actionId, _action) => "";
+let mutationFrameString = (~channel as _=?, _actionId, _action) => "";
 
 [@melange_only]
 let selectFrameString = (subscription: string, updatedAt: float) =>
@@ -291,6 +292,14 @@ module Socket = {
   type closeEvent;
   [@mel.get] external closeCode: closeEvent => int = "code";
 
+  /* One write belongs to one subscription, even when several callbacks
+     share a broadcast channel. Keep no action payloads here. */
+  type pending_ack = {
+    actionId: string,
+    origin: subscription_callbacks,
+    expiry: int,
+  };
+
   /* Multiplexed connection state - shared across all subscriptions */
   type multiplexed_state = {
     key: string,
@@ -300,7 +309,7 @@ module Socket = {
     mutable openingTimeoutId: option(int),
     mutable unlisten: unit => unit,
     mutable onConnected: unit => unit,
-    mutable onAck: option((string, string, option(string)) => unit),
+    pendingAcks: Hashtbl.t(string, pending_ack),
     mutable manual: bool,
     mutable closeCode: int,
     mutable pingIntervalId: option(int),
@@ -330,7 +339,7 @@ module Socket = {
     manual: false,
     closeCode: 1006,
     onConnected: () => (),
-    onAck: None,
+    pendingAcks: Hashtbl.create(8),
     pingIntervalId: None,
     reconnectTimeoutId: None,
     subscriptions: Js.Dict.empty(),
@@ -383,7 +392,19 @@ module Socket = {
     state.openingTimeoutId = None;
   };
 
+  let forgetAcks = (state, matches) =>
+    Hashtbl.filter_map_inplace((_, pending) =>
+      if (matches(pending.origin)) {
+        clearTimeout(pending.expiry);
+        None;
+      } else {
+        Some(pending);
+      },
+      state.pendingAcks,
+    );
+
   let disposeState = state => {
+    forgetAcks(state, _ => true);
     state.isClosing = true;
     state.isConnecting = false;
     state.probe.canceled = true;
@@ -436,6 +457,57 @@ module Socket = {
   let activeCallbacks = callbacks =>
     callbacks->Js.Array.filter(~f=callbacks => !callbacks.disposed.contents);
 
+  let sendWrite = (state, origin: subscription_callbacks, ~actionId, ~sequence, ~action) => {
+    let key = String.lowercase_ascii(actionId);
+    let previous = Hashtbl.find_opt(state.pendingAcks, key);
+    switch (previous) {
+    | _ when origin.disposed^ || state.manual != Option.is_some(sequence) => false
+    | Some(pending) when pending.origin !== origin => false
+    | _ =>
+      let channel = origin.channel;
+      let frame = switch (sequence) {
+      | Some(sequence) => commandFrameString(~channel, ~actionId, ~sequence, ~action)
+      | None => mutationFrameString(~channel, actionId, action)
+      };
+      if (sendFrame(state, frame)) {
+        /* Store retries own their deadlines. Also bound unanswered writes
+           for standalone clients without a store (e.g. NoAck). */
+        Option.iter(pending => clearTimeout(pending.expiry), previous);
+        let expiry = setTimeout(
+          () => Hashtbl.remove(state.pendingAcks, key),
+          StoreActionLedger.ackTimeoutMs * (StoreActionLedger.maxRetries + 1),
+        );
+        let original = switch (previous) {
+        | Some(pending) => pending.actionId
+        | None => actionId
+        };
+        Hashtbl.replace(state.pendingAcks, key, {actionId: original, origin, expiry});
+        true;
+      } else {
+        false;
+      };
+    };
+  };
+
+  let routeAck = (state, json) => {
+    let text = name =>
+      Option.bind(StoreJson.field(json, name), StoreJson.tryDecode(Melange_json.Primitives.string_of_json));
+    switch (text("actionId"), text("channel"), text("status")) {
+    | (Some(id), Some(channel), Some(("ok" | "error") as status)) when UUID.isValidKey(id) =>
+      let key = String.lowercase_ascii(id);
+      switch (Hashtbl.find_opt(state.pendingAcks, key)) {
+      | Some({actionId, origin, expiry}) when !origin.disposed^ && origin.channel == channel =>
+        /* Consume before calling user code: a duplicate in this very batch
+           must not reach either this caller or a sibling. */
+        Hashtbl.remove(state.pendingAcks, key);
+        clearTimeout(expiry);
+        origin.onAck(actionId, status, text("error"));
+      | _ => ()
+      }
+    | _ => ()
+    };
+  };
+
   /* Route message to the correct subscription based on channel */
   let rec routeMessage = (state, json: StoreJson.json) => {
     let messageKind =
@@ -459,13 +531,7 @@ module Socket = {
       }
     | Some("pong") => updateLastPong(state)
     | _ when state.stream != None => Option.iter(stream => stream.onFrame(json), state.stream)
-    | Some("ack") when !state.manual && state.onAck != None =>
-      let field = fieldName =>
-        Option.bind(StoreJson.field(json, fieldName), StoreJson.tryDecode(Melange_json.Primitives.string_of_json));
-      switch (field("actionId"), field("status"), state.onAck) {
-      | (Some(id), Some(status), Some(handle)) => handle(id, status, field("error"))
-      | _ => ()
-      }
+    | Some("ack") => routeAck(state, json)
     | _ =>
       switch (StoreJson.field(json, "channel")) {
       | Some(rawChannel) =>
@@ -492,11 +558,6 @@ module Socket = {
               | Some("snapshot") =>
                 let payload = StoreJson.requiredField(~json, ~fieldName="payload", ~decode=value => value);
                 callbacks.onSnapshot(payload);
-              | Some("ack") =>
-                let actionId = StoreJson.requiredField(~json, ~fieldName="actionId", ~decode=Melange_json.Primitives.string_of_json);
-                let status = StoreJson.requiredField(~json, ~fieldName="status", ~decode=Melange_json.Primitives.string_of_json);
-                let error = StoreJson.optionalField(~json, ~fieldName="error", ~decode=Melange_json.Primitives.string_of_json);
-                callbacks.onAck(actionId, status, error);
               | Some("custom") =>
                 let payload = StoreJson.requiredField(~json, ~fieldName="payload", ~decode=value => value);
                 switch (callbacks.onCustom) {
@@ -718,6 +779,7 @@ module Socket = {
     channel: string,
     channelId: string,
     callbackId: string,
+    sendWrite: (~actionId: string, ~sequence: option(int), ~action: StoreJson.json) => bool,
     send: string => bool,
     dispose: unit => unit,
     disposedRef: ref(bool),
@@ -810,10 +872,12 @@ module Socket = {
       channel: subscription,
       channelId,
       callbackId,
+      sendWrite: sendWrite(state, callbacks),
       send: frame => !disposedRef.contents && sendFrame(state, frame),
       dispose: () => {
         if (!disposedRef.contents) {
           disposedRef := true;
+          forgetAcks(state, origin => origin === callbacks);
           let remaining =
             switch (Js.Dict.get(state.subscriptions, channelId)) {
             | Some(callbacks) =>
@@ -834,7 +898,10 @@ module Socket = {
   };
 
   let sendAction = (~handle: connection_handle, ~actionId: string, ~action: StoreJson.json) =>
-    handle.send(mutationFrameString(actionId, action));
+    handle.sendWrite(~actionId, ~sequence=None, ~action);
+
+  let sendCommand = (~handle: connection_handle, ~actionId, ~sequence, ~action) =>
+    handle.sendWrite(~actionId, ~sequence=Some(sequence), ~action);
 
   let sendOwnedFrame = sendFrame;
   let sendFrame = (~handle: connection_handle, ~frame: string) =>

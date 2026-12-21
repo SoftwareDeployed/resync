@@ -59,6 +59,46 @@ let frames = () => {
   )]);
 };
 
+let mutation_routing = () => {
+  let calls = ref(0);
+  let runtime = F.make_runtime(
+    ~handle_mutation_without_db=(_, _, ~action_id as _, ~mutation_name as _, _) => {
+      incr(calls);
+      Lwt.return(Mutation_result.Ack(Ok(())));
+    },
+    F.Fake_adapter.create(),
+  );
+  let write = (n, target) => {
+    let message = Printf.sprintf(
+      {|{"type":"mutation","channel":%s,"actionId":"%s","action":{"kind":"save"}}|},
+      target, F.action_id(n),
+    );
+    Lwt_main.run(socket(runtime, message, ()));
+  };
+  let ack = (n, channel) => Middleware.ack_message(
+    ~channel, ~action_id=F.action_id(n), ~status="ok", (),
+  );
+  let check = Alcotest.(check(pair(bool, list(string))));
+  check("origin, not the most recent select", (false, [ack(60, "other")]), write(60, {|"other"|}));
+  check("same receipt, reply to retrying channel", (false, [ack(60, "scope")]), write(60, {|"scope"|}));
+  check("legacy write", (false, [ack(61, "scope")]), Lwt_main.run(socket(runtime, frame(61), ())));
+  let rejected = Middleware.ack_message(
+    ~channel="absent", ~action_id=F.action_id(62), ~status="error", ~error="Not subscribed", (),
+  );
+  check("unknown channel never falls back", (false, [rejected]), write(62, {|"absent"|}));
+  List.iter(target => {
+    let (closed, _) = write(63, target);
+    Alcotest.(check(bool, "invalid channel is not a legacy write", true, closed));
+  }, ["null", "42", {|""|}]);
+  let forwarded = channel => F.edge_request(runtime, Printf.sprintf(
+    {|{"type":"mutation","actionId":"%s","subscription":"other","channel":"%s","action":{"kind":"save"}}|},
+    F.action_id(64), channel,
+  ));
+  Alcotest.(check(bool, "edge rejects mismatched channel", true, Dream.status(forwarded("scope")) == `Bad_Request));
+  Lwt_main.run(check_edge(forwarded("other"), ack(64, "other"), ~snapshot=true));
+  Alcotest.(check(int, "only selected writes reached the handler once", 3, calls^));
+};
+
 let validation = () => {
   let checks = ref(0);
   let runtime = F.make_runtime(
@@ -242,6 +282,7 @@ let suite = (
   "transport contracts",
   [
     Alcotest.test_case("legacy and JSON frames", `Quick, frames),
+    Alcotest.test_case("route mutation replies to a selected channel", `Quick, mutation_routing),
     Alcotest.test_case("both transports validate before execution", `Quick, validation),
     Alcotest.test_case("concurrent edge and socket rejection replay", `Quick, concurrent),
     Alcotest.test_case("concurrent retries do not repeat commit effects", `Quick, concurrent_commit),
