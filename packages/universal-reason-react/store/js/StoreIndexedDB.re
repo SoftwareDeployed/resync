@@ -118,12 +118,21 @@ let getActionJs = (db: database, id: string) => {
 [@native_only]
 let getActionJs = (_db, _id) => Js.Promise.resolve(Js.Nullable.null);
 
-/* Save action record */
+/* A delayed retry in another tab must not reopen a settled action.
+   Check and update inside the same transaction as the competing writer. */
 [@melange_only]
 let putActionJs = (db: database, record: action_record) =>
   writeTransaction(db, "actions", store => {
-    let _ = IndexedDB.putRaw(store, record);
-    ();
+    let req = IndexedDB.getRaw(store, record.id);
+    IndexedDB.setOnsuccess(req, () =>
+      switch (Js.Nullable.toOption(IndexedDB.resultAsNullable(req))) {
+      | Some(previous: action_record) when previous.status == "acked"
+          || (previous.status == "failed" && record.status != "acked") => ()
+      | _ =>
+        let _ = IndexedDB.putRaw(store, record);
+        ();
+      }
+    );
   });
 
 [@native_only]

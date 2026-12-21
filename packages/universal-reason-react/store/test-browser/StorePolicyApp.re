@@ -15,6 +15,7 @@ let report = (element, outcome) => {
 };
 
 type view = {value: string};
+[@mel.scope "location"] external mode: string = "hash";
 let privateName = "test.private";
 let offlineName = "test.offline";
 let scope = "seat";
@@ -95,7 +96,7 @@ let privateMount = (~dispose) => {
    default policy. This is a positive control for both the wire and IDB. */
 let replay = () => {
   let record = StoreActionLedger.make(
-    ~scopeKey=scope, ~id=UUID.make(),
+    ~scopeKey=scope, ~id="550E8400-E29B-41D4-A716-446655440000",
     ~action=string_to_json("add todo"), (),
   );
   let* () = StoreActionLedger.put(~storeName=offlineName, record);
@@ -109,12 +110,45 @@ let replay = () => {
   });
   let _ = Todos.hydrateStore();
   let* id = acked;
+  /* A late write of a stale pending copy must not reopen a completed row. */
+  let* () = StoreActionLedger.put(~storeName=offlineName, record);
   let* persisted = StoreActionLedger.get(~storeName=offlineName, ~id, ());
+  let* () = Todos.dispatchForMutation("repeat");
+  let* () = Todos.dispatchForMutation("repeat");
   Todos.dispose();
   resolve(switch (persisted) {
   | Some(row: StoreActionLedger.t) => row.status == StoreActionLedger.statusToString(Acked)
   | None => false
   });
+};
+
+/* One tab loses its reply. Its peer picks up the syncing row from the
+   shared ledger; when the first tab reconnects it observes the result. */
+let handoff = (~sender) => {
+  module Store = (val make(~name="test.handoff", ~channel="list:todos", ()));
+  let count = ref(0);
+  let acked = Js.Promise.make((~resolve, ~reject as _) => {
+    let _ = Store.Events.listen(event => switch (event) {
+    | CustomEvent(_) => setAttribute(body, "data-write-sent", "yes")
+    | ActionAcked({actionId, _}) =>
+      incr(count);
+      resolve(. actionId);
+    | _ => ()
+    });
+    ();
+  });
+  let _ = Store.hydrateStore();
+  let* () = Store.whenReady();
+  let* () = sender ? Store.dispatchForMutation("handoff") : resolve();
+  let* id = acked;
+  let* row = StoreActionLedger.get(~storeName="test.handoff", ~id, ());
+  let settled = switch (row) {
+  | Some(row: StoreActionLedger.t) => row.status == "acked" && count^ == 1
+  | None => false
+  };
+  Store.dispose();
+  report(body, settled ? id : "Unsettled handoff");
+  resolve();
 };
 
 let run = () => {
@@ -140,4 +174,10 @@ let run = () => {
   resolve();
 };
 
-run() |> catch(_ => {report(body, "Policy fixture failed"); resolve()}) |> ignore;
+switch (mode) {
+| "#sender" => handoff(~sender=true)
+| "#peer" => handoff(~sender=false)
+| _ => run()
+}
+|> catch(_ => {report(body, "Policy fixture failed"); resolve()})
+|> ignore;
