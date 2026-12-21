@@ -2,7 +2,7 @@
 
 Goal: a lost connection must stop play and offer recovery. The longer-term target is one authenticated, server-authoritative poker subscription on the same Resync transport as other subscriptions in the app. No automatic resubmission of bets, no private table state in shared browser storage, and no changes to existing offline-first defaults.
 
-**How to review:** A–D fix recovery on the bridge. E–F provide the shared lifecycle and private store policy. Next, stack three framework PRs on [#22](https://github.com/SoftwareDeployed/resync/pull/22): **R1 (action identity) → R2 (execution guards) → R3 (event delivery) → G (Dream sessions) → H (poker server) → I (poker UI) → J (cutover)**. Checkboxes mark implemented tasks, not merged releases. Keep the working endpoint until the cutover checks pass.
+**How to review:** A–D fix recovery on the bridge. E–F provide the shared lifecycle and private store policy. The framework work builds on [#22](https://github.com/SoftwareDeployed/resync/pull/22): **R1 (action identity) → Dream middleware split → R2 (execution guards) → R3 (event delivery) → G (Dream sessions) → H (poker server) → I (poker UI) → J (cutover)**. Checkboxes mark implemented tasks, not merged releases. Keep the working endpoint until the cutover checks pass.
 
 ## Review of the recommendation
 
@@ -15,7 +15,7 @@ Goal: a lost connection must stop play and offer recovery. The longer-term targe
 
 ## Current stack
 
-Merge in dependency order: [#13](https://github.com/SoftwareDeployed/resync/pull/13) → [#14](https://github.com/SoftwareDeployed/resync/pull/14) → [#16](https://github.com/SoftwareDeployed/resync/pull/16) → [#17](https://github.com/SoftwareDeployed/resync/pull/17) → [#18](https://github.com/SoftwareDeployed/resync/pull/18) → [#19](https://github.com/SoftwareDeployed/resync/pull/19) → [#20](https://github.com/SoftwareDeployed/resync/pull/20) → [#22](https://github.com/SoftwareDeployed/resync/pull/22). #13 supplies the generated `RouteHandles.Stream.href()` and Dream binding for poker as part of the six-demo router stack. #14 adds the corresponding edge transport inventory. Review A–D against #14, not against `main`, to exclude the earlier stack from the poker diff.
+Merge in dependency order: [#13](https://github.com/SoftwareDeployed/resync/pull/13) → [#14](https://github.com/SoftwareDeployed/resync/pull/14) → [#16](https://github.com/SoftwareDeployed/resync/pull/16) → [#17](https://github.com/SoftwareDeployed/resync/pull/17) → [#18](https://github.com/SoftwareDeployed/resync/pull/18) → [#19](https://github.com/SoftwareDeployed/resync/pull/19) → [#20](https://github.com/SoftwareDeployed/resync/pull/20) → [#22](https://github.com/SoftwareDeployed/resync/pull/22) → [#25](https://github.com/SoftwareDeployed/resync/pull/25) → [#26](https://github.com/SoftwareDeployed/resync/pull/26). #13 supplies the generated `RouteHandles.Stream.href()` and Dream binding for poker as part of the six-demo router stack. #14 adds the corresponding edge transport inventory. Review A–D against #14, not against `main`, to exclude the earlier stack from the poker diff.
 
 Do not replay [#7](https://github.com/SoftwareDeployed/resync/pull/7): its equity commit `82f8a2c` has the same stable patch ID as `800fcfb`, already merged through [#15](https://github.com/SoftwareDeployed/resync/pull/15). The older PR branch also carries unrelated pre-rebase history. No branch needs to be deleted or rewritten.
 
@@ -72,14 +72,22 @@ The target is **one committed effect per authenticated key within the ledger's r
 ### R1 — Give all synced writes one identity contract · after F
 
 - [ ] In `StoreOffline.re` and `RealtimeClient.re`, reuse the existing opaque UUID `actionId` for both `mutation` and `command`. No new required builder option, second key, `UUID:sequence` suffix or application-generated IDs. Local-only stores stay local.
-- [ ] Validate supplied `actionId` values with one shared UUID parser on the client, at the edge and again in Dream. Require the exact 8-4-4-4-12 hex form, an assigned version (1–8) and the RFC 9562 variant. Reject malformed or missing keys before dispatch or ledger access. Never generate a replacement on retry. Compare UUIDs case-insensitively and echo the original spelling in acks.
-- [ ] Cover UUIDv4 and UUIDv7, case-only retries, non-strings, bad separators, version/variant errors, nil, whitespace and `UUID:sequence`. Assert rejected writes do not invoke handlers, enqueue retries or touch the database.
+- [x] Validate supplied `actionId` values with one shared UUID parser on the client, at the edge and again in Dream. Require the exact 8-4-4-4-12 hex form, an assigned version (1–8) and the RFC 9562 variant. Reject malformed or missing keys before dispatch or ledger access. Never generate a replacement on retry. Compare UUIDs case-insensitively and echo the original spelling in acks.
+- [x] Cover UUIDv4 and UUIDv7, case-only retries, non-strings, bad separators, version/variant errors, nil, whitespace and `UUID:sequence`. Assert rejected writes do not invoke handlers, enqueue retries or touch the database.
 - [ ] Preserve the ID through the offline-first ledger, retry, tab handoff and reconnect. Keep `PrivateOnline` memory-only and non-retrying, including the socket queue. Correlate acks with the originating subscription and pending ID; settle each caller once.
 - [ ] Document the wire contract in the store and Dream guides. Test two identical intentional dispatches, redelivery of one dispatch, duplicate and wrong-channel acks, and an uncertain private command followed by reconnect. Verify existing mutation frames and persisted UUIDs still work.
 
-### R2 — Share the server execution guard · after R1
+### Dream middleware split · [#26](https://github.com/SoftwareDeployed/resync/pull/26)
 
-- [ ] Extend `Action_store` rather than adding a second ledger in `Private_session.re`. Route Dream mutations, edge-forwarded mutations and authorized session commands through one claim/result contract. Consolidate `middleware.ml`'s no-DB guard with `In_memory_action_store`; retain the `Sql_action_store` transaction path and support existing custom stores.
+- [x] Separate frame decoding, dispatch, action execution, delivery, membership and connection lifetime. Characterize edge and WebSocket behavior before changing replay semantics.
+
+### R2a — Share in-memory execution and replay · after the split
+
+- [x] Use `In_memory_action_store` for no-DB handlers with one receipt table per middleware runtime. Give only the original caller the after-commit callback, including when an edge request races the socket. Cover cancellation, failed outcomes, `NoAck` and independent runtimes.
+
+### R2b — Scope and persist execution guards · after R2a and the remaining R1 work
+
+- [ ] Extend `Action_store` rather than adding a second ledger. Route Dream mutations, edge-forwarded mutations and authorized session commands through one claim/result contract. Retain the `Sql_action_store` transaction path and support existing custom stores.
 - [ ] Authenticate and authorize before looking up a result. Scope the key by server-resolved principal and resource, not socket ID or channel alone. Bind the operation kind and canonical payload fingerprint to that key. Reject a different request under the same key without exposing a prior result or retaining private payloads.
 - [ ] Concurrent duplicates share one execution. Return the original success or business rejection without repeating after-commit hooks or broadcasts. Define when a rolled-back claim may retry; never report an ambiguous commit as a known failure or success.
 - [ ] For PostgreSQL, atomically claim the key, apply the write and save its outcome in one transaction. Provide a migration and rollback path for generic and per-mutation ledgers, legacy rows and restricted runtime roles. Test with two connections, a dropped ack and a process restart on disposable local PostgreSQL.
@@ -97,7 +105,7 @@ The target is **one committed effect per authenticated key within the ledger's r
 
 ### G — Bind Dream subscriptions to participants · after R3
 
-- [ ] Add opt-in attach/detach lifecycle in `packages/reason-realtime/dream-middleware/src/middleware.ml`. Bind a server-assigned session generation to connection and subscription. Keep `handle_disconnect` last-channel semantics for existing callers.
+- [ ] Add opt-in attach/detach lifecycle in `Realtime_membership` and `Realtime_connection`, wired through `Middleware.create`. Bind a server-assigned session generation to connection and subscription. Keep `handle_disconnect` last-channel semantics for existing callers.
 - [ ] Route authorized commands and replies by explicit subscription, not list order. Preserve old single-channel clients. Use private attach frames rather than logging credentials in `select`. Deliver targeted snapshots and use R3 for private events.
 - [ ] Apply R1 UUID validation to incoming commands before invoking the shared R2 guard. Keep attachment generation and sequence checks separate. Test lost acks, duplicate success and rejection, conflicting payloads and more than 4,096 commands without disconnecting sibling subscriptions.
 - [ ] Expire dead connections with a server-side lease independent of player actions. Handle unsubscribe, receive EOF, failed send and expiry idempotently. A late disconnect must not evict a newer attachment. Do not silently drop session-control messages under backpressure; require resync on loss.
