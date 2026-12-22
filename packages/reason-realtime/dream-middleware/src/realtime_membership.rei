@@ -19,6 +19,7 @@ let subscribe: (
   t,
   ~connection_id: int,
   ~load_snapshot: string => Lwt.t(string),
+  ~snapshot_revision: (~channel: string, Yojson.Basic.t) => option(int)=?,
   Dream.websocket,
   string,
 ) => Lwt.t(option(string));

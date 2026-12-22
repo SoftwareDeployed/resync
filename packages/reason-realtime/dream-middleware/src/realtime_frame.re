@@ -85,16 +85,62 @@ let payload = message =>
   | Yojson.Json_error(_) => `String(message)
   };
 
-let patch = (~timestamp, ~channel, message) =>
+let revision_fields = revision =>
+  switch (revision) {
+  | None => []
+  | Some(n) when n >= 0 && n <= 9007199254740991 => [("revision", `Int(n))]
+  | Some(_) => invalid_arg("revision must be a nonnegative safe integer")
+  };
+
+/* A producer constructs one renderer per change, not per recipient. Reuse
+   the renderer (or the serialized frame) to retransmit that change. */
+let event = (~event_id=UUID.make(), kind, fields, data) => {
+  if (!UUID.isValidKey(event_id)) {invalid_arg("eventId must be a valid UUID")};
+  (~channel, _) => encode([
+    ("type", `String(kind)), ("channel", `String(channel)),
+    ("eventId", `String(event_id)), ("payload", data), ...fields,
+  ]);
+};
+
+let custom_event = (~event_id=?, data) => event(~event_id?, "custom", [], data);
+let patch_event = (~event_id=?, ~revision=?, ~timestamp, data) =>
+  event(~event_id?, "patch", [("timestamp", `Float(timestamp)), ...revision_fields(revision)], data);
+
+/* Adapter messages already have source identities. Lift the metadata to
+   the wire envelope without changing what old patch decoders receive. */
+let patch = (~timestamp, ~channel, message) => {
+  let data = payload(message);
+  let metadata = List.filter_map(
+    name => Option.map(value => (name, value), field(name, data)),
+    ["eventId", "revision"],
+  );
   encode([
     ("type", `String("patch")), ("channel", `String(channel)),
-    ("timestamp", `Float(timestamp)), ("payload", payload(message)),
+    ("timestamp", `Float(timestamp)), ("payload", data), ...metadata,
   ]);
+};
 
-let snapshot = (~channel, message) =>
+/* Compatibility for hand-written Dream broadcasts. This boundary is
+   before fan-out; a call without a producer ID is a new emission. */
+let identify_broadcast = message =>
+  switch (payload(message)) {
+  | `Assoc(fields) as frame =>
+    switch (text("type", frame), field("eventId", frame)) {
+    | (Some("custom" | "patch"), None) =>
+      encode([("eventId", `String(UUID.make())), ...fields])
+    | _ => message
+    }
+  | _ => message
+  };
+
+let snapshot = (~snapshot_revision=?, ~channel, message) => {
+  let data = payload(message);
+  let revision = Option.bind(snapshot_revision, get => get(~channel, data));
   encode([
-    ("type", `String("snapshot")), ("channel", `String(channel)), ("payload", payload(message)),
+    ("type", `String("snapshot")), ("channel", `String(channel)), ("payload", data),
+    ...revision_fields(revision),
   ]);
+};
 
 let ack = (~channel, ~action_id, ~status, ~error=?, ()) => {
   let fields = [

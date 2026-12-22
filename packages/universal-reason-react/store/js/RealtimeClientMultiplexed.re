@@ -112,14 +112,16 @@ module Multiplexed = {
     t;
   };
 
-  let subscribe = (
+  let needsSnapshot = subscription => subscription.socket.needsSnapshot();
+
+  let subscribeChecked = (
     ~channel, ~updatedAt=0.0, ~onOpen=() => (), ~onClose=() => (),
     ~onPatch, ~onSnapshot, ~onAck, ~onCustom=?, ~onMedia=?, ~onError=?, t,
   ) => {
     if (t.disposed) {invalid_arg("Cannot subscribe to a disposed connection")};
     let id = t.nextId;
     t.nextId = id + 1;
-    let handle = Socket.subscribeSynced(
+    let handle = Socket.subscribeChecked(
       ~subscription=channel, ~updatedAt, ~onOpen, ~onClose, ~onPatch,
       ~onSnapshot, ~onAck, ~onCustom?, ~onMedia?, ~onError?,
       ~eventUrl=t.owner.eventUrl, ~baseUrl=t.owner.baseUrl, ~owner=t.owner, (),
@@ -127,6 +129,17 @@ module Multiplexed = {
     Hashtbl.replace(t.handles, id, handle);
     {channel: handle.channelId, id, socket: handle};
   };
+
+  let subscribe = (
+    ~channel, ~updatedAt=?, ~onOpen=?, ~onClose=?, ~onPatch, ~onSnapshot,
+    ~onAck, ~onCustom=?, ~onMedia=?, ~onError=?, t,
+  ) =>
+    subscribeChecked(
+      ~channel, ~updatedAt?, ~onOpen?, ~onClose?, ~onAck, ~onCustom?, ~onMedia?, ~onError?,
+      ~onPatch=(~payload, ~timestamp) => {onPatch(~payload, ~timestamp); true;},
+      ~onSnapshot=data => {onSnapshot(data); true;},
+      t,
+    );
 
   let unsubscribe = (t, handle: subscription_handle) =>
     if (active(t, handle)) {
@@ -174,6 +187,8 @@ module Multiplexed = {
     channel: "",
     id: 0,
   };
+  let subscribeChecked = subscribe;
+  let needsSnapshot = _ => false;
   let unsubscribe = (_t, _handle) => ();
   let sendAction = (~actionId as _, ~action as _, _t) => false;
   let sendMutation = (~subscription as _, ~actionId as _, ~action as _, _t) => false;

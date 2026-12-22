@@ -16,11 +16,12 @@ type t = {
   membership : Membership.t;
   resolve_subscription : Dream.request -> string -> string option Lwt.t;
   load_snapshot : Dream.request -> string -> string Lwt.t;
+  snapshot_revision : (channel:string -> Yojson.Basic.t -> int option) option;
   execute : Actions.t;
   media : (Dream.request -> string -> string -> (unit, string) result Lwt.t) option;
 }
 
-let create ~adapter ~resolve_subscription ~load_snapshot ?handle_mutation
+let create ~adapter ~resolve_subscription ~load_snapshot ?snapshot_revision ?handle_mutation
     ?handle_mutation_without_db ?dispatch_mutation ?validate_mutation
     ?handle_media ?handle_disconnect
     ?action_store ?authorize_action ?scoped_action_store
@@ -48,7 +49,11 @@ let create ~adapter ~resolve_subscription ~load_snapshot ?handle_mutation
       ~handle_mutation_without_db ~dispatch_mutation ~validate_mutation
   in
   let media = Option.map (fun handler -> handler broadcast) handle_media in
-  { membership; resolve_subscription; load_snapshot; execute; media }
+  { membership; resolve_subscription; load_snapshot; snapshot_revision; execute; media }
+
+let custom_event = Frame.custom_event
+let patch_event ?event_id ?revision data =
+  Frame.patch_event ?event_id ?revision ~timestamp:(Unix.gettimeofday () *. 1000.) data
 
 let wrap_patch = Membership.wrap_patch
 let wrap_snapshot = Frame.snapshot
@@ -66,7 +71,7 @@ let channels_for_websocket t = Membership.channels_for t.membership
 
 let subscribe_websocket ?(connection_id = 0) t request websocket channel =
   Membership.subscribe t.membership ~connection_id
-    ~load_snapshot:(t.load_snapshot request) websocket channel
+    ~load_snapshot:(t.load_snapshot request) ?snapshot_revision:t.snapshot_revision websocket channel
 
 let remove_websocket_from_channel ?connection_id:(_ : int option) t channel websocket =
   Membership.remove t.membership channel websocket

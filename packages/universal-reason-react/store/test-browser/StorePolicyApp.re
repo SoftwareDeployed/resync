@@ -101,8 +101,10 @@ let replay = () => {
   );
   let* () = StoreActionLedger.put(~storeName=offlineName, record);
   module Todos = (val make(~name=offlineName, ~channel="todos", ()));
+  let chunks = ref(0);
   let acked = Js.Promise.make((~resolve, ~reject as _) => {
     let _ = Todos.Events.listen(event => switch (event) {
+    | CustomEvent(data) when string_of_json(data) == "chunk" => incr(chunks)
     | ActionAcked({actionId, _}) when actionId == record.id => resolve(. actionId)
     | _ => ()
     });
@@ -116,7 +118,7 @@ let replay = () => {
   let* () = Todos.dispatchForMutation("repeat");
   let* () = Todos.dispatchForMutation("repeat");
   Todos.dispose();
-  resolve(switch (persisted) {
+  resolve(chunks^ == 2 && switch (persisted) {
   | Some(row: StoreActionLedger.t) => row.status == StoreActionLedger.statusToString(Acked)
   | None => false
   });

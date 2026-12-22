@@ -258,7 +258,7 @@ let subscribeTransport =
           100,
         ),
       );
-    ();
+    true;
   };
 
   let onSnapshot = (json: StoreJson.json) => {
@@ -276,12 +276,16 @@ let subscribeTransport =
       ~result,
       ~lastUpdated=Js.Date.now(),
     );
+    switch (result) {
+    | Loaded(_) => true
+    | Error(_) | Loading => false
+    };
   };
 
   switch (t.sharedConnection) {
   | Some(multiplexed) =>
     let handle =
-      RealtimeClientMultiplexed.Multiplexed.subscribe(
+      RealtimeClientMultiplexed.Multiplexed.subscribeChecked(
         ~channel,
         ~updatedAt=entry.lastUpdated,
         ~onPatch,
@@ -296,7 +300,7 @@ let subscribeTransport =
   | None =>
     if (shouldUseTransport(~eventUrl=t.eventUrl, ~baseUrl=t.baseUrl)) {
       let handle =
-        RealtimeClient.Socket.subscribeSynced(
+        RealtimeClient.Socket.subscribeChecked(
           ~subscription=channel,
           ~updatedAt=entry.lastUpdated,
           ~onPatch,

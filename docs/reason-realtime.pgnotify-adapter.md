@@ -141,6 +141,7 @@ BEGIN
   PERFORM pg_notify(
     TG_TABLE_NAME || '_changes',
     json_build_object(
+      'eventId', gen_random_uuid()::text,
       'table', TG_TABLE_NAME,
       'action', TG_OP,
       'id', CASE WHEN TG_OP = 'DELETE' THEN OLD.id ELSE NEW.id END,
@@ -163,6 +164,7 @@ FOR EACH ROW EXECUTE FUNCTION notify_changes();
 
 Payloads are passed through from PostgreSQL as a raw text string and parsed into:
 
+- `eventId` (UUID string for generated patches; optional for legacy sources)
 - `table` (string)
 - `id` (JSON value)
 - `action` (`INSERT` | `UPDATE` | `DELETE`)
@@ -172,6 +174,7 @@ Payloads are passed through from PostgreSQL as a raw text string and parsed into
 
 ```json
 {
+  "eventId": "550e8400-e29b-41d4-a716-446655440000",
   "table": "inventory",
   "action": "INSERT",
   "id": "123",
@@ -183,15 +186,20 @@ Payloads are passed through from PostgreSQL as a raw text string and parsed into
 
 ```json
 {
+  "eventId": "550e8400-e29b-41d4-a716-446655440001",
   "table": "inventory",
   "action": "DELETE",
   "id": "123"
 }
 ```
 
-The adapter forwards all notification payloads from PostgreSQL triggers; the
-application-level `decodePatch` function on the client determines which tables
-and actions to handle.
+The adapter preserves the producer's `eventId` and optional `revision` on
+typed patches and when normalizing older table notifications. Construct
+a payload once before notifying several channels. Never regenerate its
+ID in a listener or on retry. Distinct UUIDs also prevent PostgreSQL from
+coalescing otherwise identical notifications in one transaction. Account
+for the added bytes in PostgreSQL's notification payload limit. LISTEN
+reconnects restore subscriptions, not notifications lost during downtime.
 
 ## Integration Notes
 

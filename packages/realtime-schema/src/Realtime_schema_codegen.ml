@@ -1045,6 +1045,11 @@ let ready_query_for_table (schema : schema) table_name =
              List.find_opt (fun (query : query) -> query.name = parent.query_name) schema.queries
          | _ -> None)
 
+(* Arguments following 'table' in each patch's json_build_object. PostgreSQL
+   evaluates the UUID when constructing the payload, before any channel fan-out. *)
+let patch_table_and_event_sql table_name =
+  sql_string_literal table_name ^ ", 'eventId', gen_random_uuid()::text"
+
 let direct_trigger_sql (schema : schema) (table : table) =
   match table.broadcast_channel with
   | None -> None
@@ -1055,15 +1060,15 @@ let direct_trigger_sql (schema : schema) (table : table) =
           let query_row_sql = replace_first_param (embedded_query_sql query.sql) "row_id" in
           let ready_sql : string =
             Printf.sprintf
-               "DROP TRIGGER IF EXISTS %s ON %s;\nDROP FUNCTION IF EXISTS %s();\n\nCREATE OR REPLACE FUNCTION %s()\nRETURNS TRIGGER AS $$\nDECLARE\n  row_id uuid;\n  current_record RECORD;\n  channel_name TEXT;\n  old_channel_name TEXT;\n  payload JSON;\n  payload_data JSONB;\n  old_payload JSON;\n  did_broadcast BOOLEAN := FALSE;\nBEGIN\n  IF TG_OP = 'DELETE' THEN\n    channel_name := OLD.%s::text;\n    payload := json_build_object('type', 'patch', 'table', %s, 'id', %s, 'action', 'DELETE');\n    IF channel_name IS NOT NULL THEN\n      PERFORM pg_notify(channel_name, payload::text);\n    END IF;\n    RETURN OLD;\n  END IF;\n  IF TG_OP = 'UPDATE' AND OLD.%s::text IS DISTINCT FROM NEW.%s::text THEN\n    old_channel_name := OLD.%s::text;\n    IF old_channel_name IS NOT NULL THEN\n      old_payload := json_build_object('type', 'patch', 'table', %s, 'id', %s, 'action', 'DELETE');\n      PERFORM pg_notify(old_channel_name, old_payload::text);\n    END IF;\n  END IF;\n  row_id := NEW.%s;\n  FOR current_record IN\n    %s\n  LOOP\n    did_broadcast := TRUE;\n    channel_name := current_record.%s::text;\n    %s\n    payload := json_build_object('type', 'patch', 'table', %s, 'id', to_jsonb(current_record.%s), 'action', TG_OP, 'data', payload_data);\n    IF channel_name IS NOT NULL THEN\n      PERFORM pg_notify(channel_name, payload::text);\n    END IF;\n  END LOOP;\n  IF TG_OP = 'UPDATE' AND NOT did_broadcast THEN\n    channel_name := OLD.%s::text;\n    IF channel_name IS NOT NULL THEN\n      payload := json_build_object('type', 'patch', 'table', %s, 'id', %s, 'action', 'DELETE');\n      PERFORM pg_notify(channel_name, payload::text);\n    END IF;\n  END IF;\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;\n\nCREATE TRIGGER %s\nAFTER INSERT OR UPDATE OR DELETE ON %s\nFOR EACH ROW EXECUTE FUNCTION %s();"
+               "DROP TRIGGER IF EXISTS %s ON %s;\nDROP FUNCTION IF EXISTS %s();\n\nCREATE OR REPLACE FUNCTION %s()\nRETURNS TRIGGER AS $$\nDECLARE\n  row_id uuid;\n  current_record RECORD;\n  channel_name TEXT;\n  old_channel_name TEXT;\n  payload JSON;\n  payload_data JSONB;\n  old_payload JSON;\n  did_broadcast BOOLEAN := FALSE;\nBEGIN\n  IF TG_OP = 'DELETE' THEN\n    channel_name := OLD.%s::text;\n    payload := json_build_object('type', 'patch', 'table', %s, 'id', %s, 'action', 'DELETE');\n    IF channel_name IS NOT NULL THEN\n      PERFORM pg_notify(channel_name, payload::text);\n    END IF;\n    RETURN OLD;\n  END IF;\n  IF TG_OP = 'UPDATE' AND OLD.%s::text IS DISTINCT FROM NEW.%s::text THEN\n    old_channel_name := OLD.%s::text;\n    IF old_channel_name IS NOT NULL THEN\n      old_payload := json_build_object('type', 'patch', 'table', %s, 'id', %s, 'action', 'DELETE');\n      PERFORM pg_notify(old_channel_name, old_payload::text);\n    END IF;\n  END IF;\n  row_id := NEW.%s;\n  FOR current_record IN\n    %s\n  LOOP\n    did_broadcast := TRUE;\n    channel_name := current_record.%s::text;\n    %s\n    payload := json_build_object('type', 'patch', 'table', %s, 'id', to_jsonb(current_record.%s), 'action', TG_OP, 'data', payload_data);\n    IF channel_name IS NOT NULL THEN\n      PERFORM pg_notify(channel_name, payload::text);\n    END IF;\n  END LOOP;\n  IF TG_OP = 'UPDATE' AND NOT did_broadcast AND old_channel_name IS NULL THEN\n    channel_name := OLD.%s::text;\n    IF channel_name IS NOT NULL THEN\n      payload := json_build_object('type', 'patch', 'table', %s, 'id', %s, 'action', 'DELETE');\n      PERFORM pg_notify(channel_name, payload::text);\n    END IF;\n  END IF;\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;\n\nCREATE TRIGGER %s\nAFTER INSERT OR UPDATE OR DELETE ON %s\nFOR EACH ROW EXECUTE FUNCTION %s();"
                function_name table.name function_name function_name column_name
-               (sql_string_literal table.name) (deleted_id_expression table)
+               (patch_table_and_event_sql table.name) (deleted_id_expression table)
                column_name column_name column_name
-               (sql_string_literal table.name) (deleted_id_expression table) id_column
+               (patch_table_and_event_sql table.name) (deleted_id_expression table) id_column
                query_row_sql column_name (query_data_assignment_sql "current_record" query)
-               (sql_string_literal table.name) id_column
+               (patch_table_and_event_sql table.name) id_column
                column_name
-               (sql_string_literal table.name) (deleted_id_expression table)
+               (patch_table_and_event_sql table.name) (deleted_id_expression table)
                function_name table.name function_name
           in
           Some ready_sql
@@ -1073,7 +1078,7 @@ let direct_trigger_sql (schema : schema) (table : table) =
           let new_payload : string =
             Printf.sprintf
               "json_build_object('type', 'patch', 'table', %s, 'id', %s, 'action', TG_OP, 'data', CASE WHEN TG_OP = 'DELETE' THEN NULL ELSE %s END)"
-              (sql_string_literal table.name)
+              (patch_table_and_event_sql table.name)
               (Printf.sprintf "CASE WHEN TG_OP = 'DELETE' THEN %s ELSE %s END"
                  (deleted_id_expression table) (current_id_expression table))
               (row_json_expression "NEW" table)
@@ -1081,7 +1086,7 @@ let direct_trigger_sql (schema : schema) (table : table) =
           let old_channel_check : string =
             Printf.sprintf
               "IF TG_OP = 'UPDATE' AND OLD.%s::text IS DISTINCT FROM NEW.%s::text THEN\n    old_channel_name := OLD.%s::text;\n    IF old_channel_name IS NOT NULL THEN\n      old_payload := json_build_object('type', 'patch', 'table', %s, 'id', %s, 'action', 'DELETE');\n      PERFORM pg_notify(old_channel_name, old_payload::text);\n      channel_name := NEW.%s::text;\n    END IF;\n  END IF;"
-              column_name column_name column_name (sql_string_literal table.name)
+              column_name column_name column_name (patch_table_and_event_sql table.name)
               (deleted_id_expression table) column_name
           in
           Some
@@ -1116,7 +1121,7 @@ let direct_trigger_sql (schema : schema) (table : table) =
       let new_payload =
         Printf.sprintf
           "json_build_object('type', 'patch', 'table', %s, 'id', %s, 'action', TG_OP, 'data', CASE WHEN TG_OP = 'DELETE' THEN NULL ELSE %s END)"
-          (sql_string_literal table.name)
+          (patch_table_and_event_sql table.name)
           (Printf.sprintf "CASE WHEN TG_OP = 'DELETE' THEN %s ELSE %s END"
              (deleted_id_expression table) (current_id_expression table))
           (row_json_expression "NEW" table)
@@ -1158,12 +1163,12 @@ let views_broadcast_trigger_sql (schema : schema) (table : table) =
             (Printf.sprintf
                "DROP TRIGGER IF EXISTS %s ON %s;\nDROP FUNCTION IF EXISTS %s();\n\nCREATE OR REPLACE FUNCTION %s()\nRETURNS TRIGGER AS $$\nDECLARE\n  view_record RECORD;\n  channel_name TEXT;\n  payload JSON;\n  payload_data JSONB;\n  normalized_record RECORD;\nBEGIN\n  IF TG_OP = 'DELETE' THEN\n    payload := json_build_object('type', 'patch', 'table', %s, 'id', %s, 'action', 'DELETE');\n    FOR view_record IN\n      SELECT DISTINCT %s FROM %s\n    LOOP\n      channel_name := view_record.%s::text;\n      IF channel_name IS NOT NULL THEN\n        PERFORM pg_notify(channel_name, payload::text);\n      END IF;\n    END LOOP;\n    RETURN OLD;\n  END IF;\n  FOR normalized_record IN\n    %s\n  LOOP\n    %s\n    payload := json_build_object('type', 'patch', 'table', %s, 'id', %s, 'action', TG_OP, 'data', payload_data);\n    FOR view_record IN\n      SELECT DISTINCT %s FROM %s\n    LOOP\n      channel_name := view_record.%s::text;\n      IF channel_name IS NOT NULL THEN\n        PERFORM pg_notify(channel_name, payload::text);\n      END IF;\n    END LOOP;\n  END LOOP;\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;\n\nCREATE TRIGGER %s\nAFTER INSERT OR UPDATE OR DELETE ON %s\nFOR EACH ROW EXECUTE FUNCTION %s();"
                function_name table.name function_name function_name
-               (sql_string_literal table.name) (deleted_id_expression table)
+               (patch_table_and_event_sql table.name) (deleted_id_expression table)
                config.channel_column config.view_table
                config.channel_column
                query_row_sql
                (query_data_assignment_sql "normalized_record" q)
-               (sql_string_literal table.name) (current_id_expression table)
+               (patch_table_and_event_sql table.name) (current_id_expression table)
                config.channel_column config.view_table
                config.channel_column
                function_name table.name function_name)
@@ -1172,10 +1177,10 @@ let views_broadcast_trigger_sql (schema : schema) (table : table) =
             (Printf.sprintf
                "DROP TRIGGER IF EXISTS %s ON %s;\nDROP FUNCTION IF EXISTS %s();\n\nCREATE OR REPLACE FUNCTION %s()\nRETURNS TRIGGER AS $$\nDECLARE\n  view_record RECORD;\n  channel_name TEXT;\n  payload JSON;\nBEGIN\n  IF TG_OP = 'DELETE' THEN\n    payload := json_build_object('type', 'patch', 'table', %s, 'id', %s, 'action', 'DELETE');\n    FOR view_record IN\n      SELECT DISTINCT %s FROM %s\n    LOOP\n      channel_name := view_record.%s::text;\n      IF channel_name IS NOT NULL THEN\n        PERFORM pg_notify(channel_name, payload::text);\n      END IF;\n    END LOOP;\n    RETURN OLD;\n  END IF;\n  payload := json_build_object('type', 'patch', 'table', %s, 'id', %s, 'action', TG_OP, 'data', %s);\n  FOR view_record IN\n      SELECT DISTINCT %s FROM %s\n    LOOP\n      channel_name := view_record.%s::text;\n      IF channel_name IS NOT NULL THEN\n        PERFORM pg_notify(channel_name, payload::text);\n      END IF;\n    END LOOP;\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;\n\nCREATE TRIGGER %s\nAFTER INSERT OR UPDATE OR DELETE ON %s\nFOR EACH ROW EXECUTE FUNCTION %s();"
                function_name table.name function_name function_name
-               (sql_string_literal table.name) (deleted_id_expression table)
+               (patch_table_and_event_sql table.name) (deleted_id_expression table)
                config.channel_column config.view_table
                config.channel_column
-               (sql_string_literal table.name) (current_id_expression table)
+               (patch_table_and_event_sql table.name) (current_id_expression table)
                (row_json_expression "NEW" table)
                config.channel_column config.view_table
                config.channel_column
@@ -1227,9 +1232,9 @@ let parent_broadcast_trigger_sql (schema : schema) (child_table : table) =
                       function_name child_table.name function_name function_name parent_fk parent_fk
                       parent_row_sql (parent_channel_from_query parent_table parent_row_sql)
                       (query_data_assignment_sql "parent_record" query)
-                      (sql_string_literal parent.parent_table) parent_id_column
+                      (patch_table_and_event_sql parent.parent_table) parent_id_column
                       (delete_channel_lookup_sql parent_table)
-                      (sql_string_literal parent.parent_table)
+                      (patch_table_and_event_sql parent.parent_table)
                      function_name child_table.name function_name))
       | _ -> None)
 
@@ -1279,10 +1284,10 @@ let reverse_parent_triggers_sql (schema : schema) (source_table : table) =
                              child_table.name bridge_filter parent_row_sql
                              (parent_channel_from_query parent_table parent_row_sql)
                              (query_data_assignment_sql "parent_record" query)
-                             (sql_string_literal parent.parent_table)
+                             (patch_table_and_event_sql parent.parent_table)
                              parent_id_column
                              (delete_channel_lookup_sql parent_table)
-                             (sql_string_literal parent.parent_table)
+                             (patch_table_and_event_sql parent.parent_table)
                              function_name source_table.name function_name))
              | _ -> None))
 

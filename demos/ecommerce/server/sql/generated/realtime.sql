@@ -15,7 +15,7 @@ DECLARE
 BEGIN
   IF TG_OP = 'DELETE' THEN
     channel_name := OLD.premise_id::text;
-    payload := json_build_object('type', 'patch', 'table', 'inventory', 'id', to_jsonb(OLD.id), 'action', 'DELETE');
+    payload := json_build_object('type', 'patch', 'table', 'inventory', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(OLD.id), 'action', 'DELETE');
     IF channel_name IS NOT NULL THEN
       PERFORM pg_notify(channel_name, payload::text);
     END IF;
@@ -24,7 +24,7 @@ BEGIN
   IF TG_OP = 'UPDATE' AND OLD.premise_id::text IS DISTINCT FROM NEW.premise_id::text THEN
     old_channel_name := OLD.premise_id::text;
     IF old_channel_name IS NOT NULL THEN
-      old_payload := json_build_object('type', 'patch', 'table', 'inventory', 'id', to_jsonb(OLD.id), 'action', 'DELETE');
+      old_payload := json_build_object('type', 'patch', 'table', 'inventory', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(OLD.id), 'action', 'DELETE');
       PERFORM pg_notify(old_channel_name, old_payload::text);
     END IF;
   END IF;
@@ -52,15 +52,15 @@ GROUP BY i.id, i.premise_id, i.name, i.description, i.quantity
     channel_name := current_record.premise_id::text;
     payload_data := to_jsonb(current_record);
   payload_data := jsonb_set(payload_data, '{period_list}', COALESCE((current_record.period_list)::jsonb, 'null'::jsonb), true);
-    payload := json_build_object('type', 'patch', 'table', 'inventory', 'id', to_jsonb(current_record.id), 'action', TG_OP, 'data', payload_data);
+    payload := json_build_object('type', 'patch', 'table', 'inventory', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(current_record.id), 'action', TG_OP, 'data', payload_data);
     IF channel_name IS NOT NULL THEN
       PERFORM pg_notify(channel_name, payload::text);
     END IF;
   END LOOP;
-  IF TG_OP = 'UPDATE' AND NOT did_broadcast THEN
+  IF TG_OP = 'UPDATE' AND NOT did_broadcast AND old_channel_name IS NULL THEN
     channel_name := OLD.premise_id::text;
     IF channel_name IS NOT NULL THEN
-      payload := json_build_object('type', 'patch', 'table', 'inventory', 'id', to_jsonb(OLD.id), 'action', 'DELETE');
+      payload := json_build_object('type', 'patch', 'table', 'inventory', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(OLD.id), 'action', 'DELETE');
       PERFORM pg_notify(channel_name, payload::text);
     END IF;
   END IF;
@@ -117,7 +117,7 @@ GROUP BY i.id, i.premise_id, i.name, i.description, i.quantity
       channel_name := parent_record.premise_id::text;
       payload_data := to_jsonb(parent_record);
   payload_data := jsonb_set(payload_data, '{period_list}', COALESCE((parent_record.period_list)::jsonb, 'null'::jsonb), true);
-      payload := json_build_object('type', 'patch', 'table', 'inventory', 'id', to_jsonb(parent_record.id), 'action', 'UPDATE', 'data', payload_data);
+      payload := json_build_object('type', 'patch', 'table', 'inventory', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(parent_record.id), 'action', 'UPDATE', 'data', payload_data);
       IF channel_name IS NOT NULL THEN
         PERFORM pg_notify(channel_name, payload::text);
       END IF;
@@ -125,7 +125,7 @@ GROUP BY i.id, i.premise_id, i.name, i.description, i.quantity
     IF NOT did_broadcast THEN
       SELECT premise_id::text INTO channel_name FROM inventory WHERE id = parent_row_id;
       IF channel_name IS NOT NULL THEN
-        payload := json_build_object('type', 'patch', 'table', 'inventory', 'id', to_jsonb(parent_row_id), 'action', 'DELETE');
+        payload := json_build_object('type', 'patch', 'table', 'inventory', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(parent_row_id), 'action', 'DELETE');
         PERFORM pg_notify(channel_name, payload::text);
       END IF;
     END IF;
@@ -178,7 +178,7 @@ GROUP BY i.id, i.premise_id, i.name, i.description, i.quantity
     channel_name := parent_record.premise_id::text;
     payload_data := to_jsonb(parent_record);
   payload_data := jsonb_set(payload_data, '{period_list}', COALESCE((parent_record.period_list)::jsonb, 'null'::jsonb), true);
-    payload := json_build_object('type', 'patch', 'table', 'inventory', 'id', to_jsonb(parent_record.id), 'action', 'UPDATE', 'data', payload_data);
+    payload := json_build_object('type', 'patch', 'table', 'inventory', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(parent_record.id), 'action', 'UPDATE', 'data', payload_data);
     IF channel_name IS NOT NULL THEN
       PERFORM pg_notify(channel_name, payload::text);
     END IF;
@@ -186,7 +186,7 @@ GROUP BY i.id, i.premise_id, i.name, i.description, i.quantity
   IF NOT did_broadcast THEN
     SELECT premise_id::text INTO channel_name FROM inventory WHERE id = parent_row_id;
     IF channel_name IS NOT NULL THEN
-      payload := json_build_object('type', 'patch', 'table', 'inventory', 'id', to_jsonb(parent_row_id), 'action', 'DELETE');
+      payload := json_build_object('type', 'patch', 'table', 'inventory', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(parent_row_id), 'action', 'DELETE');
       PERFORM pg_notify(channel_name, payload::text);
     END IF;
   END IF;
