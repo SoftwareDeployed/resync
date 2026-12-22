@@ -73,6 +73,7 @@ let realtime_binding middleware =
 let with_middleware
     ~resolve_subscription
     ~load_snapshot
+    ?snapshot_revision
     ?edge_token
     ?handle_mutation
     ?handle_mutation_without_db
@@ -87,7 +88,7 @@ let with_middleware
   | None -> failwith "Server_builder.with_middleware requires an adapter"
   | Some adapter ->
       let middleware =
-        Middleware.create ~adapter ~resolve_subscription ~load_snapshot
+        Middleware.create ~adapter ~resolve_subscription ~load_snapshot ?snapshot_revision
           ?handle_mutation ?handle_mutation_without_db ?dispatch_mutation
           ?authorize_action ?scoped_action_store ?validate_mutation
           ?handle_media ?handle_disconnect ()

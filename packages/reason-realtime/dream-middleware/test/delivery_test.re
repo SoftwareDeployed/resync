@@ -92,6 +92,84 @@ let subscribe = (registry, ws, channel) =>
   Lwt_main.run(M.subscribe(registry, ~connection_id=1, ~load_snapshot=_ => Lwt.return("{}"), ws, channel))
   |> ignore;
 
+let identity = () => {
+  let open Yojson.Basic.Util;
+  let tasks = Queue.create();
+  let writes = ref([]);
+  let adapter = F.Fake_adapter.create();
+  let channels = registry(adapter, tasks, payload => {
+    writes := [Yojson.Basic.from_string(payload), ...writes^];
+    Lwt.return(`Sent);
+  }, ());
+  let a = F.make_test_websocket();
+  let b = F.make_test_websocket();
+  subscribe(channels, a, "room");
+  subscribe(channels, b, "room");
+  let notify = Hashtbl.find(adapter.subscriptions, "room");
+  let id = String.uppercase_ascii(F.action_id(80));
+  let patch = Printf.sprintf({|{"type":"patch","eventId":"%s","revision":8,"id":42}|}, id);
+  Lwt_main.run(notify(patch));
+  Lwt_main.run(notify(patch));
+  let emit = wrap => Lwt_main.run(M.broadcast_fn(channels, "room", wrap));
+  let custom = () => Middleware.custom_event(`String("chunk"));
+  let first = custom();
+  emit(first);
+  emit(first);
+  emit(custom());
+  emit((~channel as _, _) => {|{"type":"custom","channel":"room","payload":"old producer"}|});
+  Lwt_main.run(notify({|{"type":"patch","id":42}|}));
+  while (!Queue.is_empty(tasks)) {
+    Lwt_main.run(Queue.take(tasks)());
+  };
+  let get_id = message => to_string(member("eventId", message));
+  let check = json => switch (to_list(member("messages", json))) {
+  | [snapshot, patch, retry, chunk, repeat, other, handwritten, legacy] =>
+    Alcotest.(check(bool, "unidentified snapshot", true, member("eventId", snapshot) == `Null));
+    Alcotest.(check(string, "source ID", id, get_id(patch)));
+    Alcotest.(check(string, "same notification redelivered", id, get_id(retry)));
+    Alcotest.(check(int, "patch revision", 8, to_int(member("revision", patch))));
+    Alcotest.(check(int, "unchanged row ID", 42, to_int(member("id", member("payload", patch)))));
+    Alcotest.(check(bool, "legacy adapter stays unkeyed", true, member("eventId", legacy) == `Null));
+    let key = get_id(chunk);
+    Alcotest.(check(string, "stable on retransmission", key, get_id(repeat)));
+    Alcotest.(check(string, "stable across channels", key, get_id(Yojson.Basic.from_string(first(~channel="other", "")))));
+    Alcotest.(check(bool, "equal payloads are distinct events", true, key != get_id(other)));
+    let keys = [key, get_id(other), get_id(handwritten)];
+    Alcotest.(check(bool, "valid producer UUIDs", true, List.for_all(UUID.isValidKey, keys)));
+    keys;
+  | _ => Alcotest.fail("expected one complete batch per subscriber")
+  };
+  switch (List.map(check, writes^)) {
+  | [a, b] => Alcotest.(check(list(string), "one ID before fan-out", a, b))
+  | _ => Alcotest.fail("expected two subscribers")
+  };
+};
+
+let revisions = () => {
+  let open Yojson.Basic.Util;
+  let id = F.action_id(81);
+  let render = Middleware.patch_event(~event_id=id, ~revision=9, `Int(22));
+  let patch = Yojson.Basic.from_string(render(~channel="room", ""));
+  Alcotest.(check(string, "explicit event ID", id, to_string(member("eventId", patch))));
+  Alcotest.(check(int, "revision", 9, to_int(member("revision", patch))));
+  Alcotest.check_raises("invalid supplied ID", Invalid_argument("eventId must be a valid UUID"),
+    () => ignore(Middleware.custom_event(~event_id="bad", `Null, ~channel="room", "")));
+  let current = F.make_runtime(
+    ~load_snapshot=(_, _) => Lwt.return({|{"cursor":9}|}),
+    F.Fake_adapter.create(),
+  );
+  let runtime: Middleware.t = {
+    ...current,
+    snapshot_revision: Some((~channel, data) =>
+      channel == "room" ? Some(to_int(member("cursor", data))) : None
+    ),
+  };
+  let response = F.edge_request(runtime, {|{"type":"select","subscription":"room"}|});
+  let snapshot = member("snapshot", Yojson.Basic.from_string(Lwt_main.run(Dream.body(response))));
+  Alcotest.(check(int, "edge snapshot revision", 9, to_int(member("revision", snapshot))));
+  Alcotest.(check(int, "snapshot data intact", 9, to_int(member("cursor", member("payload", snapshot)))));
+};
+
 let detach = () => {
   let tasks = Queue.create();
   let adapter = F.Fake_adapter.create(~block_unsubscribe=true, ());
@@ -140,6 +218,8 @@ let suite = (
   "outbound delivery",
   [
     Alcotest.test_case("bounded FIFO with one drain", `Quick, batch),
+    Alcotest.test_case("patch and custom identities survive batching and fan-out", `Quick, identity),
+    Alcotest.test_case("versioned patches and snapshot-only edge recovery", `Quick, revisions),
     Alcotest.test_case("close cancels pending work", `Quick, stop),
     Alcotest.test_case("timeout and exception close the queue", `Quick, failed),
     Alcotest.test_case("multiplexed detach stops writes before cleanup", `Quick, detach),

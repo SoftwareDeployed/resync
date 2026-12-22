@@ -602,6 +602,37 @@ reload. When switching scopes, pending callers from the previous scope reject wi
 operation. Durable rows remain available for reconciliation or retry with the same ID
 when the scope is reopened.
 
+## Inbound events
+
+`RealtimeClient` filters `patch` and `custom` frames **before** notifying
+store reducers, streaming handlers, event listeners or query invalidators.
+Each live subscription remembers the last **1,024 distinct event UUIDs**
+in insertion order, not the payloads. Comparison ignores UUID case.
+Duplicates do not refresh an entry. Two listeners sharing a channel each
+receive the event once. The window survives a transport reconnect, not
+unsubscribe, scope replacement, disposal or page reload. Dispose old
+handles when changing identities.
+
+```json
+{"type":"custom","channel":"room","eventId":"550e8400-e29b-41d4-a716-446655440000","payload":"chunk"}
+```
+
+An absent `eventId` preserves legacy delivery, including repeats. A
+present but invalid ID is not a legacy event: the client skips that
+frame, not the remainder of the batch. Acks keep their write routing.
+Snapshots, heartbeats, media and errors never spend event IDs. IDs do
+not guarantee delivery: unversioned changes can be lost, and a repeat
+after eviction may be delivered again. Refresh from authoritative state
+to recover; a snapshot cannot replay ephemeral custom events.
+
+With [contiguous patch revisions](reason-realtime.dream-middleware.md#producing-patches-and-custom-events),
+a snapshot provides the baseline. The client ignores stale revisions.
+A gap or a patch before that baseline requests a full snapshot with
+`select` and `updatedAt: 0` on the same connection. Until a snapshot
+covers the highest skipped revision, it withholds versioned patches and
+blocks private commands; the normal heartbeat retries the read. No
+mutation is replayed to repair a gap.
+
 ## Realtime Patch Helpers
 
 Use `StoreCrud` for standard table-backed patch handling.

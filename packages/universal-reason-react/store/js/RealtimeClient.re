@@ -193,6 +193,8 @@ module Socket = {
     let _ = baseUrl;
     makeHandle();
   };
+
+  let subscribeChecked = subscribeSynced;
 };
 
 [@melange_only]
@@ -263,13 +265,15 @@ module Socket = {
   let pingIntervalMs = 5000.0;
   let pingTimeoutMs = 15000.0;
 
+  module Events = RealtimeEventWindow;
+
   /* Subscription callbacks for a single channel */
   type subscription_callbacks = {
     id: string,
     onOpen: unit => unit,
     onClose: unit => unit,
-    onPatch: (~payload: StoreJson.json, ~timestamp: float) => unit,
-    onSnapshot: StoreJson.json => unit,
+    onPatch: (~payload: StoreJson.json, ~timestamp: float) => bool,
+    onSnapshot: StoreJson.json => bool,
     onAck: (string, string, option(string)) => unit,
     onCustom: option(StoreJson.json => unit),
     onMedia: option(StoreJson.json => unit),
@@ -278,6 +282,7 @@ module Socket = {
     subscription: string,
     channel: string,
     disposed: ref(bool),
+    events: Events.t,
   };
 
   /* Connection state for ping/pong tracking */
@@ -462,6 +467,7 @@ module Socket = {
     let previous = Hashtbl.find_opt(state.pendingAcks, key);
     switch (previous) {
     | _ when origin.disposed^ || state.manual != Option.is_some(sequence) => false
+    | _ when Option.is_some(sequence) && Events.needsSnapshot(origin.events) => false
     | Some(pending) when pending.origin !== origin => false
     | _ =>
       let channel = origin.channel;
@@ -508,6 +514,96 @@ module Socket = {
     };
   };
 
+  /* The first gap triggers one select per channel, not one per listener.
+     A dropped or overtaken recovery snapshot is retried on the existing
+     heartbeat. No new timer or replay queue outlives the owner. */
+  let requestSnapshot = (state, callbacks) =>
+    callbacks->Js.Array.find(~f=callback =>
+      !callback.disposed^ && Events.needsSnapshot(callback.events)
+    ) |> Option.iter(callback => {
+      let _ = sendFrame(state, selectFrameString(callback.subscription, 0.));
+      ();
+    });
+
+  let safely = f =>
+    try {f()} {
+    | _ => Js.Console.warn("RealtimeClient: invalid response")
+    };
+
+  let routeChannel = (state, callbacks, kind, json) => {
+    let each = f => callbacks->Js.Array.forEach(~f=callback =>
+      if (!callback.disposed^) {safely(() => f(callback))}
+    );
+    let payload = () =>
+      StoreJson.requiredField(~json, ~fieldName="payload", ~decode=value => value);
+    switch (kind) {
+    | "patch" =>
+      let data = Option.value(StoreJson.field(json, "payload"), ~default=json);
+      let timestamp = switch (StoreJson.optionalField(
+        ~json, ~fieldName="timestamp", ~decode=Melange_json.Primitives.float_of_json,
+      )) {
+      | Some(value) => value
+      | None => Js.Date.now()
+      };
+      /* During a rolling upgrade older Dream servers nest the entire
+         PostgreSQL patch. Never use arbitrary row IDs as event metadata. */
+      let envelope =
+        if (StoreJson.field(json, "eventId") == None
+            && StoreJson.field(data, "type") == Some(Melange_json.Primitives.string_to_json("patch"))) {
+          data;
+        } else {
+          json;
+        };
+      let id = Events.identity(envelope);
+      let revision = Option.bind(id, _ => Events.revision(envelope));
+      let gap = ref(false);
+      each(callback => switch (Events.accept(callback.events, id, ~revision)) {
+      | Deliver =>
+        let applied = try {callback.onPatch(~payload=data, ~timestamp)} {
+        | _ =>
+          Js.Console.warn("RealtimeClient: patch handler failed");
+          false;
+        };
+        if (!applied && !callback.disposed^) {
+          Option.iter(n => {
+            Events.requireSnapshot(callback.events, n);
+            gap := true;
+          }, revision);
+        };
+      | RequestSnapshot => gap := true
+      | Ignore => ()
+      });
+      if (gap^) {requestSnapshot(state, callbacks)};
+    | "snapshot" =>
+      let data = payload();
+      let revision = Events.revision(json);
+      each(callback =>
+        /* A store can reject a well-formed snapshot for a previous scope.
+           Only the consumer knows whether the baseline actually changed. */
+        if (Events.acceptsSnapshot(callback.events, revision)
+            && callback.onSnapshot(data) && !callback.disposed^) {
+          Events.confirmedSnapshot(callback.events, revision);
+        }
+      );
+    | "custom" =>
+      let data = payload();
+      let id = Events.identity(json);
+      each(callback => Option.iter(handler =>
+        if (Events.accept(callback.events, id, ~revision=None) == Deliver) {handler(data)},
+        callback.onCustom,
+      ));
+    | "media" =>
+      let data = payload();
+      each(callback => Option.iter(handler => handler(data), callback.onMedia));
+    | "error" =>
+      let message = StoreJson.requiredField(
+        ~json, ~fieldName="message", ~decode=Melange_json.Primitives.string_of_json,
+      );
+      each(callback => Option.iter(handler => handler(message), callback.onError));
+    | _ => ()
+    };
+  };
+
   /* Route message to the correct subscription based on channel */
   let rec routeMessage = (state, json: StoreJson.json) => {
     let messageKind =
@@ -523,7 +619,7 @@ module Socket = {
         switch (StoreJson.tryDecode(Melange_json.Primitives.array_of_json(message => message), rawMessages)) {
         | Some(messages) =>
           messages->Js.Array.forEach(~f=message =>
-            if (!state.isClosing) {routeMessage(state, message)}
+            if (!state.isClosing) {safely(() => routeMessage(state, message))}
           )
         | None => ()
         }
@@ -532,60 +628,15 @@ module Socket = {
     | Some("pong") => updateLastPong(state)
     | _ when state.stream != None => Option.iter(stream => stream.onFrame(json), state.stream)
     | Some("ack") => routeAck(state, json)
-    | _ =>
-      switch (StoreJson.field(json, "channel")) {
-      | Some(rawChannel) =>
-        switch (StoreJson.tryDecode(Melange_json.Primitives.string_of_json, rawChannel)) {
-        | Some(channel) =>
-          switch (Js.Dict.get(state.subscriptions, channel)) {
-          | Some(callbacks) =>
-            let callbacks = activeCallbacks(callbacks);
-            callbacks->Js.Array.forEach(~f=callbacks =>
-              if (!callbacks.disposed^) {
-              switch (messageKind) {
-              | Some("patch") =>
-                let payload =
-                  switch (StoreJson.field(json, "payload")) {
-                  | Some(payload) => payload
-                  | None => json
-                  };
-                let timestamp =
-                  switch (StoreJson.optionalField(~json, ~fieldName="timestamp", ~decode=Melange_json.Primitives.float_of_json)) {
-                  | Some(value) => value
-                  | None => Js.Date.now()
-                  };
-                callbacks.onPatch(~payload, ~timestamp);
-              | Some("snapshot") =>
-                let payload = StoreJson.requiredField(~json, ~fieldName="payload", ~decode=value => value);
-                callbacks.onSnapshot(payload);
-              | Some("custom") =>
-                let payload = StoreJson.requiredField(~json, ~fieldName="payload", ~decode=value => value);
-                switch (callbacks.onCustom) {
-                | Some(handler) => handler(payload)
-                | None => ()
-                }
-              | Some("media") =>
-                let payload = StoreJson.requiredField(~json, ~fieldName="payload", ~decode=value => value);
-                switch (callbacks.onMedia) {
-                | Some(handler) => handler(payload)
-                | None => ()
-                }
-              | Some("error") =>
-                let message = StoreJson.requiredField(~json, ~fieldName="message", ~decode=Melange_json.Primitives.string_of_json);
-                switch (callbacks.onError) {
-                | Some(handler) => handler(message)
-                | None => ()
-                }
-              | _ => ()
-              }
-              }
-            )
-          | None => ()
-          }
-        | None => ()
-        }
+    | Some(kind) =>
+      let channel = Option.bind(
+        StoreJson.field(json, "channel"), StoreJson.tryDecode(Melange_json.Primitives.string_of_json),
+      );
+      switch (Option.bind(channel, name => Js.Dict.get(state.subscriptions, name))) {
+      | Some(callbacks) => routeChannel(state, callbacks, kind, json)
       | None => ()
       };
+    | None => ()
     };
   };
 
@@ -618,10 +669,7 @@ module Socket = {
   let receiveFrame = (state, data) => {
     if (state.stream == None && !state.manual) {updateLastPong(state)};
     switch (StoreJson.tryParse(data)) {
-    | Some(json) =>
-      try {routeMessage(state, json)} {
-      | _ => Js.Console.warn("RealtimeClient: invalid response")
-      }
+    | Some(json) => safely(() => routeMessage(state, json))
     | None => ()
     };
   };
@@ -685,6 +733,9 @@ module Socket = {
             if (isCurrentWebSocket(state, ws) && ws->WebSocket.readyState == 1) {
               let _ = sendFrame(state, pingFrameString());
               updateLastPing(state);
+              Js.Dict.entries(state.subscriptions)->Js.Array.forEach(~f=((_, callbacks)) =>
+                requestSnapshot(state, callbacks)
+              );
             };
             let connState = state.connectionState;
             if (isCurrentWebSocket(state, ws) && heartbeatExpired(connState.last_ping, connState.last_pong)) {
@@ -709,8 +760,9 @@ module Socket = {
                 let (_, callbacks) = subs[i];
                 let callbacks = activeCallbacks(callbacks);
                 if (Array.length(callbacks) > 0) {
+                  let recovery = callbacks->Js.Array.some(~f=cb => Events.needsSnapshot(cb.events));
                   callbacks
-                  ->Js.Array.map(~f=callback => (callback.subscription, callback.updatedAt))
+                  ->Js.Array.map(~f=callback => (callback.subscription, recovery ? 0. : callback.updatedAt))
                   ->uniqueSelectRequests
                   ->Js.Array.forEach(~f=((subscription, updatedAt)) => {
                       let _ = sendFrame(state, selectFrameString(subscription, updatedAt));
@@ -783,9 +835,10 @@ module Socket = {
     send: string => bool,
     dispose: unit => unit,
     disposedRef: ref(bool),
+    needsSnapshot: unit => bool,
   };
 
-  let subscribeSynced =
+  let subscribeChecked =
       (~subscription: string,
        ~updatedAt: float,
        ~onOpen=() => (),
@@ -829,6 +882,7 @@ module Socket = {
       subscription,
       channel: channelId,
       disposed: disposedRef,
+      events: Events.create(),
     };
 
     /* Register subscription with channel ID as key. Multiple query entries can
@@ -873,10 +927,12 @@ module Socket = {
       channelId,
       callbackId,
       sendWrite: sendWrite(state, callbacks),
+      needsSnapshot: () => Events.needsSnapshot(callbacks.events),
       send: frame => !disposedRef.contents && sendFrame(state, frame),
       dispose: () => {
         if (!disposedRef.contents) {
           disposedRef := true;
+          Events.clear(callbacks.events);
           forgetAcks(state, origin => origin === callbacks);
           let remaining =
             switch (Js.Dict.get(state.subscriptions, channelId)) {
@@ -896,6 +952,19 @@ module Socket = {
       disposedRef,
     };
   };
+
+  /* Existing consumers use unit callbacks. Checked consumers can decline
+     a delta or snapshot without throwing or advancing a recovery cursor. */
+  let subscribeSynced = (
+    ~subscription, ~updatedAt, ~onOpen=?, ~onClose=?, ~onPatch, ~onCustom=?,
+    ~onMedia=?, ~onError=?, ~onSnapshot, ~onAck, ~eventUrl, ~baseUrl, ~owner=?, (),
+  ) =>
+    subscribeChecked(
+      ~subscription, ~updatedAt, ~onOpen?, ~onClose?, ~onCustom?, ~onMedia?, ~onError?,
+      ~onPatch=(~payload, ~timestamp) => {onPatch(~payload, ~timestamp); true;},
+      ~onSnapshot=data => {onSnapshot(data); true;},
+      ~onAck, ~eventUrl, ~baseUrl, ~owner?, (),
+    );
 
   let sendAction = (~handle: connection_handle, ~actionId: string, ~action: StoreJson.json) =>
     handle.sendWrite(~actionId, ~sequence=None, ~action);

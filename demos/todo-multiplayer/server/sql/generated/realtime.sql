@@ -15,7 +15,7 @@ DECLARE
 BEGIN
   IF TG_OP = 'DELETE' THEN
     channel_name := OLD.id::text;
-    payload := json_build_object('type', 'patch', 'table', 'todo_lists', 'id', to_jsonb(OLD.id), 'action', 'DELETE');
+    payload := json_build_object('type', 'patch', 'table', 'todo_lists', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(OLD.id), 'action', 'DELETE');
     IF channel_name IS NOT NULL THEN
       PERFORM pg_notify(channel_name, payload::text);
     END IF;
@@ -24,7 +24,7 @@ BEGIN
   IF TG_OP = 'UPDATE' AND OLD.id::text IS DISTINCT FROM NEW.id::text THEN
     old_channel_name := OLD.id::text;
     IF old_channel_name IS NOT NULL THEN
-      old_payload := json_build_object('type', 'patch', 'table', 'todo_lists', 'id', to_jsonb(OLD.id), 'action', 'DELETE');
+      old_payload := json_build_object('type', 'patch', 'table', 'todo_lists', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(OLD.id), 'action', 'DELETE');
       PERFORM pg_notify(old_channel_name, old_payload::text);
     END IF;
   END IF;
@@ -35,15 +35,15 @@ BEGIN
     did_broadcast := TRUE;
     channel_name := current_record.id::text;
     payload_data := to_jsonb(current_record);
-    payload := json_build_object('type', 'patch', 'table', 'todo_lists', 'id', to_jsonb(current_record.id), 'action', TG_OP, 'data', payload_data);
+    payload := json_build_object('type', 'patch', 'table', 'todo_lists', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(current_record.id), 'action', TG_OP, 'data', payload_data);
     IF channel_name IS NOT NULL THEN
       PERFORM pg_notify(channel_name, payload::text);
     END IF;
   END LOOP;
-  IF TG_OP = 'UPDATE' AND NOT did_broadcast THEN
+  IF TG_OP = 'UPDATE' AND NOT did_broadcast AND old_channel_name IS NULL THEN
     channel_name := OLD.id::text;
     IF channel_name IS NOT NULL THEN
-      payload := json_build_object('type', 'patch', 'table', 'todo_lists', 'id', to_jsonb(OLD.id), 'action', 'DELETE');
+      payload := json_build_object('type', 'patch', 'table', 'todo_lists', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(OLD.id), 'action', 'DELETE');
       PERFORM pg_notify(channel_name, payload::text);
     END IF;
   END IF;
@@ -70,12 +70,12 @@ BEGIN
   IF TG_OP = 'UPDATE' AND OLD.list_id::text IS DISTINCT FROM NEW.list_id::text THEN
     old_channel_name := OLD.list_id::text;
     IF old_channel_name IS NOT NULL THEN
-      old_payload := json_build_object('type', 'patch', 'table', 'todos', 'id', to_jsonb(OLD.id), 'action', 'DELETE');
+      old_payload := json_build_object('type', 'patch', 'table', 'todos', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(OLD.id), 'action', 'DELETE');
       PERFORM pg_notify(old_channel_name, old_payload::text);
       channel_name := NEW.list_id::text;
     END IF;
   END IF;
-  payload := json_build_object('type', 'patch', 'table', 'todos', 'id', CASE WHEN TG_OP = 'DELETE' THEN to_jsonb(OLD.id) ELSE to_jsonb(NEW.id) END, 'action', TG_OP, 'data', CASE WHEN TG_OP = 'DELETE' THEN NULL ELSE json_build_object('id', NEW.id, 'list_id', NEW.list_id, 'text', NEW.text, 'completed', NEW.completed, 'created_at', EXTRACT(EPOCH FROM NEW.created_at) * 1000) END);
+  payload := json_build_object('type', 'patch', 'table', 'todos', 'eventId', gen_random_uuid()::text, 'id', CASE WHEN TG_OP = 'DELETE' THEN to_jsonb(OLD.id) ELSE to_jsonb(NEW.id) END, 'action', TG_OP, 'data', CASE WHEN TG_OP = 'DELETE' THEN NULL ELSE json_build_object('id', NEW.id, 'list_id', NEW.list_id, 'text', NEW.text, 'completed', NEW.completed, 'created_at', EXTRACT(EPOCH FROM NEW.created_at) * 1000) END);
   IF channel_name IS NOT NULL THEN
     PERFORM pg_notify(channel_name, payload::text);
   END IF;
@@ -110,7 +110,7 @@ BEGIN
     did_broadcast := TRUE;
     channel_name := parent_record.id::text;
     payload_data := to_jsonb(parent_record);
-    payload := json_build_object('type', 'patch', 'table', 'todo_lists', 'id', to_jsonb(parent_record.id), 'action', 'UPDATE', 'data', payload_data);
+    payload := json_build_object('type', 'patch', 'table', 'todo_lists', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(parent_record.id), 'action', 'UPDATE', 'data', payload_data);
     IF channel_name IS NOT NULL THEN
       PERFORM pg_notify(channel_name, payload::text);
     END IF;
@@ -118,7 +118,7 @@ BEGIN
   IF NOT did_broadcast THEN
     SELECT id::text INTO channel_name FROM todo_lists WHERE id = parent_row_id;
     IF channel_name IS NOT NULL THEN
-      payload := json_build_object('type', 'patch', 'table', 'todo_lists', 'id', to_jsonb(parent_row_id), 'action', 'DELETE');
+      payload := json_build_object('type', 'patch', 'table', 'todo_lists', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(parent_row_id), 'action', 'DELETE');
       PERFORM pg_notify(channel_name, payload::text);
     END IF;
   END IF;

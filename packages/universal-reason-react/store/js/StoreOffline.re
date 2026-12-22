@@ -921,6 +921,10 @@ module Synced = {
 
     let sendCommand = (id, action) =>
       switch (Controller.getConnectionHandle()) {
+      | Some((_, subscription)) when Mux.needsSnapshot(subscription) =>
+        /* No send was attempted. Leave the socket and its other listeners
+           alive to receive the pending recovery snapshot. */
+        Error("Waiting for an authoritative snapshot")
       | Some((handle, subscription)) when commandReady^ =>
         let sequence = commandSequence^ + 1;
         let sent = try {
@@ -1439,7 +1443,7 @@ module Synced = {
         | None => true
         };
       if (!scopeMatches) {
-        ();
+        false;
       } else {
         /* Ordering contract: snapshot application, persistence, and optimistic
            replay complete before any future snapshot-adjacent events fire. Raw
@@ -1448,6 +1452,7 @@ module Synced = {
         /* The selected handle, never a snapshot field, owns the target. */
         if (privateOnline) {commandReady := true};
         applyConfirmed(snapshotState);
+        true;
       };
     };
 
@@ -1469,7 +1474,8 @@ module Synced = {
           updateStreamingState(streaming => reconcilePatch(patch, streaming));
         | None => ()
         };
-      | None => ()
+        true;
+      | None => false
       };
     };
 
@@ -1525,7 +1531,7 @@ module Synced = {
             );
           if (privateOnline) {Mux.setManual(multiplexed)};
           let origin =
-            Mux.subscribe(
+            Mux.subscribeChecked(
               ~channel=Schema.encodeSubscription(subscription),
               ~updatedAt=Schema.timestampOfState(state),
               ~onOpen=() => {
@@ -1566,13 +1572,10 @@ module Synced = {
                   };
                 },
               ~onPatch=(~payload, ~timestamp) =>
-                if (isCurrentScopeGeneration(scopeGeneration) && (!privateOnline || commandReady^)) {
-                  handlePatch(~payload, ~timestamp);
-                },
+                isCurrentScopeGeneration(scopeGeneration) && (!privateOnline || commandReady^)
+                && handlePatch(~payload, ~timestamp),
               ~onSnapshot=snapshotJson =>
-                if (isCurrentScopeGeneration(scopeGeneration)) {
-                  handleSnapshot(snapshotJson);
-                },
+                isCurrentScopeGeneration(scopeGeneration) && handleSnapshot(snapshotJson),
               ~onAck=(actionId, status, error) =>
                 handleAck(
                   ~shouldApplySideEffects=() =>

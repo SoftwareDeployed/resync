@@ -12,13 +12,13 @@ For example, the ecommerce demo generates a trigger like this for `inventory`:
 CREATE OR REPLACE FUNCTION realtime_notify_inventory()
 RETURNS TRIGGER AS $$
 BEGIN
-  payload := json_build_object('type', 'patch', 'table', 'inventory', 'id', to_jsonb(NEW.id), 'action', TG_OP, 'data', payload_data);
+  payload := json_build_object('type', 'patch', 'table', 'inventory', 'eventId', gen_random_uuid()::text, 'id', to_jsonb(NEW.id), 'action', TG_OP, 'data', payload_data);
   PERFORM pg_notify(channel_name, payload::text);
 END;
 $$ LANGUAGE plpgsql;
 ```
 
-The exact body is longer, but that is the essential shape: build a patch payload, send it to the row's channel, and let the realtime adapter fan it out.
+Each distinct patch gets its own UUID at construction time, including old-channel deletes and parent updates. A view fan-out reuses one payload across channels. The triggers require `gen_random_uuid()` (built into PostgreSQL 13+). Install compatible readers before applying the new triggers. Generated patches are not a contiguous revision stream.
 
 Regenerate with the per-demo script (e.g. `pnpm run schema:generate` for ecommerce), which only writes `realtime.sql`. There is no snapshot or migration output; schema changes are applied directly (schema.sql + realtime.sql) by the demo init scripts, which drop and recreate the demo database.
 

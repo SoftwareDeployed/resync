@@ -56,11 +56,17 @@ let send_to_channel = (t, channel, message) =>
     subscribers(t, channel),
   );
 
-let broadcast_fn = (t, channel, wrap) => send_to_channel(t, channel, wrap(~channel, ""));
+let broadcast_fn = (t, channel, wrap) =>
+  send_to_channel(t, channel, Realtime_frame.identify_broadcast(wrap(~channel, "")));
 let wrap_patch = (~channel, message) =>
   Realtime_frame.patch(~timestamp=Unix.gettimeofday() *. 1000., ~channel, message);
-let broadcast = (t, channel, ~wrap=wrap_patch, message) =>
-  send_to_channel(t, channel, wrap(~channel, message));
+let broadcast = (t, channel, ~wrap=?, message) => {
+  let frame = switch (wrap) {
+  | None => wrap_patch(~channel, message)
+  | Some(render) => Realtime_frame.identify_broadcast(render(~channel, message))
+  };
+  send_to_channel(t, channel, frame);
+};
 
 let cleanup = (label, run) =>
   Lwt.catch(run, exn => {
@@ -146,7 +152,7 @@ let register = (t, ~connection_id, websocket, channel) =>
     };
   });
 
-let subscribe = (t, ~connection_id, ~load_snapshot, websocket, channel) =>
+let subscribe = (t, ~connection_id, ~load_snapshot, ~snapshot_revision=?, websocket, channel) =>
   Lwt.catch(
     () => {
       /* LISTEN first: changes during snapshot loading must reach this peer. */
@@ -154,7 +160,7 @@ let subscribe = (t, ~connection_id, ~load_snapshot, websocket, channel) =>
       let* sent = Lwt.catch(
         () => {
           let* data = load_snapshot(channel);
-          let* () = Delivery.enqueue(peer.delivery, Realtime_frame.snapshot(~channel, data));
+          let* () = Delivery.enqueue(peer.delivery, Realtime_frame.snapshot(~snapshot_revision?, ~channel, data));
           Lwt.return(!Delivery.is_closed(peer.delivery));
         },
         exn => {
