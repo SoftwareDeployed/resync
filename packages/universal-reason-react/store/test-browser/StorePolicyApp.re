@@ -279,8 +279,17 @@ module Mixed = {
     Owner.retire(other);
     let* now = stats();
     let id = now.upgrades + 1;
-    let (_, release) = query(a);
+    let rejectedView = ref(false);
+    let mux = Owner.borrow(shared);
+    let rejecting = Mux.subscribeChecked(~channel="history",
+      ~onPatch=(~payload as _, ~timestamp as _) => false,
+      ~onSnapshot=_ => {rejectedView := true; false;}, ~onAck=(_, _, _) => (), mux);
     let* _ = wait("baseline select", s => selects(s, id) == [|"history"|]);
+    let* () = send(~frame=history, id);
+    let* _ = wait("rejected baseline", _ => rejectedView^);
+    let (_, release) = query(a);
+    let* _ = wait("fresh select after rejection", s => selects(s, id) == [|"history", "history"|]);
+    Mux.unsubscribe(mux, rejecting);
     let* () = send(~frame=history, id);
     let loaded = t => QueryCache.getResult(~t, ~key="history") == Some(Loaded([|string_to_json("row")|]));
     let* _ = wait("first baseline", _ => loaded(a));
@@ -290,7 +299,7 @@ module Mixed = {
     let (_, releaseB2) = query(b);
     let* () = sleep(100);
     let* seen = stats();
-    expect(selects(seen, id) == [|"history", "history"|], "late independent baseline");
+    expect(selects(seen, id) == [|"history", "history", "history"|], "late independent baseline");
     let* () = send(~frame=history, id);
     let* _ = wait("second baseline", _ => loaded(b));
     releaseB();

@@ -294,7 +294,7 @@ module Socket = {
     id: string,
     recovery: recovery,
     mutable closeNotified: bool,
-    mutable receivedSnapshot: bool,
+    mutable selectPending: bool,
     onOpen: unit => unit,
     onClose: unit => unit,
     onPatch: (~payload: StoreJson.json, ~timestamp: float) => bool,
@@ -556,7 +556,7 @@ module Socket = {
     callbacks->Js.Array.find(~f=callback =>
       !callback.disposed^ && Events.needsSnapshot(callback.events)
     ) |> Option.iter(callback => {
-      let _ = sendFrame(state, selectFrameString(callback.subscription, 0.));
+      callback.selectPending = sendFrame(state, selectFrameString(callback.subscription, 0.));
       ();
     });
 
@@ -610,6 +610,8 @@ module Socket = {
       });
       if (gap^) {requestSnapshot(state, callbacks)};
     | "snapshot" =>
+      /* Complete the select before any listener can reject or subscribe again. */
+      each(callback => callback.selectPending = false);
       let data = payload();
       let revision = Events.revision(json);
       each(callback =>
@@ -617,7 +619,6 @@ module Socket = {
            Only the consumer knows whether the baseline actually changed. */
         if (Events.acceptsSnapshot(callback.events, revision)
             && callback.onSnapshot(data) && !callback.disposed^) {
-          callback.receivedSnapshot = true;
           Events.confirmedSnapshot(callback.events, revision);
           callback.onSnapshotConfirmed();
         }
@@ -759,7 +760,7 @@ module Socket = {
       Js.Dict.entries(state.subscriptions)->Js.Array.forEach(~f=((_, callbacks)) =>
         callbacks->Js.Array.forEach(~f=callback => {
           callback.closeNotified = false;
-          callback.receivedSnapshot = false;
+          callback.selectPending = false;
         })
       );
       let probe = newProbe();
@@ -838,8 +839,10 @@ module Socket = {
                   ->Js.Array.map(~f=callback => (callback.subscription, recovery ? 0. : callback.updatedAt))
                   ->uniqueSelectRequests
                   ->Js.Array.forEach(~f=((subscription, updatedAt)) => {
-                      let _ = sendFrame(state, selectFrameString(subscription, updatedAt));
-                      ();
+                      let sent = sendFrame(state, selectFrameString(subscription, updatedAt));
+                      callbacks->Js.Array.forEach(~f=cb =>
+                        if (cb.subscription == subscription) {cb.selectPending = sent}
+                      );
                     });
                   callbacks->Js.Array.forEach(~f=callback => if (!callback.disposed^ && isCurrentWebSocket(state, ws)) {safely(callback.onOpen)});
                 };
@@ -947,7 +950,7 @@ module Socket = {
     let callbacks = {
       id: callbackId,
       closeNotified: false,
-      receivedSnapshot: false,
+      selectPending: false,
       recovery: Option.value(recovery, ~default=state.manual ? Manual : Automatic),
       onOpen,
       onClose,
@@ -982,7 +985,7 @@ module Socket = {
        the previous one has already arrived. */
     let shareSelect = activeCallbacks(existing)->Js.Array.some(~f=callback =>
       callback.subscription == subscription &&
-      (!state.shared || callback.recovery == Manual || !callback.receivedSnapshot)
+      (!state.shared || callback.recovery == Manual || callback.selectPending)
     );
     Js.Dict.set(
       state.subscriptions,
@@ -1030,9 +1033,7 @@ module Socket = {
         connect(state);
         switch (state.websocket) {
         | Some(ws) when ws->WebSocket.readyState == 1 =>
-          if (!shareSelect) {
-            sendFrame(state, selectFrameString(subscription, updatedAt))->ignore;
-          };
+          callbacks.selectPending = shareSelect || sendFrame(state, selectFrameString(subscription, updatedAt));
           onOpen();
         | _ => ()
         };
