@@ -207,10 +207,20 @@ module Socket = {
   external clearTimeout: int => unit = "clearTimeout";
   type response;
   [@mel.get] external responseOk: response => bool = "ok";
-  external fetch: string => Js.Promise.t(response) = "fetch";
+  type controller;
+  type signal;
+  [@mel.new] external controller: unit => controller = "AbortController";
+  [@mel.get] external signal: controller => signal = "signal";
+  [@mel.send] external abort: controller => unit = "abort";
+  external fetch: (string, {. "signal": signal}) => Js.Promise.t(response) = "fetch";
 
-  type ready_probe = {mutable delay: int, mutable timer: option(int), mutable canceled: bool};
-  let newProbe = () => {delay: 250, timer: None, canceled: false};
+  type ready_probe = {
+    controller: controller,
+    mutable delay: int,
+    mutable timer: option(int),
+    mutable canceled: bool,
+  };
+  let newProbe = () => {controller: controller(), delay: 250, timer: None, canceled: false};
 
   [@mel.scope "window"] external listen: (string, unit => unit) => unit = "addEventListener";
   [@mel.scope "window"] external unlisten: (string, unit => unit) => unit = "removeEventListener";
@@ -251,10 +261,10 @@ module Socket = {
           openWhenReady(probe, href, openSocket);
         }, delay));
       };
-    fetch(readyUrlOfHref(href))
+    fetch(readyUrlOfHref(href), {"signal": signal(probe.controller)})
     |> Js.Promise.then_(response => {
          if (!probe.canceled) {
-           if (responseOk(response)) {openSocket()} else {retry()};
+           if (responseOk(response)) {probe.delay = 250; openSocket()} else {retry()};
          };
          Js.Promise.resolve();
        })
@@ -413,6 +423,7 @@ module Socket = {
     state.isClosing = true;
     state.isConnecting = false;
     state.probe.canceled = true;
+    abort(state.probe.controller);
     Option.iter(clearTimeout, state.probe.timer);
     state.probe.timer = None;
     clearOpeningTimeout(state);
@@ -618,8 +629,10 @@ module Socket = {
       | Some(rawMessages) =>
         switch (StoreJson.tryDecode(Melange_json.Primitives.array_of_json(message => message), rawMessages)) {
         | Some(messages) =>
+          /* A callback can release and reopen the same owner synchronously. */
+          let attempt = state.probe;
           messages->Js.Array.forEach(~f=message =>
-            if (!state.isClosing) {safely(() => routeMessage(state, message))}
+            if (!attempt.canceled && !state.isClosing) {safely(() => routeMessage(state, message))}
           )
         | None => ()
         }
@@ -704,6 +717,8 @@ module Socket = {
       clearReconnectTimeout(state);
       state.isConnecting = true;
       let probe = newProbe();
+      /* The opening deadline can expire during readiness backoff. */
+      probe.delay = state.probe.delay;
       state.probe = probe;
       let url =
         if (state.baseUrl == "") {

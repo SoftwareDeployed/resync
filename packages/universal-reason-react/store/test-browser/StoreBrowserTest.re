@@ -1070,6 +1070,37 @@ module PrivateProbe = StoreOffline.Synced.MakeWithPolicy({
 [@mel.obj]
 external testWire: (~readyState: int, ~send: (string => unit), ~close: (unit => unit), unit) => WebSocket.t = "";
 
+[@mel.get] external aborted: Socket.signal => bool = "aborted";
+
+let testReopenedBatch = () => {
+  let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
+  mux.owner.isConnecting = true;
+  let subscribe = onSnapshot => Mux.subscribe(
+    ~channel="table", ~onSnapshot, ~onAck=(_, _, _) => (),
+    ~onPatch=(~payload as _, ~timestamp as _) => (), mux,
+  );
+  let release = ref(() => ());
+  let seen = ref(0);
+  let first = subscribe(_ => {
+    release^();
+    subscribe(_ => incr(seen))->ignore;
+  });
+  release := () => Mux.unsubscribe(mux, first);
+  mux.owner.probe.delay = 8000;
+  let frame = {|{"type":"snapshot","channel":"table","payload":{}}|};
+  Socket.receiveFrame(mux.owner, {|{"type":"batch","messages":[|} ++ frame ++ "," ++ frame ++ "]}");
+  Socket.receiveFrame(mux.owner, frame);
+  let probe = mux.owner.probe;
+  let signal = Socket.signal(probe.controller);
+  let reopening = !aborted(signal) && probe.delay == 8000;
+  Mux.dispose(mux);
+  BrowserTestUtils.assertTrue(
+    ~label="Reopening discards the old batch and disposal aborts the replacement probe",
+    seen^ == 1 && reopening && aborted(signal),
+    ~details="Stale delivery, reset backoff or a leaked readiness request",
+  );
+};
+
 let testAckRouting = () => {
   let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
   mux.owner.isConnecting = true;
@@ -1468,6 +1499,7 @@ let run = () => {
   |> then_(_ => testPersistenceFailure())
   |> then_(_ => testAckSettlement())
   |> then_(_ => testActionIds())
+  |> then_(_ => testReopenedBatch())
   |> then_(_ => testAckRouting())
   |> then_(_ => RealtimeEventTest.delivery())
   |> then_(_ => RealtimeEventTest.revisions(testWire))
