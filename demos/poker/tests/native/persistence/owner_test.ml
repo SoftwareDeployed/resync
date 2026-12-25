@@ -99,4 +99,8 @@ let run () =
   Lwt.return_unit
 
 let () = Lwt_main.run (let* () = run () in
-    let* () = CommandCases.run () in Lwt_unix.with_timeout 5. RealtimeCases.memory)
+    let* () = CommandCases.run () in
+    Lwt_unix.with_timeout 5. (fun () ->
+        let* () = RealtimeCases.memory () in
+        let* () = RealtimeCases.mounted "" in
+        RealtimeCases.mounted "/games/poker"))

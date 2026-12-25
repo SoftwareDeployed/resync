@@ -87,3 +87,21 @@ let participants ?store ?wrap_connection ~configured_model ~configured_key ~upst
           (fun () -> if !bound then Lwt.return_unit else detach ())
   in
   M.participants ~private_channel ~attach ()
+
+let status ~configured_key ~configured_model =
+  `Assoc ["available", `Bool (configured_key () <> None); "model", `String (configured_model ())]
+
+let create ?store ?wrap_connection ~configured_key ~configured_model ~upstream_decision () =
+  let participants = participants ?store ?wrap_connection ~configured_key ~configured_model ~upstream_decision () in
+  let resolve_subscription _ = function
+    | "poker-status" as channel -> Lwt.return_some channel
+    | _ -> Lwt.return_none in
+  let load_snapshot _ = function
+    | "poker-status" ->
+        Lwt.return (Yojson.Safe.to_string (`List [status ~configured_key ~configured_model]))
+    | _ -> Lwt.fail_with "Unknown subscription" in
+  Middleware.create ~adapter ~participants ~resolve_subscription ~load_snapshot ()
+
+let binding runtime =
+  let endpoint, handler = Server_builder.realtime_binding runtime in
+  endpoint, PokerStream.with_origin handler

@@ -11,12 +11,15 @@ let frames = function
   | Credential token ->
       [P.message (P.envelope "session" ["token", match token with None -> `Null | Some s -> `String s])]
 
-let handler ?store ?(heartbeat_timeout_ms = 15_000) ~configured_model ~configured_key ~upstream_decision request =
+let with_origin handler request =
   let origin = Dream.header request "origin" in
   let host = Dream.header request "host" in
   if not (PokerProtocol.origin_allowed ~origin ~host) then
     Dream.respond ~status:`Forbidden "WebSocket origin is not allowed"
-  else
+  else handler request
+
+let handler ?store ?(heartbeat_timeout_ms = 15_000) ~configured_model ~configured_key ~upstream_decision request =
+  with_origin (fun _ ->
     Dream.websocket (fun socket ->
       let closed = ref false in
       let now = PokerJournal.now in
@@ -113,4 +116,4 @@ let handler ?store ?(heartbeat_timeout_ms = 15_000) ~configured_model ~configure
       in
       match reason with
       | `Idle -> Dream.close_websocket ~code:4001 socket
-      | `Closed -> Lwt.return_unit)
+      | `Closed -> Lwt.return_unit)) request

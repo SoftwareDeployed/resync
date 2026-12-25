@@ -38,6 +38,13 @@ let check_query =
     {|
       SELECT has_function_privilege('river_room.save(jsonb)', 'EXECUTE')
          AND to_regclass('river_room.operations') IS NOT NULL
+         AND has_function_privilege('txid_current()', 'EXECUTE')
+         AND has_function_privilege('txid_status(bigint)', 'EXECUTE')
+         AND NOT EXISTS (
+           SELECT FROM (VALUES ('_resync_actions'), ('_resync_command_cursors')) AS ledger(name),
+                       (VALUES ('SELECT'), ('INSERT'), ('UPDATE')) AS required(priv)
+           WHERE NOT has_table_privilege(ledger.name, required.priv)
+         )
          AND river_room.load('') IS NULL
          AND river_room.summaries('') = '[]'::jsonb
          AND river_room.replay('', 1) = '[]'::jsonb

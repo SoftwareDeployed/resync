@@ -355,15 +355,27 @@ let solo store mode =
   let* restored = restore ?fixture store token in
   let* _ = credential restored in
   let* _ = archive restored in
-  let* _ = read restored "status" in
+  let* status = read restored "status" in
   let* () = if mode <> "jev" then Lwt.return_unit else
       let+ event = read restored "jevDecision" in
       check "decision rail restored without diagnostics"
         (member "actionLabel" event = `String "Raise to 57" &&
          member "diagnostic" event = `Null && member "game" event = `Null) in
-  let* actual = game restored in
-  check "solo restored committed decision" (first = actual);
+  let* state = read restored "state" in
+  check "solo restored committed decision" (first = member "game" state);
   let* () = close restored in
+  let* () = if mode <> "local" then Lwt.return_unit else
+      let module R = RealtimeCases in
+      let* s = R.connect (Middleware.websocket (R.runtime ~store ())) in
+      let* () = R.attach s 40 (R.restore token) in
+      let* view = R.snapshot s 40 0 in
+      check "solo local parity" (R.state view = state && member "status" (R.payload view) = status);
+      let* _ = R.custom s 40 "archive" in
+      let* () = R.play s 40 1 view {|{"version":1,"type":"restart"}|} in
+      let* reset = R.snapshot s 40 1 in
+      check "explicit clear" (List.assoc "credential" (to_assoc reset) = `Null);
+      let* () = R.ended s 40 "left" in
+      R.close s in
   Printf.printf "Solo: %s path and cold resume OK\n%!" mode;
   Lwt.return_unit
 
@@ -393,6 +405,7 @@ let () =
       else let* () = BridgeBytes.run store in
       let* () = CommandCases.run ~store () in
       let* () = RealtimeCases.persisted store in
+      let* () = RealtimeCases.late_bet store in
       let* () = RealtimeCases.failed_commit store ~lost:false in
       let* () = RealtimeCases.failed_commit store ~lost:true in
       Lwt.join [CommandCases.lobby_grace store; idle_close store; heartbeat_restore store; heartbeat_fold store; private_game store; reopen_lobby store;

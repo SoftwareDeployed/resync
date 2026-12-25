@@ -9,11 +9,7 @@ let configured_model () = "offline"
 let upstream_decision ~key:_ _ = failwith "unexpected inference"
 
 let runtime ?store ?wrap_connection () =
-  let participants = PokerRealtime.participants ?store ?wrap_connection
-      ~configured_model ~configured_key ~upstream_decision () in
-  Middleware.create ~adapter:PokerRealtime.adapter ~participants
-    ~resolve_subscription:(fun _ _ -> Lwt.return_none)
-    ~load_snapshot:(fun _ _ -> failwith "private query") ()
+  PokerRealtime.create ?store ?wrap_connection ~configured_model ~configured_key ~upstream_decision ()
 
 let connect handler =
   let+ response = handler (Dream.request "") in
@@ -50,6 +46,9 @@ let rec inspect = function
           inspect (snd pair)
       | _, value -> inspect value) fields
   | `List items -> List.iter inspect items
+  | `String s when String.length s = 43 || String.length s = 64 ->
+      check "unexpected secret" (not (String.for_all (function
+        | 'A'..'Z' | 'a'..'z' | '0'..'9' | '_' | '-' -> true | _ -> false) s))
   | _ -> ()
 
 let read socket n kind =
@@ -125,10 +124,25 @@ let play socket n sequence view body =
   let* () = command socket n sequence (request view body) in
   ack socket n None
 
+let status socket =
+  let* () = select socket "poker-status" in
+  let+ frame = receive socket in
+  check "public status" (member "type" frame = `String "snapshot" &&
+    member "channel" frame = `String "poker-status" &&
+    payload frame = `List [PokerRealtime.status ~configured_key ~configured_model] &&
+    not (List.mem_assoc "credential" (to_assoc frame)))
+
 let persisted store =
+  let open Caqti_request.Infix in
+  let query = Caqti_type.(unit ->! bool)
+      {|SELECT NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'river_room'::regnamespace
+          AND relkind IN ('r', 'p') AND has_table_privilege(oid, 'SELECT, INSERT, UPDATE, DELETE'))|} in
+  let* restricted = PokerStore.find store query () in
+  check "no direct table privileges" restricted;
   let handler = Middleware.websocket (runtime ~store ()) in
   let* h = connect handler in
   let* g = connect handler in
+  let* () = status h in
   let* () = attach h 10 (restore (String.make 43 'x')) in
   let* () = ended h 10 "revoked" in
   let* () = attach h 11 (intent "host") in
@@ -169,7 +183,7 @@ let persisted store =
   let* () = play h 11 7 a C.fold in
   let* final = snapshot h 11 7 in
   let* _ = snapshot g 13 1 in
-  let* _ = custom h 11 "archive" in
+  let* archive = custom h 11 "archive" in
   let* _ = custom g 13 "archive" in
   let* () = play h 11 8 final {|{"version":1,"type":"replay","number":1,"requestId":7}|} in
   let* replay = custom h 11 "replay" in
@@ -177,6 +191,20 @@ let persisted store =
   let* () = unsubscribe h 11 in
   let* handoff = snapshot g 13 1 in
   check "acting host" (member "host" (member "room" (state handoff)) = `Bool true);
+  let* bridge = connect (PokerStream.handler ~store ~configured_key ~configured_model ~upstream_decision) in
+  let* bridge_status = receive bridge in
+  let* _ = receive bridge in
+  let* () = M.send (fst bridge) (PokerProtocol.message (restore (credential first))) in
+  let* _ = receive bridge in
+  let* bridge_archive = receive bridge in
+  let* bridge_state = receive bridge in
+  let* _ = snapshot g 13 1 in
+  let* () = M.send (fst bridge) {|{"version":1,"type":"replay","number":1,"requestId":7}|} in
+  let* bridge_replay = receive bridge in
+  check "same seat across transports" (bridge_status = member "status" (payload final) &&
+    bridge_state = state final && bridge_archive = archive && bridge_replay = replay);
+  let* () = close bridge in
+  let* _ = snapshot g 13 1 in
   let* () = attach h 14 (restore (credential first)) in
   let* restored = snapshot h 14 8 in
   let* _ = custom h 14 "archive" in
@@ -193,6 +221,7 @@ let persisted store =
   let* _ = custom h 15 "archive" in
   let* () = play h 15 1 lobby C.leave in
   let* () = ended h 15 "left" in
+  let* () = status h in
   let* () = close h in
   close g
 
@@ -215,6 +244,7 @@ let failed_commit store ~lost =
   let* g = connect handler in
   let* () = attach h 20 (intent "host") in
   let* first = snapshot h 20 0 in
+  let* () = status g in
   let* () = attach g 21 (join first) in
   let* _ = snapshot g 21 0 in
   let* lobby = snapshot h 20 0 in
@@ -235,6 +265,7 @@ let failed_commit store ~lost =
   check "nothing before commit" (Lwt.is_sleeping sender && Lwt.is_sleeping peer);
   Lwt.wakeup_later resume ();
   let* () = Lwt.both sender peer |> Lwt.map ignore in
+  let* () = status g in
   let* () = attach g 23 (restore (credential first)) in
   let* actual = snapshot g 23 (if lost then 2 else 1) in
   let* _ = custom g 23 "archive" in
@@ -249,4 +280,75 @@ let failed_commit store ~lost =
   check "receipt and journal agree" (chips retried = chips before - 50 && revision retried = revision before + 1);
   let* () = close h in
   close g
+
+let late_bet store =
+  let handler = Middleware.websocket (runtime ~store ()) in
+  let* h = connect handler in
+  let* g = connect handler in
+  let* () = status h in
+  let* () = attach h 50 (intent "host") in
+  let* first = snapshot h 50 0 in
+  let* () = attach g 51 (join first) in
+  let* _ = snapshot g 51 0 in
+  let* lobby = snapshot h 50 0 in
+  let* () = play h 50 1 lobby C.deal in
+  let* before = snapshot h 50 1 in
+  let* _ = snapshot g 51 0 in
+  let table = Hashtbl.find PokerRoom.tables (code first) in
+  let clock = (Option.get table.seats.(0)).clock in
+  clock.turn <- Some { (Option.get clock.turn) with regular_end = clock.now () - 1 };
+  let* () = command h 50 2 (request before C.raise_to) in
+  let* () = ack h 50 (Some "stale_turn") in
+  let* after = snapshot h 50 2 in
+  let* _ = snapshot g 51 0 in
+  check "timeout beats late raise" (clock.sitting_out && table.game.handOver &&
+    member "revision" (payload after) = `Int (1 + to_int (member "revision" (payload before))));
+  let* _ = custom h 50 "archive" in
+  let* () = status h in
+  let* () = close h in
+  close g
+
+let mounted prefix =
+  let runtime = runtime () in
+  let stream request = PokerStream.handler ~configured_key ~configured_model ~upstream_decision request in
+  let endpoints = [Server_builder.health_binding; PokerRealtime.binding runtime;
+                   RouteHandles.Stream.endpoint, stream] in
+  let router : unit UniversalRouter.t =
+    UniversalRouter.create ~endpoints:(List.map fst endpoints) [] in
+  let routes = UniversalRouterDream.endpointRoutes ~router endpoints in
+  let dispatch = Dream.router (if prefix = "" then routes else [Dream.scope prefix [] routes]) in
+  let http origin path =
+    let target = Uri.resolve "https" (Uri.of_string ("https://example.org" ^ prefix ^ "/"))
+        (Uri.of_string path) |> Uri.path in
+    dispatch (Dream.request ~target ~headers:["Host", "example.org"; "Origin", origin;
+                                            "Upgrade", "websocket"] "") in
+  let same = http "https://example.org" in
+  let* ready = same "readyz" in
+  check "ready" (Dream.status ready = `OK);
+  let* () = Lwt_list.iter_s (fun path ->
+      let+ denied = http "https://elsewhere.example" path in
+      check "origin denied" (Dream.status denied = `Forbidden)) ["_events"; "api/poker/stream"] in
+  let* h = connect (fun _ -> same "_events") in
+  let* g = connect (fun _ -> same "api/poker/stream") in
+  let* _ = receive g in
+  let* _ = receive g in
+  let* () = attach h 30 (intent "host") in
+  let* first = snapshot h 30 0 in
+  let* () = M.send (fst g) (PokerProtocol.message (join first)) in
+  let* lobby = snapshot h 30 0 in
+  let* _ = receive g in
+  let* () = play h 30 1 lobby C.deal in
+  let* host = snapshot h 30 1 in
+  let* guest = receive g in
+  let table = Hashtbl.find PokerRoom.tables (code first) in
+  check "one game" (table.game.handNumber = 1 && PokerRoom.count table = 2);
+  let* () = Lwt.join [command h 30 2 (request host C.raise_to); M.send (fst g) C.raise_to] in
+  let* () = ack h 30 None in
+  let* after = snapshot h 30 2 in
+  let chips game = member "players" game |> index 0 |> member "chips" |> to_int in
+  check "single debit" (chips (game after) = chips (game host) - 50 &&
+                        chips (member "game" guest) = 980 && table.game.currentBet = 60);
+  let* () = status h in
+  let* () = close g in
+  close h
 
