@@ -22,6 +22,9 @@ type t = {
   on_failure: unit => Lwt.t(unit),
   mutable finishing: option((Lwt.t(unit), Lwt.u(unit))),
   mutable draining: bool,
+  mutable strict: bool,
+  mutable protected_batch: bool,
+  mutable bytes: int,
   mutable closed: bool,
 };
 
@@ -31,16 +34,23 @@ let schedule_drain = drain =>
     drain();
   });
 
-let create = (~schedule=schedule_drain, ~write, ~on_failure, ()) => {
+let create = (~schedule=schedule_drain, ~strict=false, ~write, ~on_failure, ()) => {
   pending: Queue.create(),
   write,
   schedule,
   on_failure,
   finishing: None,
   draining: false,
+  strict,
+  protected_batch: false,
+  bytes: 0,
   closed: false,
 };
 
+let set_strict = (queue, enabled) => {
+  queue.strict = enabled;
+  if (enabled && queue.draining) {queue.protected_batch = true};
+};
 let is_closed = queue => queue.closed;
 
 let close = queue => {
@@ -65,42 +75,60 @@ let finish = queue =>
     fst(waiter);
   };
 
+let fail = queue =>
+  if (queue.closed) {Lwt.return_unit} else {
+    close(queue);
+    queue.on_failure();
+  };
+
+let take = queue => {
+  let frame = Queue.take(queue.pending);
+  queue.bytes = queue.bytes - String.length(frame);
+  frame;
+};
+
 let next = queue => {
   let count = min(batch_size, Queue.length(queue.pending));
-  Realtime_frame.batch(List.init(count, _ => Queue.take(queue.pending)));
+  Realtime_frame.batch(List.init(count, _ => take(queue)));
 };
 
 let rec drain = queue =>
   switch (next(queue)) {
   | None =>
     queue.draining = false;
+    queue.protected_batch = false;
     if (Option.is_some(queue.finishing)) {close(queue)};
     Lwt.return_unit;
   | Some(payload) =>
-    let* result = queue.write(payload);
+    let* result = Lwt.catch(() => queue.write(payload), _ => Lwt.return(`Error));
     switch (result) {
     | `Sent => drain(queue)
     | `Timeout | `Error =>
-      /* A normal detach may have closed this queue during the write. */
-      if (queue.closed) {
-        Lwt.return_unit;
-      } else {
-        close(queue);
-        queue.on_failure();
-      }
+      fail(queue)
     };
   };
 
 let enqueue = (queue, payload) => {
-  if (!queue.closed && Option.is_none(queue.finishing)) {
-    if (Queue.length(queue.pending) >= max_pending) {
-      ignore(Queue.take(queue.pending));
-    };
+  let full = Queue.length(queue.pending) >= max_pending;
+  if (queue.closed || Option.is_some(queue.finishing)) {
+    Lwt.return_unit;
+  } else if ((queue.strict || queue.protected_batch)
+             && (full || queue.bytes + String.length(payload) > 16777216)) {
+    fail(queue);
+  } else {
+    if (full) {ignore(take(queue))};
+    /* A terminal frame is still protected after the last slot retires. */
+    if (queue.strict) {queue.protected_batch = true};
     Queue.add(payload, queue.pending);
-    if (!queue.draining) {
-      queue.draining = true;
-      queue.schedule(() => drain(queue));
+    queue.bytes = queue.bytes + String.length(payload);
+    try {
+      if (!queue.draining) {
+        queue.draining = true;
+        queue.schedule(() => drain(queue));
+      };
+      Lwt.return_unit;
+    } {
+    | _ => fail(queue)
     };
   };
-  Lwt.return_unit;
 };

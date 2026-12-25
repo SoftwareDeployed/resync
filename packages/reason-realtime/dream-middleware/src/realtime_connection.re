@@ -3,6 +3,63 @@
 open Lwt.Syntax;
 module Delivery = Realtime_delivery;
 
+/* One timer per socket, independent of receive and application promises.
+   A late, buffered ping cannot win a race with a delayed timer callback. */
+module Lease = {
+  let monotonic = () => Mtime.Span.to_float_ns(Mtime_clock.elapsed()) /. 1e9;
+  type t = {
+    now: unit => float,
+    sleep: float => Lwt.t(unit),
+    duration: float,
+    expire: unit => unit,
+    mutable deadline: option(float),
+    mutable timer: option(Lwt.t(unit)),
+    mutable expired: bool,
+  };
+  let create = (~now=monotonic, ~sleep=Lwt_unix.sleep, ~lease_ms=15000, expire) => {
+    if (lease_ms <= 0) {invalid_arg("lease_ms must be positive")};
+    {now, sleep, duration: float_of_int(lease_ms) /. 1000., expire,
+     deadline: None, timer: None, expired: false};
+  };
+  let disarm = t => {
+    t.deadline = None;
+    Option.iter(Lwt.cancel, t.timer);
+    t.timer = None;
+  };
+  let live = t => switch (t.deadline) {
+  | Some(at) when t.now() >= at =>
+    t.expired = true;
+    disarm(t);
+    t.expire();
+    false;
+  | _ => !t.expired
+  };
+  let rec watch = t =>
+    switch (t.deadline) {
+    | Some(at) when live(t) =>
+      let timer = t.sleep(max(0., at -. t.now()));
+      t.timer = Some(timer);
+      let* () = timer;
+      if (t.timer === None || !Option.fold(~none=false, ~some=x => x === timer, t.timer)) {
+        Lwt.return_unit;
+      } else {
+        t.timer = None;
+        watch(t);
+      };
+    | _ => Lwt.return_unit
+    };
+  let arm = t =>
+    if (!t.expired && Option.is_none(t.deadline)) {
+      t.deadline = Some(t.now() +. t.duration);
+      Lwt.async(() => Lwt.catch(() => watch(t), _ => Lwt.return_unit));
+    };
+  let ping = t => {
+    let ok = live(t);
+    if (ok && Option.is_some(t.deadline)) {t.deadline = Some(t.now() +. t.duration)};
+    ok;
+  };
+};
+
 let connections = Hashtbl.create(128);
 let next_id = ref(0);
 let message_count = ref(0);
