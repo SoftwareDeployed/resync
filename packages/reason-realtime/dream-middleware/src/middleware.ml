@@ -85,6 +85,13 @@ let send_websocket ?connection_id:(_ : int option) t websocket message =
   | Some peer -> Delivery.enqueue peer.delivery message
   | None -> Lwt.map ignore (Connection.send websocket message)
 
+let close_after_delivery t websocket () =
+  let drained = match Membership.find t.membership websocket with
+    | Some peer -> Delivery.finish peer.delivery
+    | None -> Lwt.return_unit
+  in
+  Lwt.bind drained (fun () -> Connection.close websocket)
+
 let dispatch t request channels frame ~send ~close ~subscribe ~unsubscribe =
   Dispatch.handle ~resolve:t.resolve_subscription ~execute:t.execute ~media:t.media
     ~send ~close ~subscribe ~unsubscribe request channels frame
@@ -100,14 +107,14 @@ let handle_message_with_io ?connection_id:(_ : int option) t request channels me
 let handle_json_message t request websocket channels json =
   handle_json_message_with_io t request channels json
     ~send:(send_websocket t websocket)
-    ~close:(fun () -> Connection.close websocket)
+    ~close:(close_after_delivery t websocket)
     ~subscribe:(subscribe_websocket t request websocket)
     ~unsubscribe:(fun channel -> remove_websocket_from_channel t channel websocket)
 
 let handle_message t request websocket connection_id channels message =
   handle_message_with_io ~connection_id t request channels message
     ~send:(send_websocket ~connection_id t websocket)
-    ~close:(fun () -> Connection.close websocket)
+    ~close:(close_after_delivery t websocket)
     ~subscribe:(subscribe_websocket ~connection_id t request websocket)
     ~unsubscribe:(fun channel ->
       remove_websocket_from_channel ~connection_id t channel websocket)
