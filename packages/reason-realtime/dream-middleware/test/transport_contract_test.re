@@ -59,6 +59,33 @@ let frames = () => {
   )]);
 };
 
+let private_frame = () => {
+  let runtime = F.make_runtime(F.Fake_adapter.create());
+  let body = {|{"type":"attach","credential":"private-test-secret"}|};
+  let (input, output) = Unix.pipe();
+  flush(stderr);
+  let saved = Unix.dup(Unix.stderr);
+  Unix.dup2(output, Unix.stderr);
+  Unix.close(output);
+  let logs = Unix.in_channel_of_descr(input);
+  let captured = Fun.protect(
+    ~finally=() => close_in(logs),
+    () => {
+      Fun.protect(
+        ~finally=() => {
+          flush(stderr);
+          Unix.dup2(saved, Unix.stderr);
+          Unix.close(saved);
+        },
+        () => ignore(Lwt_main.run(socket(runtime, body, ()))),
+      );
+      In_channel.input_all(logs);
+    },
+  );
+  Alcotest.(check(bool, "no attach credential in receive logs", false,
+    String.includes(~affix="private-test-secret", captured)));
+};
+
 let mutation_routing = () => {
   let calls = ref(0);
   let runtime = F.make_runtime(
@@ -281,6 +308,7 @@ let membership = () => {
 let suite = (
   "transport contracts",
   [
+    Alcotest.test_case("private attach frames stay out of logs", `Quick, private_frame),
     Alcotest.test_case("legacy and JSON frames", `Quick, frames),
     Alcotest.test_case("route mutation replies to a selected channel", `Quick, mutation_routing),
     Alcotest.test_case("both transports validate before execution", `Quick, validation),
