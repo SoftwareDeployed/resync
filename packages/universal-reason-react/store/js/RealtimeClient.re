@@ -19,17 +19,20 @@ let mutationFrameString = (~channel=?, actionId: string, action: StoreJson.json)
 
 /* A session command explicitly names its subscription. It is never
    accepted by the ordinary, durable mutation dispatch path. */
-let commandFrameString = (~channel, ~actionId, ~sequence, ~action) =>
+let positionedCommandFrameString = (~channel, ~actionId, ~sequence, ~action) =>
   StoreJson.stringify(
     json => json,
     StoreJson.Object.make(dict => {
       StoreJson.Object.setString(dict, "type", "command");
       StoreJson.Object.setString(dict, "channel", channel);
       setActionId(dict, actionId);
-      StoreJson.Object.setInt(dict, "sequence", sequence);
+      StoreJson.Object.setFloat(dict, "sequence", sequence);
       StoreJson.Object.setJson(dict, "action", action);
     }),
   );
+
+let commandFrameString = (~channel, ~actionId, ~sequence, ~action) =>
+  positionedCommandFrameString(~channel, ~actionId, ~sequence=float_of_int(sequence), ~action);
 
 [@native_only]
 let mutationFrameString = (~channel as _=?, _actionId, _action) => "";
@@ -92,6 +95,12 @@ let connectionStateKey = (~eventUrl: string, ~baseUrl: string): string =>
   string_of_int(String.length(baseUrl)) ++ ":" ++ baseUrl ++ eventUrl;
 
 type recovery = Automatic | Manual;
+
+type sessionBinding = {
+  attach: unit => StoreJson.json,
+  onEnvelope: StoreJson.json => bool,
+  ready: unit => bool,
+};
 
 type select_request = (string, float);
 
@@ -170,6 +179,7 @@ module Socket = {
   let subscribeSynced =
       (~subscription: string,
        ~onSnapshotConfirmed as _=?,
+       ~session as _: option(sessionBinding)=?,
        ~updatedAt: float,
        ~onOpen=() => (),
        ~onClose=() => (),
@@ -295,6 +305,7 @@ module Socket = {
     recovery: recovery,
     mutable closeNotified: bool,
     mutable selectPending: bool,
+    session: option(sessionBinding),
     onOpen: unit => unit,
     onClose: unit => unit,
     onPatch: (~payload: StoreJson.json, ~timestamp: float) => bool,
@@ -507,7 +518,7 @@ module Socket = {
     | _ =>
       let channel = origin.channel;
       let frame = switch (sequence) {
-      | Some(sequence) => commandFrameString(~channel, ~actionId, ~sequence, ~action)
+      | Some(sequence) => positionedCommandFrameString(~channel, ~actionId, ~sequence, ~action)
       | None => mutationFrameString(~channel, actionId, action)
       };
       if (sendFrame(state, frame)) {
@@ -565,6 +576,27 @@ module Socket = {
     | _ => Js.Console.warn("RealtimeClient: invalid response")
     };
 
+  /* Attach is a one-shot write on the selected manual origin. Never put
+     its payload in a retry queue or report a user callback's exception. */
+  let selected = (state, callback: subscription_callbacks) =>
+    switch (callback.session) {
+    | None => callback.onOpen()
+    | Some(session) =>
+      let sent = callback.selectPending && try {
+        let payload = session.attach();
+        let frame = StoreJson.Object.make(dict => {
+          StoreJson.Object.setString(dict, "type", "attach");
+          StoreJson.Object.setString(dict, "channel", callback.channel);
+          StoreJson.Object.setJson(dict, "payload", payload);
+        });
+        !callback.disposed^ && sendFrame(state, StoreJson.stringify(x => x, frame));
+      } {
+      | _ => false
+      };
+      if (sent) {callback.onOpen()}
+      else {Option.iter(handler => handler("transport"), callback.onError)};
+    };
+
   let routeChannel = (state, callbacks, kind, json) => {
     let each = f => callbacks->Js.Array.forEach(~f=callback =>
       if (!callback.disposed^) {safely(() => f(callback))}
@@ -612,22 +644,29 @@ module Socket = {
     | "snapshot" =>
       /* Complete the select before any listener can reject or subscribe again. */
       each(callback => callback.selectPending = false);
-      let data = payload();
-      let revision = Events.revision(json);
-      each(callback =>
-        /* A store can reject a well-formed snapshot for a previous scope.
-           Only the consumer knows whether the baseline actually changed. */
-        if (Events.acceptsSnapshot(callback.events, revision)
-            && callback.onSnapshot(data) && !callback.disposed^) {
-          Events.confirmedSnapshot(callback.events, revision);
-          callback.onSnapshotConfirmed();
-        }
-      );
+      each(callback => {
+        /* Rotate credentials even if the accompanying view is stale.
+           Full session views carry their revision inside the payload. */
+        let accepted = switch (callback.session) {
+        | None => true
+        | Some(binding) => binding.onEnvelope(json)
+        };
+        if (accepted && !callback.disposed^) {
+          let data = payload();
+          let revision = Events.revision(Option.is_some(callback.session) ? data : json);
+          if (Events.acceptsSnapshot(callback.events, revision)
+              && callback.onSnapshot(data) && !callback.disposed^) {
+            Events.confirmedSnapshot(callback.events, revision);
+            callback.onSnapshotConfirmed();
+          };
+        };
+      });
     | "custom" =>
       let data = payload();
       let id = Events.identity(json);
       each(callback => Option.iter(handler =>
-        if (Events.accept(callback.events, id, ~revision=None) == Deliver) {handler(data)},
+        if (Option.fold(~none=true, ~some=binding => binding.ready(), callback.session)
+            && Events.accept(callback.events, id, ~revision=None) == Deliver) {handler(data)},
         callback.onCustom,
       ));
     | "media" =>
@@ -844,7 +883,7 @@ module Socket = {
                         if (cb.subscription == subscription) {cb.selectPending = sent}
                       );
                     });
-                  callbacks->Js.Array.forEach(~f=callback => if (!callback.disposed^ && isCurrentWebSocket(state, ws)) {safely(callback.onOpen)});
+                  callbacks->Js.Array.forEach(~f=callback => if (!callback.disposed^ && isCurrentWebSocket(state, ws)) {safely(() => selected(state, callback))});
                 };
               };
               if (isCurrentWebSocket(state, ws)) {state.onConnected()};
@@ -907,7 +946,7 @@ module Socket = {
     channel: string,
     channelId: string,
     callbackId: string,
-    sendWrite: (~actionId: string, ~sequence: option(int), ~action: StoreJson.json) => bool,
+    sendWrite: (~actionId: string, ~sequence: option(float), ~action: StoreJson.json) => bool,
     send: string => bool,
     dispose: unit => unit,
     disposedRef: ref(bool),
@@ -917,6 +956,7 @@ module Socket = {
   let subscribeChecked =
       (~subscription: string,
        ~onSnapshotConfirmed=() => (),
+       ~session=?,
        ~updatedAt: float,
        ~onOpen=() => (),
        ~onClose=() => (),
@@ -951,6 +991,7 @@ module Socket = {
       id: callbackId,
       closeNotified: false,
       selectPending: false,
+      session,
       recovery: Option.value(recovery, ~default=state.manual ? Manual : Automatic),
       onOpen,
       onClose,
@@ -975,6 +1016,12 @@ module Socket = {
       | Some(callbacks) => callbacks
       | None => [||]
       };
+    if ((Option.is_some(session) && (callbacks.recovery != Manual || channelId != subscription))
+        || existing->Js.Array.some(~f=cb =>
+          !cb.disposed^ && (Option.is_some(session) || Option.is_some(cb.session))
+        )) {
+      invalid_arg("A private session needs its own manual channel");
+    };
     if (state.shared && existing->Js.Array.some(~f=cb =>
       !cb.disposed^ && cb.recovery != callbacks.recovery
     )) {
@@ -1034,7 +1081,7 @@ module Socket = {
         switch (state.websocket) {
         | Some(ws) when ws->WebSocket.readyState == 1 =>
           callbacks.selectPending = shareSelect || sendFrame(state, selectFrameString(subscription, updatedAt));
-          onOpen();
+          selected(state, callbacks);
         | _ => ()
         };
       };
@@ -1061,7 +1108,7 @@ module Socket = {
     handle.sendWrite(~actionId, ~sequence=None, ~action);
 
   let sendCommand = (~handle: connection_handle, ~actionId, ~sequence, ~action) =>
-    handle.sendWrite(~actionId, ~sequence=Some(sequence), ~action);
+    handle.sendWrite(~actionId, ~sequence=Some(float_of_int(sequence)), ~action);
 
   let sendOwnedFrame = sendFrame;
   let sendFrame = (~handle: connection_handle, ~frame: string) =>

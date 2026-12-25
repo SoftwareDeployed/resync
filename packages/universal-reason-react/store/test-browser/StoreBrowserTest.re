@@ -294,6 +294,7 @@ module PolicyTest = {
     };
     test("owner", "Shared transport: real upgrades, recovery, wake, stalled handshake and release")
     |> then_(() => test("review", "Lease retirement, setManual, query isolation, late baselines and private endings"))
+    |> then_(() => test("sessions", "Private attach, credentials, safe positions, deadlines and terminal isolation"))
     |> then_(() => test("mixed", "Two mounted stores and queries: routing, replay, release orders and retirement"))
     |> then_(() => test("visibility", "A visible document checks elapsed heartbeat time"))
     |> catch(error => {cleanup(); BrowserTestUtils.rejectPromiseError(error)})

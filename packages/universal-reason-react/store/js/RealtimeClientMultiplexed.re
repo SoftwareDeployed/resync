@@ -67,6 +67,11 @@ module Multiplexed = {
       ~handle=subscription.socket, ~actionId, ~sequence, ~action,
     );
 
+  let sendPositionedCommand = (~subscription, ~actionId, ~sequence, ~action, t) =>
+    active(t, subscription) && subscription.socket.sendWrite(
+      ~actionId, ~sequence=Some(sequence), ~action,
+    );
+
   /* Legacy callers may queue a write before registering their one
      subscription. Never guess between multiple subscribers. */
   let sendLegacy = (~actionId, ~action, origin, t) => {
@@ -142,7 +147,7 @@ module Multiplexed = {
     };
 
   let subscribeChecked = (
-    ~channel, ~recovery=?, ~onRegistered=_ => (), ~updatedAt=0.0, ~onOpen=() => (), ~onClose=() => (),
+    ~channel, ~recovery=?, ~session=?, ~onRegistered=_ => (), ~updatedAt=0.0, ~onOpen=() => (), ~onClose=() => (),
     ~onCloseCode=?, ~onPatch, ~onSnapshot, ~onSnapshotConfirmed=?, ~onAck, ~onCustom=?, ~onMedia=?, ~onError=?, t,
   ) => {
     if (t.disposed) {invalid_arg("Cannot subscribe to a disposed connection")};
@@ -168,7 +173,7 @@ module Multiplexed = {
     try {
       let _ = Socket.subscribeChecked(
         ~subscription=channel, ~updatedAt, ~onOpen, ~onClose=close, ~onPatch,
-        ~recovery, ~onRegistered=register,
+        ~recovery, ~session?, ~onRegistered=register,
         ~onSnapshot, ~onSnapshotConfirmed?, ~onAck, ~onCustom?, ~onMedia?, ~onError?,
         ~eventUrl=t.owner.eventUrl, ~baseUrl=t.owner.baseUrl, ~owner=t.owner, (),
       );
@@ -213,6 +218,7 @@ module Multiplexed = {
     ~updatedAt as _: option(float)=?, ~onOpen as _: option((unit => unit))=?, ~onClose as _: option((unit => unit))=?,
     ~onCloseCode as _: option((int => unit))=?,
     ~onPatch as _: ((~payload: StoreJson.json, ~timestamp: float) => bool),
+    ~session as _: option(RealtimeClient.sessionBinding)=?,
     ~onSnapshot as _: (StoreJson.json => bool), ~onSnapshotConfirmed as _: option(unit => unit)=?,
     ~onAck as _: ((string, string, option(string)) => unit),
     ~onCustom as _: option((StoreJson.json => unit))=?, ~onMedia as _: option((StoreJson.json => unit))=?,
@@ -234,6 +240,7 @@ module Multiplexed = {
   let endSubscription = (~code as _: option(int)=?, _t: t, _handle: subscription_handle) => ();
   let sendAction = (~actionId as _, ~action as _, _t) => false;
   let sendMutation = (~subscription as _, ~actionId as _, ~action as _, _t) => false;
+  let sendPositionedCommand = (~subscription as _, ~actionId as _, ~sequence as _: float, ~action as _, _t) => false;
   let sendCommand = (~subscription as _, ~actionId as _, ~sequence as _, ~action as _, _t) => false;
   let sendFrame = (~frame as _, _t) => false;
   let dispose = _t => ();
