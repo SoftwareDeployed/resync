@@ -33,6 +33,32 @@ let receive = (runtime, id) => {
   (closed^, replies^);
 };
 
+let command = (id, sequence) => `Assoc([
+  ("type", `String("command")), ("channel", `String("private")),
+  ("sequence", sequence), ("actionId", id), ("action", `Null),
+]);
+
+let private_frames = () => {
+  module F = Realtime_frame;
+  let check = (label, b) => Alcotest.(check(bool, label, true, b));
+  let invalid = json => check("invalid", F.decode(json) == F.InvalidPrivate(Some("private")));
+  List.iter(sequence => invalid(command(`String(v7), sequence)),
+    [`Int(0), `Int(-1), `Float(1.), `Int(9007199254740992)]);
+  let attach = (payload, extra) =>
+    `Assoc([("type", `String("attach")), ("channel", `String("private")), ("payload", payload), ...extra]);
+  invalid(attach(`Null, [("unexpected", `Null)]));
+  invalid(attach(`Assoc([("a", `Null), ("a", `Null)]), []));
+  invalid(attach(`Float(infinity), []));
+  check("opaque", F.decode(attach(`Null, [])) == F.Attach("private", `Null));
+  check("valid", F.decode(command(`String(v7), `Int(1))) ==
+    F.Command({channel: "private", action_id: v7, sequence: 1, action: `Null}));
+  List.iter(((credential, expected)) => {
+    let frame = J.from_string(F.private_snapshot(~channel="private", ~last_processed=9, ~credential, `Null));
+    check("credential", F.field("credential", frame) == expected);
+    check("position", F.field("lastProcessed", frame) == Some(`Int(9)));
+  }, [(F.Keep, None), (Clear, Some(`Null)), (Replace(`String("new")), Some(`String("new")))]);
+};
+
 let reject = () => {
   let dbCalls = ref(0);
   let runtime = Fixture.make_runtime(
@@ -59,6 +85,8 @@ let reject = () => {
     `String("00000000-0000-0000-0000-000000000000"),
   ];
   List.iter(id => {
+    Alcotest.check(Alcotest.bool, "invalid command before dispatch", true,
+      Realtime_frame.decode(command(id, `Int(1))) == Realtime_frame.InvalidPrivate(Some("private")));
     let (closed, replies) = receive(runtime, id);
     Alcotest.check(Alcotest.bool, "invalid frame closes", true, closed);
     Alcotest.check(Alcotest.(list(string)), "no reflected key", [error], replies);
@@ -89,6 +117,7 @@ let accept = () => {
 let suite = (
   "actionId",
   [
+    Alcotest.test_case("private envelopes", `Quick, private_frames),
     Alcotest.test_case("reject malformed keys before handlers and storage", `Quick, reject),
     Alcotest.test_case("accept v4 and v7, normalizing only for execution", `Quick, accept),
   ],

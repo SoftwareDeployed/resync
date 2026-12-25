@@ -90,6 +90,6 @@ let handle = (
       ~channel=current, ~action_id="", ~status="error", ~error="Unknown message", (),
     ));
     unchanged();
-  | Ignore => unchanged()
+  | Attach(_) | Command(_) | InvalidPrivate(_) | Ignore => unchanged()
   };
 };

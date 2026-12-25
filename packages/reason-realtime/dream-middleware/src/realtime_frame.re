@@ -2,7 +2,12 @@
 module Json = Yojson.Basic;
 
 type mutation = {action_id: string, mutation_name: string, action: Json.t};
+type command = {channel: string, action_id: string, sequence: int, action: Json.t};
+type credential = Keep | Clear | Replace(Json.t);
 type t =
+  | Attach(string, Json.t)
+  | Command(command)
+  | InvalidPrivate(option(string))
   | Ping
   | Select(string)
   | Unsubscribe(string)
@@ -54,8 +59,45 @@ let decode_mutation = json => {
   };
 };
 
+/* Never let two decoders disagree about credentials or the request hashed
+   by the guard. Bound recursion independently of application validation. */
+let rec valid_json = (depth, json: Json.t) =>
+  depth <= 64 && switch (json) {
+  | `Assoc(fields) =>
+    let seen = Hashtbl.create(8);
+    List.for_all(((key, value)) =>
+      if (Hashtbl.mem(seen, key)) {false} else {
+        Hashtbl.add(seen, key, ());
+        valid_json(depth + 1, value);
+      }, fields);
+  | `List(items) => List.for_all(valid_json(depth + 1), items)
+  | `Float(n) => Float.is_finite(n)
+  | _ => true
+  };
+
+let decode_private = (kind, json) => {
+  let fields = switch (json) { | `Assoc(fields) => fields | _ => [] };
+  let channel = switch (List.filter(((key, _)) => key == "channel", fields)) {
+  | [(_, `String(name))] when name != "" => Some(name)
+  | _ => None
+  };
+  switch (channel) {
+  | Some(channel) when valid_json(0, json) =>
+    switch (kind, List.length(fields), field("payload", json), action_id(json),
+            field("sequence", json), field("action", json)) {
+    | ("attach", 3, Some(payload), _, _, _) => Attach(channel, payload)
+    | ("command", 5, _, Some(action_id), Some(`Int(sequence)), Some(action))
+        when sequence > 0 && sequence <= 9007199254740991 =>
+      Command({channel, action_id, sequence, action})
+    | _ => InvalidPrivate(Some(channel))
+    }
+  | _ => InvalidPrivate(channel)
+  };
+};
+
 let decode = json =>
   switch (text("type", json)) {
+  | Some(kind) when kind == "attach" || kind == "command" => decode_private(kind, json)
   | Some("ping") => Ping
   | Some("mutation") => decode_mutation(json)
   | Some("select") =>
@@ -147,6 +189,25 @@ let snapshot = (~snapshot_revision=?, ~channel, message) => {
     ...revision_fields(revision),
   ]);
 };
+
+let private_snapshot = (~channel, ~last_processed, ~credential, data) => {
+  if (last_processed < 0 || last_processed > 9007199254740991) {
+    invalid_arg("Invalid command position");
+  };
+  let change = switch (credential) {
+  | Keep => []
+  | Clear => [("credential", `Null)]
+  | Replace(value) => [("credential", value)]
+  };
+  encode([
+    ("type", `String("snapshot")), ("channel", `String(channel)),
+    ("lastProcessed", `Int(last_processed)), ("payload", data), ...change,
+  ]);
+};
+
+let terminal = (~channel, message) => encode([
+  ("type", `String("error")), ("channel", `String(channel)), ("message", `String(message)),
+]);
 
 let ack = (~channel, ~action_id, ~status, ~error=?, ()) => {
   let fields = [
