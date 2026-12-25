@@ -101,6 +101,17 @@ The target is **one committed effect per authenticated key within the ledger's r
 - [x] Retain deduplication state across transport reconnects for a live subscription, release it on disposal or identity change, and use an authoritative snapshot when a revision gap cannot be repaired. Document the limits for unversioned sources. Deploy compatible readers before requiring IDs from producers.
 - [x] Test duplicate events within and across batches, two different events from one action, identical payloads with distinct IDs, two listeners on one channel, reconnect, disposal, scope replacement and legacy frames. Run schema codegen, store, query and video-chat regressions.
 
+## Review follow-up — before G
+
+CodeRabbit reviewed each PR from #13 to #31 against its own base. The answers land once, on top of [#31](https://github.com/SoftwareDeployed/resync/pull/31), so no reviewed branch is rewritten. Each commit names the PR it answers and can be cherry-picked into that PR if it has to merge alone. Verify a finding against the stack tip before changing code; a declined finding gets its reason on the review thread.
+
+### RF — `resync/review-followup` → [#31](https://github.com/SoftwareDeployed/resync/pull/31)
+
+- [ ] Router and demos: non-root storefront routing and the video-chat room fallback (#13); the poker transport deadline, journal waits and on-time pings (#17); focus after the overlay unmounts (#18); attach credentials in frame-preview logs (#19).
+- [ ] Store client: page-hide listeners (#16); batch routing after close and disposed callbacks in acknowledgement fan-out (#20); side-effect ownership after a command settles (#22); canonical channel form and pruned versus never-persisted actions (#28); recovery order before command-ready observers (#31).
+- [ ] Dream middleware: legacy text-ledger receipts and the rejection acknowledgement before close (#25); cancellation of the original caller (#27); the channel on malformed-action rejections (#28); bounded legacy replay and a restored cursor after a replayed acknowledgement (#29).
+- [ ] Rerun the framework, poker, PostgreSQL and Chromium checks on the combined branch.
+
 ## Poker integration
 
 ### G — Bind Dream subscriptions to participants · after R3
