@@ -761,6 +761,12 @@ module Synced = {
     | OfflineFirst
     | PrivateOnline({onConfirmed: 'state => unit, onDisconnect: int => unit});
 
+  type session = {
+    attach: unit => StoreJson.json,
+    onCredential: option(StoreJson.json) => unit,
+    onEnded: string => unit,
+  };
+
   module type PolicySchema = {
     include Schema;
     let policy: policy(state);
@@ -770,6 +776,7 @@ module Synced = {
   module MakeConfigured = (Schema: {
     include PolicySchema;
     let owner: option(Owner.t);
+    let session: option(session);
   }) => {
     let () = Option.iter(owner => {
       if (Option.is_some(Schema.onMultiplexedHandle)) {
@@ -927,7 +934,22 @@ module Synced = {
 
     /* Command IDs live only until a reply or disconnect. In particular,
        do not put the action (which may contain a credential) in a ledger. */
-    let commandSequence = ref(0);
+    let hasSession = Option.is_some(Schema.session);
+    let () = if (hasSession && !privateOnline) {
+      invalid_arg("A session requires PrivateOnline");
+    };
+    let mounted = ref(false);
+    let ended = ref(false);
+    let endReason = ref("transport");
+    let attachTimer = ref(None);
+    let clearAttachTimer = () => {
+      Option.iter(clearTimeout, attachTimer^);
+      attachTimer := None;
+    };
+    let disposed = ref(false);
+
+    /* JS integers wrap at 32 bits. Keep wire positions as safe doubles. */
+    let commandSequence = ref(0.);
     let commandReady = ref(false);
     let commands: Hashtbl.t(string, action) = Hashtbl.create(4);
 
@@ -944,18 +966,69 @@ module Synced = {
 
     let stopCommands = () => {
       commandReady := false;
-      commandSequence := 0;
+      commandSequence := 0.;
       Hashtbl.iter((id, _) =>
         settleCommand(id, Error("Session ended; command outcome unknown"))->ignore,
         Hashtbl.copy(commands),
       );
     };
 
-    let endCommandSubscription = (handle, subscription) =>
-      switch (Schema.owner) {
-      | Some(_) => Mux.endSubscription(handle, subscription)
-      | None => Mux.disconnect(handle)
+    /* Settlement synchronously notifies status observers. Claim the reason
+       first so a nested dispose cannot replace it or settle a command twice. */
+    let endCommands = reason =>
+      switch (Schema.session) {
+      | None => stopCommands()
+      | Some(_) when ended^ => ()
+      | Some(session) =>
+        ended := true;
+        clearAttachTimer();
+        stopCommands();
+        if (reason == "revoked" || reason == "left") {
+          try {session.onCredential(None)} { | _ => () };
+        };
+        try {session.onEnded(reason)} { | _ => () };
       };
+
+    let endCommandSubscription = (~reason="transport", handle, subscription) => {
+      endReason := reason;
+      if (hasSession || Option.is_some(Schema.owner)) {
+        Mux.endSubscription(handle, subscription);
+      } else {
+        Mux.disconnect(handle);
+      };
+    };
+
+    let terminate = reason =>
+      Option.iter(((mux, origin)) => endCommandSubscription(~reason, mux, origin),
+        Controller.getConnectionHandle());
+
+    let binding = Option.map((session: session): RealtimeClient.sessionBinding => {
+      attach: () => {
+        attachTimer := Some(setTimeout(() => terminate("timeout"), 15000));
+        session.attach();
+      },
+      ready: () => commandReady^,
+      onEnvelope: json => {
+        let position = Option.bind(StoreJson.field(json, "lastProcessed"),
+          StoreJson.tryDecode(Melange_json.Primitives.float_of_json));
+        switch (position) {
+        | Some(n) when n >= 0. && n <= 9007199254740991. && Float.floor(n) == n =>
+          commandSequence := max(commandSequence^, n);
+          try {
+            Option.iter(value => session.onCredential(
+              switch (Melange_json.classify(value)) {
+              | `Null => None
+              | _ => Some(value)
+              }
+            ), StoreJson.field(json, "credential"));
+            !ended^;
+          } {
+          | _ => terminate("transport"); false
+          };
+        | _ => terminate("transport"); false
+        };
+      },
+    }, Schema.session);
 
     let sendCommand = (id, action) =>
       switch (Controller.getConnectionHandle()) {
@@ -964,9 +1037,9 @@ module Synced = {
            alive to receive the pending recovery snapshot. */
         Error("Waiting for an authoritative snapshot")
       | Some((handle, subscription)) when commandReady^ =>
-        let sequence = commandSequence^ + 1;
+        let sequence = commandSequence^ +. 1.;
         let sent = try {
-          Mux.sendCommand(
+          sequence <= 9007199254740991. && Mux.sendPositionedCommand(
             ~subscription, ~actionId=id, ~sequence, ~action=Schema.action_to_json(action), handle,
           );
         } {
@@ -976,13 +1049,13 @@ module Synced = {
           commandSequence := sequence;
           Hashtbl.replace(commands, id, action);
           Controller.scheduleAckTimeout(id, () =>
-            if (Hashtbl.mem(commands, id)) {endCommandSubscription(handle, subscription)}
+            if (Hashtbl.mem(commands, id)) {endCommandSubscription(~reason="timeout", handle, subscription)}
           );
           StoreRuntimeLifecycle.markActionPending(lifecycle, id);
           Ok(id);
         } else {
           endCommandSubscription(handle, subscription);
-          Error("Command was not sent");
+          Error(hasSession ? "Session ended; command outcome unknown" : "Command was not sent");
         };
       | _ => Error("No confirmed session")
       };
@@ -1529,7 +1602,7 @@ module Synced = {
            snapshot transport frames are intentionally not part of the public
            event surface. */
         /* The selected handle, never a snapshot field, owns the target. */
-        if (privateOnline) {commandReady := true};
+        if (privateOnline) {clearAttachTimer(); commandReady := true};
         applyConfirmed(snapshotState);
         true;
       };
@@ -1603,6 +1676,15 @@ module Synced = {
             clearPendingScopeReady(scopeGeneration);
             resolveUnit(());
           };
+          /* Only session bindings survive a throwing hot-open callback.
+             Otherwise registration fails and must reject boot. */
+          let completeOpen = notify =>
+            if (hasSession) {
+              Fun.protect(~finally=resolveScopeReady, notify);
+            } else {
+              notify();
+              resolveScopeReady();
+            };
           pendingScopeReadyRef := Some((scopeGeneration, resolveScopeReady));
           let multiplexed = switch (Schema.owner) {
           | Some(owner) => Owner.borrow(owner)
@@ -1613,6 +1695,7 @@ module Synced = {
           };
           let _ =
             Mux.subscribeChecked(
+              ~session=?binding,
               ~recovery=privateOnline ? RealtimeClient.Manual : RealtimeClient.Automatic,
               ~onRegistered=origin =>
                 switch (Schema.owner) {
@@ -1620,8 +1703,8 @@ module Synced = {
                 | None => Controller.setConnectionHandle(Some((multiplexed, origin)))
                 },
               ~channel=Schema.encodeSubscription(subscription),
-              ~updatedAt=Schema.timestampOfState(state),
-              ~onOpen=() => {
+              ~updatedAt=hasSession ? 0. : Schema.timestampOfState(state),
+              ~onOpen=() => completeOpen(() => {
                 if (isCurrentScopeGeneration(scopeGeneration)) {
                   StoreRuntimeLifecycle.markConnectionOpen(lifecycle);
                   let lifecycleEvent =
@@ -1640,26 +1723,27 @@ module Synced = {
                   };
                   if (!privateOnline) {resumePendingActions(scopeGeneration)};
                 };
-                resolveScopeReady();
-              },
+              }),
               ~onCloseCode=code =>
                 if (isCurrentScopeGeneration(scopeGeneration)) {
                   if (privateOnline) {
-                    stopCommands();
+                    endCommands(endReason^);
                     resolveScopeReady();
                   } else {
                     /* Reconnect, not the old socket's timers, resumes these. */
                     Hashtbl.iter((id, _) => Controller.clearAckTimeout(id), pendingActions);
                   };
-                  StoreRuntimeLifecycle.markConnectionWaiting(lifecycle);
-                  emitEvent(StoreEvents.Close);
-                  switch (Schema.policy) {
-                  | OfflineFirst => ()
-                  | PrivateOnline({onDisconnect, _}) => onDisconnect(code)
+                  if (isCurrentScopeGeneration(scopeGeneration)) {
+                    StoreRuntimeLifecycle.markConnectionWaiting(lifecycle);
+                    emitEvent(StoreEvents.Close);
+                    switch (Schema.policy) {
+                    | OfflineFirst => ()
+                    | PrivateOnline({onDisconnect, _}) => onDisconnect(code)
+                    };
                   };
                 },
               ~onPatch=(~payload, ~timestamp) =>
-                isCurrentScopeGeneration(scopeGeneration) && (!privateOnline || commandReady^)
+                isCurrentScopeGeneration(scopeGeneration) && !hasSession && (!privateOnline || commandReady^)
                 && handlePatch(~payload, ~timestamp),
               ~onSnapshot=snapshotJson =>
                 isCurrentScopeGeneration(scopeGeneration) && handleSnapshot(snapshotJson),
@@ -1678,16 +1762,17 @@ module Synced = {
                   handleCustom(payload);
                 },
               ~onMedia=payload =>
-                if (isCurrentScopeGeneration(scopeGeneration)) {
+                if (!hasSession && isCurrentScopeGeneration(scopeGeneration)) {
                   handleMedia(payload);
                 },
               ~onError=message =>
                 if (isCurrentScopeGeneration(scopeGeneration)) {
-                  if (privateOnline && Option.is_some(Schema.owner)) {
-                    Option.iter(((mux, origin)) => Mux.endSubscription(mux, origin),
-                      Controller.getConnectionHandle());
+                  if (hasSession) {
+                    terminate(message);
+                  } else {
+                    if (privateOnline && Option.is_some(Schema.owner)) {terminate(message)};
+                    handleConnectionError(message);
                   };
-                  handleConnectionError(message);
                 },
               multiplexed,
             );
@@ -1756,12 +1841,13 @@ module Synced = {
       boot;
     };
 
-    let dispose = () => {
+    let dispose = () => if (!hasSession || !disposed^) {
+      disposed := true;
       unwatch^();
       unwatch := () => ();
       nextScopeGeneration()->ignore;
       Controller.disposeConnectionHandle();
-      stopCommands();
+      endCommands("disposed");
       Hashtbl.iter((id, _) => {
         Controller.clearAckTimeout(id);
         finishMutation(id, Error("Store disposed; mutation outcome unknown"));
@@ -1781,6 +1867,10 @@ module Synced = {
     let hydrateStore = () => {
       switch%platform () {
       | Melange =>
+        if (hasSession && (mounted^ || ended^)) {
+          invalid_arg("A session store can only be mounted once");
+        };
+        mounted := true;
         if (!privateOnline && Option.is_some(Schema.queries)) {
           let cache = UseQuery.getQueryCache();
           QueryCache.checkOwner(~owner=Schema.owner, cache);
@@ -1963,7 +2053,9 @@ module Synced = {
     type status = StoreRuntimeTypes.status;
     type status_listener_id = StoreEvents.listener_id;
     let subscribeStatus = callback =>
-      StoreRuntimeLifecycle.subscribeStatus(lifecycle, callback);
+      StoreRuntimeLifecycle.subscribeStatus(lifecycle,
+        hasSession ? (status => try {callback(status)} { | _ => () }) : callback,
+      );
     let unsubscribeStatus = id =>
       StoreRuntimeLifecycle.unsubscribeStatus(lifecycle, id);
   };
@@ -1972,6 +2064,7 @@ module Synced = {
     include MakeConfigured({
       include Input;
       let owner = None;
+      let session = None;
     });
   };
 

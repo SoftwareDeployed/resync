@@ -484,6 +484,56 @@ and `~onCloseCode` for the subscription's own reason. Use
   methods are available on the returned synced module, not the narrower
   `Runtime.Exports` interface.
 
+#### Attaching a private binding
+
+If the server requires admission, pass `~session` to **buildSynced**, not
+`withSync`. It requires the `PrivateOnline` policy above. Omitting it keeps
+the original select-only protocol.
+
+```reason
+/* StoreBuilder.session = StoreOffline.Synced.session */
+type session = {
+  attach: unit => StoreJson.json,
+  onCredential: option(StoreJson.json) => unit,
+  onEnded: string => unit,
+};
+
+let session: StoreBuilder.session = {
+  attach: () => makeAdmissionPayload(),
+  onCredential: updateTabCredential,
+  onEnded: showEndReason,
+};
+/* privateInput is the withSync pipeline with ~policy=PrivateOnline(...).
+   Its transport selects a fresh channel for this attempt. */
+module Seat = (val StoreBuilder.buildSynced(~owner, ~session, privateInput));
+let view = Seat.hydrateStore();
+```
+
+- Generate a new channel (`namespace.` plus a lowercase UUID without hyphens)
+  and build a **new module** for every attempt. Mount once; call
+  `Seat.dispose()` on teardown. The owner is optional and can outlive the binding.
+- The client sends `select` then one `attach` with the opaque payload. No
+  queue, retry or automatic reattachment. The first accepted full snapshot
+  enables commands and custom events. A gap requests another select only.
+- Every snapshot needs a nonnegative safe integer `lastProcessed` on its
+  envelope. The next command uses one more than the highest sent or reported
+  position, including business rejections. A missing or invalid position
+  terminates the binding as a transport failure.
+- Only `payload` is decoded into state. If present, `payload.revision` must
+  not go backwards; equal revisions can update the view. Before testing the
+  view, the client calls `onCredential` for an envelope credential: `Some(json)`
+  replaces, `None` (JSON null) clears, absence does nothing. This also applies
+  to a stale snapshot immediately before `replaced`. Keep credentials local
+  to the tab and out of store actions, state, URLs and logs.
+- `onEnded` runs once with the scoped server error, `"transport"` on loss,
+  `"timeout"` for a missing ack or no accepted view within 15 seconds of
+  attach (even with pongs), or `"disposed"` on explicit disposal. `revoked`
+  and `left` clear the credential before notification. Outstanding commands
+  reject as unknown. Disposing during settlement cannot replace the original
+  reason. A server terminal releases the binding locally without a reply;
+  local disposal and deadlines send an unsubscribe. Sibling subscriptions
+  are unaffected by a logical end.
+
 ### `StoreBuilder.buildCrud`
 
 For stores using standard CRUD patches, use `buildCrud` which pre-wires the patch decoding:
