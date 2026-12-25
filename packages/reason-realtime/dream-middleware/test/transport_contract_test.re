@@ -175,7 +175,7 @@ let concurrent = () => {
   Alcotest.(check(int, "one execution", 1, calls^));
 };
 
-let concurrent_commit = () => {
+let concurrent_commit = cancel_original => {
   let calls = ref(0);
   let effects = ref(0);
   let order = ref([]);
@@ -199,11 +199,16 @@ let concurrent_commit = () => {
     let retry = edge(runtime, request);
     let abandoned = socket(runtime, request, ());
     Lwt.cancel(abandoned);
+    if (cancel_original) {Lwt.cancel(first)};
+    Alcotest.(check(bool, "commit gate survives cancellation", true, Lwt.is_sleeping(gate)));
     Alcotest.(check(bool, "original is still running", true, Lwt.is_sleeping(first)));
     Alcotest.(check(bool, "edge awaits original", true, Lwt.is_sleeping(retry)));
     Lwt.wakeup_later(release, ());
-    let* (_, replies) = first;
-    Alcotest.(check(list(string), "original ack", [ack], replies));
+    let* () = cancel_original ? Lwt.return_unit : {
+      let* (_, replies) = first;
+      Alcotest.(check(list(string), "original ack", [ack], replies));
+      Lwt.return_unit;
+    };
     let* response = retry;
     let* () = check_edge(response, ack, ~snapshot=true);
     let* (_, replay) = socket(runtime, request, ());
@@ -212,7 +217,9 @@ let concurrent_commit = () => {
   });
   Alcotest.(check(int, "one execution", 1, calls^));
   Alcotest.(check(int, "only the original gets the effect", 1, effects^));
-  Alcotest.(check(list(string), "original acknowledgement before effect", ["ack", "effect"], List.rev(order^)));
+  if (!cancel_original) {
+    Alcotest.(check(list(string), "original acknowledgement before effect", ["ack", "effect"], List.rev(order^)));
+  };
 };
 
 let runtime_receipts = () => {
@@ -313,7 +320,8 @@ let suite = (
     Alcotest.test_case("route mutation replies to a selected channel", `Quick, mutation_routing),
     Alcotest.test_case("both transports validate before execution", `Quick, validation),
     Alcotest.test_case("concurrent edge and socket rejection replay", `Quick, concurrent),
-    Alcotest.test_case("concurrent retries do not repeat commit effects", `Quick, concurrent_commit),
+    Alcotest.test_case("concurrent retries do not repeat commit effects", `Quick, () => concurrent_commit(false)),
+    Alcotest.test_case("cancelling the original preserves commit", `Quick, () => concurrent_commit(true)),
     Alcotest.test_case("runtime-local retries and exception replay", `Quick, runtime_receipts),
     Alcotest.test_case("NoAck, retry and one post-ack effect", `Quick, no_ack),
     Alcotest.test_case("first and last listener transitions", `Quick, membership),
