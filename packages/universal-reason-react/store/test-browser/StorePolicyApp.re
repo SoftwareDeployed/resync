@@ -420,6 +420,14 @@ module Mixed = {
     check(sent.frames == after.frames, "frame after server terminal");
 
     let hooks = StoreBuilder.Sync.hooks(~onOpen=(~dispatch as _) => failwith("open hook"), ());
+    module Plain = (val make(~owner=shared, ~name="plain", ~channel="plain", ~hooks, ()));
+    let _ = Plain.hydrateStore();
+    let* failedBoot = expectRejection(Plain.whenReady());
+    let* _ = wait("throwing non-session hot open released subscription", s =>
+      frames(s, id, "unsubscribe")->Js.Array.some(~f=f => field(f.frame, "channel") == Some("plain")));
+    check(failedBoot && !Plain.status().ready, "throwing non-session hot open reported ready");
+    Plain.dispose();
+
     module Hot = (val binding(~hooks, "hot"));
     let hot = Hot.hydrateStore();
     let* () = Hot.whenReady();

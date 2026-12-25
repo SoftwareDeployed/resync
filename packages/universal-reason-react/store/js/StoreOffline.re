@@ -1676,6 +1676,15 @@ module Synced = {
             clearPendingScopeReady(scopeGeneration);
             resolveUnit(());
           };
+          /* Only session bindings survive a throwing hot-open callback.
+             Otherwise registration fails and must reject boot. */
+          let completeOpen = notify =>
+            if (hasSession) {
+              Fun.protect(~finally=resolveScopeReady, notify);
+            } else {
+              notify();
+              resolveScopeReady();
+            };
           pendingScopeReadyRef := Some((scopeGeneration, resolveScopeReady));
           let multiplexed = switch (Schema.owner) {
           | Some(owner) => Owner.borrow(owner)
@@ -1695,9 +1704,7 @@ module Synced = {
                 },
               ~channel=Schema.encodeSubscription(subscription),
               ~updatedAt=hasSession ? 0. : Schema.timestampOfState(state),
-              /* Open callbacks can throw after admission. Boot must still
-                 settle for a live subscription. */
-              ~onOpen=() => Fun.protect(~finally=resolveScopeReady, () => {
+              ~onOpen=() => completeOpen(() => {
                 if (isCurrentScopeGeneration(scopeGeneration)) {
                   StoreRuntimeLifecycle.markConnectionOpen(lifecycle);
                   let lifecycleEvent =
