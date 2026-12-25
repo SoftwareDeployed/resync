@@ -392,5 +392,8 @@ let () =
       if Array.length Sys.argv = 2 && Sys.argv.(1) = "retry" then CommandCases.retry store
       else let* () = BridgeBytes.run store in
       let* () = CommandCases.run ~store () in
+      let* () = RealtimeCases.persisted store in
+      let* () = RealtimeCases.failed_commit store ~lost:false in
+      let* () = RealtimeCases.failed_commit store ~lost:true in
       Lwt.join [CommandCases.lobby_grace store; idle_close store; heartbeat_restore store; heartbeat_fold store; private_game store; reopen_lobby store;
                 solo store "local"; solo store "jev"; solo store "fallback"]))
