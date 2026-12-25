@@ -1305,9 +1305,16 @@ module Synced = {
           actions.set(nextState);
           let _ =
             tryLedgerWrite(() => cachePutAction(ledgerRecord))
-            |> Js.Promise.then_(() => sendQueuedRecord(ledgerRecord))
+            /* A new mount may already have a source for this same scope.
+               Only its own ledger scan may resume a detached dispatch. */
+            |> Js.Promise.then_(() =>
+                 Hashtbl.mem(pendingActions, actionId)
+                   ? sendQueuedRecord(ledgerRecord) : Js.Promise.resolve()
+               )
             |> Js.Promise.then_(() => {
-                 broadcastOptimisticAction(ledgerRecord);
+                 if (Hashtbl.mem(pendingActions, actionId)) {
+                   broadcastOptimisticAction(ledgerRecord);
+                 };
                  Js.Promise.resolve();
                });
           Ok(actionId);
@@ -1395,8 +1402,7 @@ module Synced = {
       | Some(outcome) when privateOnline =>
         if (shouldApplySideEffects()) {
           switch (settleCommand(actionId, outcome)) {
-          | None => ()
-          | Some(action) =>
+          | Some(action) when shouldApplySideEffects() =>
             switch (outcome) {
             | Ok(()) =>
               emitEvent(StoreEvents.ActionAcked({actionId, action: Some(action)}));
@@ -1405,6 +1411,7 @@ module Synced = {
               emitEvent(StoreEvents.ActionFailed({actionId, action: Some(action), message}));
               Schema.onActionError(message);
             };
+          | _ => ()
           };
         }
       | Some(outcome) =>

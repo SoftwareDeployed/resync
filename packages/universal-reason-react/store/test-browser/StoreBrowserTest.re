@@ -1265,6 +1265,52 @@ let testPrivateOnline = () => {
      );
 };
 
+let testSettlementDisposal = () => {
+  module P = PrivateProbe;
+  let id = UUID.make();
+  let generation = P.scopeGenerationRef^;
+  let events = ref(0);
+  let listener = P.Events.listen(_ => incr(events));
+  Hashtbl.replace(P.commands, id, "bet");
+  StoreRuntimeLifecycle.markActionPending(P.lifecycle, id);
+  let current = () => P.isCurrentScopeGeneration(generation);
+  let status = StoreRuntimeLifecycle.subscribeStatus(P.lifecycle, _ =>
+    if (current()) {P.dispose()}
+  );
+  P.handleAck(~shouldApplySideEffects=current, id, "ok", None);
+  StoreRuntimeLifecycle.unsubscribeStatus(P.lifecycle, status);
+  P.Events.unlisten(listener);
+  BrowserTestUtils.assertTrue(
+    ~label="Disposal from a settlement listener suppresses stale command events",
+    !current() && events^ == 0 && Hashtbl.length(P.commands) == 0,
+    ~details="A command effect escaped its session",
+  );
+};
+
+let testLateLedgerWrite = () => {
+  module P = StoreOffline.Synced.Make({
+    include ProbeSchema;
+    let cache = `None;
+  });
+  let mount = () => P.sourceRef := Some({
+    get: () => "initial", set: _ => (), update: _ => (), revision: () => 0,
+  });
+  mount();
+  let pending = P.dispatchForMutation("change");
+  P.dispose();
+  mount();
+  pending |> then_(() => resolve(false)) |> catch(_ => resolve(true))
+  |> then_(rejected => {
+       let empty = Hashtbl.length(P.pendingActions) == 0;
+       P.dispose();
+       BrowserTestUtils.assertTrue(
+         ~label="A late ledger write cannot recreate a pending action after remount",
+         rejected && empty,
+         ~details="The previous mount restored a detached mutation",
+       );
+     });
+};
+
 let testAckSettlement = () => {
   let state = ref("initial");
   AckProbe.sourceRef := Some({
@@ -1497,6 +1543,7 @@ let run = () => {
   |> then_(_ => testWhenIdleWaitsForPendingActionSettlement())
   |> then_(_ => testPersistenceOpsRunInOrder())
   |> then_(_ => testPersistenceFailure())
+  |> then_(_ => testLateLedgerWrite())
   |> then_(_ => testAckSettlement())
   |> then_(_ => testActionIds())
   |> then_(_ => testReopenedBatch())
@@ -1505,6 +1552,7 @@ let run = () => {
   |> then_(_ => RealtimeEventTest.revisions(testWire))
   |> then_(_ => RealtimeEventTest.eviction())
   |> then_(_ => testPrivateOnline())
+  |> then_(_ => testSettlementDisposal())
   |> then_(_ => testBootFailure())
   |> then_(_ => testPrunableAckedActionIdsHandleMalformedUuid())
   |> then_(_ => testPrunableAckedActionIdsHandleCurrentUuidTimestamp())
