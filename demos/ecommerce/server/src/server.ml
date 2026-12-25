@@ -188,13 +188,16 @@ let () =
           RealtimeSchema.Mutations.UpdateQuantity.exec db (item_id, quantity)) in
         Dream.respond ~status:`OK "updated")]
   in
+  let page = UniversalRouterDream.handler ~app:EntryServer.app in
   builder
   |> Server_builder.with_packed_adapter adapter
   |> Server_builder.with_routes (Cloudflare_compat.addFrameRoute
        ~enabled:(Cloudflare_compat.parse (Sys.getenv_opt "RESYNC_CLOUDFLARE"))
        ~token:(Sys.getenv_opt "RESYNC_EDGE_TOKEN") realtime tests)
   |> Server_builder.with_providers ~router:Routes.router
-       ~page:(UniversalRouterDream.handler ~app:EntryServer.app)
+       ~page
        (Server_builder.health_binding :: Server_builder.realtime_binding realtime ::
         (Server_builder.asset_bindings ~doc_root @ RoutesRegistry.bindings ~checkout:checkout_handler ()))
+  (* Premise roots are resolved from the database, not the manifest. *)
+  |> Server_builder.with_routes [Dream.get "/**" page]
   |> Server_builder.run

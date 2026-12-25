@@ -45,6 +45,8 @@ let create = (
   ~action_store: (module Action_store.S),
   ~scoped_action_store: (module Action_store.Scoped),
   ~authorize_action: option(authorize_action),
+  ~memory_receipt_capacity,
+  ~memory_receipt_ttl,
   ~use_db,
   ~handle_mutation: option(handle_mutation),
   ~handle_mutation_without_db: option(handle_mutation_without_db),
@@ -52,7 +54,9 @@ let create = (
   ~validate_mutation,
 ): t => {
   module Scoped = (val scoped_action_store: Action_store.Scoped);
-  let receipts = In_memory_action_store.create();
+  let receipts = In_memory_action_store.create(
+    ~capacity=?memory_receipt_capacity, ~ttl=?memory_receipt_ttl, (),
+  );
 
   (request, ~channel, {Realtime_frame.action_id, mutation_name, action}) => {
     let action_id = String.lowercase_ascii(action_id);

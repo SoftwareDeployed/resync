@@ -212,6 +212,7 @@ let resume_commands = db => {
     Lwt.return(NoAck);
   });
   expect("aborted command", NoAck, lost);
+  let* overlapping = load();
   let* recovered = load();
   check("rollback did not advance position", G.last_processed(recovered) == 2);
   let* accepted = command(db, recovered, 15, 3, () => {
@@ -221,6 +222,13 @@ let resume_commands = db => {
   expect("next command after recovery", ok, accepted);
   let* final_cursor = load();
   check("success advanced position", G.last_processed(final_cursor) == 3);
+  let* rejected = command(db, final_cursor, 16, 4, () => Lwt.return(Action_claim.conflict));
+  expect("business error can match conflict text", Action_claim.conflict, rejected);
+  let* replay = command(db, overlapping, 15, 3, forbidden);
+  expect("matching earlier success", ok, replay);
+  check("catch up to durable position beyond replay", G.last_processed(overlapping) == 4);
+  let* continued = command(db, overlapping, 17, 5, () => Lwt.return(ok));
+  expect("continue after overlapping restore", ok, continued);
   total(db, 15, 1);
 };
 
@@ -240,6 +248,19 @@ let restart = db => {
 
 /* Rollback must restore compatibility with custom stores using Action_store.S.
    Failure reports from an earlier attempt cannot change either terminal state. */
+let spellings = db => {
+  let test = (n, outcome) => {
+    let action_id = id(n);
+    let mutation_name = "save";
+    let* replay = Sql_action_store.with_guard(db, ~mutation_name, ~action_id, forbidden);
+    expect("replay pre-upgrade UUID", outcome, replay);
+    Lwt.bind(Sql_action_store.record_failed(db, ~mutation_name, ~action_id, ~msg="late"),
+             Caqti_lwt.or_fail);
+  };
+  let* () = test(1, ok);
+  test(2, Ack(Error("prior rejection")));
+};
+
 let legacy = db => {
   let test = (n, outcome) => {
     let action_id = id(n);
@@ -263,6 +284,7 @@ let () = {
     switch (phase) {
     | "exercise" => connect(a => connect(b => exercise_sql(a, b)))
     | "restart" => connect(restart)
+    | "spellings" => connect(spellings)
     | "legacy" => connect(legacy)
     | _ => failwith("expected exercise, restart or legacy")
     }

@@ -76,6 +76,26 @@ REVOKE ALL ON FUNCTION public.expire_test_receipt() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.expire_test_receipt() TO resync_test;
 SQL
 
+# Replay pre-upgrade receipts as the DML-only role, without scoped migration.
+for layout in uuid text; do
+  for table in _resync_actions _resync_actions_save; do
+    db -v ledger="$table" -v id_type="$layout" <<'SQL'
+CREATE TABLE :ledger (
+  action_id :id_type PRIMARY KEY, mutation_name text NOT NULL DEFAULT 'save',
+  status text NOT NULL DEFAULT 'ok', processed_at timestamptz NOT NULL DEFAULT NOW(),
+  error_message text
+);
+INSERT INTO :ledger (action_id, status, error_message) VALUES
+  ('019EBB8D-9185-74D6-A7B7-000000000001', 'ok', NULL),
+  ('019EBb8d-9185-74D6-a7B7-000000000002', 'failed', 'prior rejection');
+GRANT SELECT, INSERT, UPDATE ON :ledger TO resync_test;
+SQL
+    "$exe" spellings
+    expect "SELECT count(*) FROM $table" 2
+    db -c "DROP TABLE $table"
+  done
+done
+
 for layout in uuid text per_mutation; do
   echo "Testing $layout migration"
   if [[ $layout == per_mutation ]]; then

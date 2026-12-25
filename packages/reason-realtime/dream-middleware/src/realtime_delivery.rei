@@ -12,5 +12,6 @@ let create: (
 ) => t;
 
 let enqueue: (t, string) => Lwt.t(unit);
+let finish: t => Lwt.t(unit);
 let close: t => unit;
 let is_closed: t => bool;

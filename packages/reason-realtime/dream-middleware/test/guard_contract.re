@@ -86,8 +86,15 @@ let exercise = (~first: G.run, ~second: G.run, ~effect, ~expire, ~blocked) => {
   check("key conflict did not advance cursor", G.last_processed(cursor) == 0);
   let* gap = command(7, 2, forbidden);
   expect("gap", Action_claim.unavailable, gap);
+  let other = G.cursor(~scope=alice, ~last_processed=0);
+  let retry = (n, pos) =>
+    G.command(other, ~authorize=() => Lwt.return(Ok(alice)), ~action_id=id(n),
+      ~action=payload, ~sequence=pos, first, forbidden);
   let* accepted = command(7, 1, () => perform(7, ok));
   expect("command", ok, accepted);
+  let* matched = retry(7, 1);
+  expect("overlapping cursor replays success", ok, matched);
+  check("matching replay restores position", G.last_processed(other) == 1);
   let* replay = command(7, 1, forbidden);
   expect("ordered replay", ok, replay);
   let* reused = command(7, 2, forbidden);
@@ -99,6 +106,9 @@ let exercise = (~first: G.run, ~second: G.run, ~effect, ~expire, ~blocked) => {
   expect("new UUID cannot bypass cursor", Action_claim.unavailable, replaced);
   let* next = command(8, 2, () => perform(8, reject));
   expect("business rejection still consumes position", reject, next);
+  let* matched = retry(8, 2);
+  expect("restored cursor continues to next rejection", reject, matched);
+  check("rejection restores position", G.last_processed(other) == 2);
   check("cursor independent of receipts", G.last_processed(cursor) == 2);
   let* reused = write(first, 7, () => perform(7, ok));
   expect("unsequenced key reusable beyond retention", ok, reused);

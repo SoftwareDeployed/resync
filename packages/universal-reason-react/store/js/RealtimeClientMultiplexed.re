@@ -116,14 +116,14 @@ module Multiplexed = {
 
   let subscribeChecked = (
     ~channel, ~updatedAt=0.0, ~onOpen=() => (), ~onClose=() => (),
-    ~onPatch, ~onSnapshot, ~onAck, ~onCustom=?, ~onMedia=?, ~onError=?, t,
+    ~onPatch, ~onSnapshot, ~onSnapshotConfirmed=?, ~onAck, ~onCustom=?, ~onMedia=?, ~onError=?, t,
   ) => {
     if (t.disposed) {invalid_arg("Cannot subscribe to a disposed connection")};
     let id = t.nextId;
     t.nextId = id + 1;
     let handle = Socket.subscribeChecked(
       ~subscription=channel, ~updatedAt, ~onOpen, ~onClose, ~onPatch,
-      ~onSnapshot, ~onAck, ~onCustom?, ~onMedia?, ~onError?,
+      ~onSnapshot, ~onSnapshotConfirmed?, ~onAck, ~onCustom?, ~onMedia?, ~onError?,
       ~eventUrl=t.owner.eventUrl, ~baseUrl=t.owner.baseUrl, ~owner=t.owner, (),
     );
     Hashtbl.replace(t.handles, id, handle);
@@ -178,6 +178,7 @@ module Multiplexed = {
         ~onClose as _,
         ~onPatch as _,
         ~onSnapshot as _,
+        ~onSnapshotConfirmed as _=?,
         ~onAck as _,
         ~onCustom as _=?,
         ~onMedia as _=?,
