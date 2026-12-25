@@ -167,6 +167,7 @@ module Socket = {
 
   let subscribeSynced =
       (~subscription: string,
+       ~onSnapshotConfirmed as _=?,
        ~updatedAt: float,
        ~onOpen=() => (),
        ~onClose=() => (),
@@ -284,6 +285,7 @@ module Socket = {
     onClose: unit => unit,
     onPatch: (~payload: StoreJson.json, ~timestamp: float) => bool,
     onSnapshot: StoreJson.json => bool,
+    onSnapshotConfirmed: unit => unit,
     onAck: (string, string, option(string)) => unit,
     onCustom: option(StoreJson.json => unit),
     onMedia: option(StoreJson.json => unit),
@@ -598,6 +600,7 @@ module Socket = {
         if (Events.acceptsSnapshot(callback.events, revision)
             && callback.onSnapshot(data) && !callback.disposed^) {
           Events.confirmedSnapshot(callback.events, revision);
+          callback.onSnapshotConfirmed();
         }
       );
     | "custom" =>
@@ -859,6 +862,7 @@ module Socket = {
 
   let subscribeChecked =
       (~subscription: string,
+       ~onSnapshotConfirmed=() => (),
        ~updatedAt: float,
        ~onOpen=() => (),
        ~onClose=() => (),
@@ -893,6 +897,7 @@ module Socket = {
       onClose,
       onPatch,
       onSnapshot,
+      onSnapshotConfirmed,
       onAck,
       onCustom,
       onMedia,

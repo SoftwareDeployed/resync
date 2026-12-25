@@ -1052,11 +1052,12 @@ module ProbeSchema = {
 };
 
 module AckProbe = StoreOffline.Synced.Make(ProbeSchema);
+let onPrivateConfirmation: ref(string => unit) = ref(_ => ());
 module PrivateProbe = StoreOffline.Synced.MakeWithPolicy({
   include ProbeSchema;
   let cache = `None;
   let policy = StoreOffline.Synced.PrivateOnline({
-    onConfirmed: _ => (),
+    onConfirmed: state => onPrivateConfirmation^(state),
     onDisconnect: _ => (),
   });
   let scopeKeyOfState = state => state == "other-seat" ? "other" : "seat";
@@ -1200,6 +1201,7 @@ let testPrivateOnline = () => {
     ~onClose=P.stopCommands,
     ~onPatch=P.handlePatch,
     ~onSnapshot=P.handleSnapshot,
+    ~onSnapshotConfirmed=P.notifyConfirmed,
     ~onAck=(id, status, error) => P.handleAck(~shouldApplySideEffects=() => true, id, status, error),
     mux,
   );
@@ -1240,8 +1242,12 @@ let testPrivateOnline = () => {
   let blocked = rejected(dispatch());
   let protected = confirmed^ == "90" && writes^ == 0 && Mux.needsSnapshot(origin)
     && !mux.owner.isClosing;
+  let immediate = ref(None);
+  onPrivateConfirmation := state =>
+    if (state == "100" && confirmed^ == state) {immediate := Some(dispatch())};
   snapshot(4, "100");
-  let first = dispatch();
+  onPrivateConfirmation := _ => ();
+  let first = Option.get(immediate^);
   let id = P.lifecycle.pendingActionIdsRef.contents[0];
   Socket.receiveFrame(mux.owner, {|{"type":"ack","channel":"other","status":"ok","actionId":"|} ++ id ++ {|"}|});
   let stillPending = P.status().pendingActions == 1 && confirmed^ == "100" && writes^ == 1;
@@ -1265,7 +1271,7 @@ let testPrivateOnline = () => {
   |> then_(_ => Js.Promise.all([|premature, blocked, lost, offline|]))
   |> then_(results =>
        BrowserTestUtils.assertTrue(
-         ~label="Private commands require a snapshot and never replay after a lost ack",
+         ~label="Recovery permits synchronous onConfirmed commands without replaying lost acks",
          noEarlyWrite && protected && stillPending && safe && results == [|true, true, true, true|],
          ~details="Premature write, optimistic replay, cross-channel ack or an unsettled mutation",
        )

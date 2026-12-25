@@ -1458,9 +1458,17 @@ module Synced = {
       | OfflineFirst =>
         persistConfirmedState(~broadcast=true, state);
         refreshOptimisticState();
-      | PrivateOnline({onConfirmed, _}) =>
+      | PrivateOnline(_) =>
         Option.iter((source: StoreSource.actions(state)) => source.set(state), sourceRef^);
-        onConfirmed(state);
+      };
+    };
+
+    /* A snapshot observer may immediately send a command. Notify only
+       after the router has committed the accepted recovery baseline. */
+    let notifyConfirmed = () => {
+      switch (Schema.policy) {
+      | OfflineFirst => ()
+      | PrivateOnline({onConfirmed, _}) => onConfirmed(confirmedStateRef^)
       };
     };
 
@@ -1503,6 +1511,7 @@ module Synced = {
            replay complete before any patch-adjacent events fire. Raw patch
            frames stay internal to the synced runtime. */
         applyConfirmed(nextConfirmedState);
+        notifyConfirmed();
         /* Reconcile streaming state after confirmed patch */
         switch (Schema.streams) {
         | Some({reconcilePatch, _}) =>
@@ -1611,6 +1620,8 @@ module Synced = {
                 && handlePatch(~payload, ~timestamp),
               ~onSnapshot=snapshotJson =>
                 isCurrentScopeGeneration(scopeGeneration) && handleSnapshot(snapshotJson),
+              ~onSnapshotConfirmed=() =>
+                if (isCurrentScopeGeneration(scopeGeneration)) {notifyConfirmed()},
               ~onAck=(actionId, status, error) =>
                 handleAck(
                   ~shouldApplySideEffects=() =>
