@@ -33,12 +33,13 @@ let without_secrets = run => {
 
 };
 
-let owner = (~lease_ms=15000, ~gate=Lwt.return_unit, ~effect=() => Lwt.return_unit, ()) => {
+let owner = (~lease_ms=15000, ~gate=Lwt.return_unit, ~effect=() => Lwt.return_unit,
+             ~scope=Guard_contract.alice, ~credential=secret, ~view=channel => channel, ()) => {
   let targets = Hashtbl.create(8);
   let detached = ref(0);
   let calls = ref(0);
   let receipts = In_memory_action_store.create();
-  let cursor = Action_guard.cursor(~scope=Guard_contract.alice, ~last_processed=0);
+  let cursor = Action_guard.cursor(~scope, ~last_processed=0);
   let serial = Lwt_mutex.with_lock(Lwt_mutex.create());
   let participants = M.participants(~lease_ms,
     ~private_channel=String.starts_with(~prefix="p."),
@@ -47,13 +48,13 @@ let owner = (~lease_ms=15000, ~gate=Lwt.return_unit, ~effect=() => Lwt.return_un
       Hashtbl.replace(targets, target.channel, target);
       let* () = gate;
       Lwt.return(Ok({
-        M.credential: Replace(`String(secret)),
-        load_snapshot: () => Lwt.return(`String(target.channel)),
+        M.credential: Replace(`String(credential)),
+        load_snapshot: () => Lwt.return(`String(view(target.channel))),
         serial,
         detach: () => {incr(detached); Lwt.return_unit},
         execution: {
           cursor,
-          authorize: () => Lwt.return(Ok(Guard_contract.alice)),
+          authorize: () => Lwt.return(Ok(scope)),
           with_claim: (claim, run) =>
             In_memory_action_store.with_claim(receipts, claim, () => run(None)),
           apply: (_, action) => {
@@ -75,7 +76,13 @@ let attach = channel =>
   Printf.sprintf({|{"type":"attach","channel":"%s","payload":"private-test-secret"}|}, channel);
 
 let integration = () => without_secrets(() => {
-  let (participants, targets, detached, calls) = owner(~lease_ms=500, ());
+  let (alice, targets, detached, calls) = owner(~lease_ms=750, ~view=_ => "alice-view", ());
+  let (bob, other, bob_detached, bob_calls) = owner(~lease_ms=750,
+    ~scope={...Guard_contract.alice, principal: "bob"}, ~credential="bob-token",
+    ~view=_ => "bob-view", ());
+  let participants = {...alice, M.attach: (request, target, payload) =>
+    (target.channel == "p.b" ? bob : alice).attach(request, target, payload)};
+  let bob_socket = ref(None);
   let adapter = F.Fake_adapter.create();
   let runtime = Middleware.create(
     ~participants, ~adapter=Adapter.pack((module F.Fake_adapter), adapter),
@@ -90,7 +97,11 @@ let integration = () => without_secrets(() => {
   let send = (ws, body) => W.send(fst(ws), body);
   let read = (ws, channel, kind) => {
     let* data = W.receive(fst(ws));
-    let frame = J.from_string(Option.get(data));
+    let raw = Option.get(data);
+    let is_bob = Option.fold(~none=false, ~some=b => b === ws, bob_socket^);
+    let forbidden = is_bob ? ["alice-view", secret] : ["bob-view", "bob-token"];
+    check("no cross-view disclosure", List.for_all(affix => !String.includes(~affix, raw), forbidden));
+    let frame = J.from_string(raw);
     check("target", Realtime_frame.text("channel", frame) == Some(channel));
     check("frame kind", Realtime_frame.text("type", frame) == Some(kind));
     Lwt.return(frame);
@@ -103,9 +114,14 @@ let integration = () => without_secrets(() => {
   Lwt_main.run(Lwt_unix.with_timeout(4., () => {
     let* a = connect();
     let* b = connect();
-    let* first = join(a, "p.a");
-    check("credential", Realtime_frame.text("credential", first) == Some(secret));
-    let* _ = join(b, "p.b");
+    bob_socket := Some(b);
+    let* (first, second) = Lwt.both(join(a, "p.a"), join(b, "p.b"));
+    let check_view = (frame, marker, credential, position) =>
+      check("authorized baseline", Realtime_frame.text("credential", frame) == Some(credential)
+        && Realtime_frame.text("payload", frame) == Some(marker)
+        && Realtime_frame.field("lastProcessed", frame) == Some(`Int(position)));
+    check_view(first, "alice-view", secret, 0);
+    check_view(second, "bob-view", "bob-token", 0);
     let* () = send(a, select("query"));
     let* _ = read(a, "query", "snapshot");
     let* () = Middleware.broadcast(runtime, "p.a", "never");
@@ -121,14 +137,28 @@ let integration = () => without_secrets(() => {
     let* one = event();
     let* two = event();
     check("distinct IDs", one != two);
-    let* () = send(a, Printf.sprintf(
-      {|{"type":"command","channel":"p.a","actionId":"%s","sequence":1,"action":"private-test-secret"}|},
-      F.action_id(1)));
-    let* _ = read(a, "p.a", "ack");
-    check("command executed", calls^ == 1);
+    let command = (ws, channel, n) => {
+      let* () = send(ws, Printf.sprintf(
+        {|{"type":"command","channel":"%s","actionId":"%s","sequence":%d,"action":"private-test-secret"}|},
+        channel, F.action_id(n), n));
+      let* result = read(ws, channel, "ack");
+      check("accepted", Realtime_frame.text("status", result) == Some("ok"));
+      Lwt.return_unit;
+    };
+    let* _ = Lwt.both(command(a, "p.a", 1), command(b, "p.b", 1));
+    let* () = command(b, "p.b", 2);
+    check("independent executions", calls^ == 1 && bob_calls^ == 2);
+    let refresh = (ws, channel, marker, n) => {
+      let* () = send(ws, select(channel));
+      let* view = read(ws, channel, "snapshot");
+      check("independent positions", Realtime_frame.text("payload", view) == Some(marker)
+        && Realtime_frame.field("lastProcessed", view) == Some(`Int(n)));
+      Lwt.return_unit;
+    };
+    let* _ = Lwt.both(refresh(a, "p.a", "alice-view", 1), refresh(b, "p.b", "bob-view", 2));
     old.finish(Left);
     let* _ = read(a, "p.a", "error");
-    let* replacement = join(b, "p.new");
+    let* replacement = join(a, "p.new");
     check("position restored", Realtime_frame.field("lastProcessed", replacement) == Some(`Int(1)));
     old.emit(`Null);
     let* () = send(a, select("p.bad"));
@@ -143,10 +173,10 @@ let integration = () => without_secrets(() => {
     let* _ = read(a, "query", "snapshot");
     let* () = W.close_websocket(a);
     let* () = Lwt.pause();
-    check("replacement remains", Hashtbl.find(targets, "p.new").current());
+    check("other viewer remains", Hashtbl.find(other, "p.b").current());
     let* eof = W.receive(fst(b));
     check("lease closes without input", eof == None);
-    check("one detach per binding", detached^ == 4);
+    check("one detach per binding", detached^ == 3 && bob_detached^ == 1);
     Lwt.return_unit;
   }));
 });
@@ -392,6 +422,13 @@ let ordinary_failure = () => {
     let* () = Lwt_unix.sleep(2.2);
     check("ordinary writer evicted silently", M.count(t.membership) == 0
       && disconnect^ == 0 && adapter.unsubscribed^ == []);
+    /* The in-process pipe still owns the timed-out write. A physical close
+       would discard it and make both reads return EOF. */
+    let* delayed = W.receive(fst(ws));
+    check("ordinary timeout did not close", Option.is_some(delayed));
+    let* () = W.send(fst(ws), "ping");
+    let* pong = W.receive(fst(ws));
+    check("same physical socket remains usable", pong == Some(Frame.pong));
     W.close_websocket(ws);
   }));
 };
@@ -620,7 +657,82 @@ let expiry = () => {
   check("private timeout", codes^ == [1011] && count^ == 2);
 };
 
+let overlap = () => {
+  List.iter(((name, first, second)) => {
+    let (config, targets, count, _) = owner();
+    let (s, take, _) = capture(config);
+    ignore(take());
+    let target = Hashtbl.find(targets, "p.a");
+    let end_slot = fun
+      | `Unsubscribe => P.unsubscribe(s, "p.a")
+      | `Eof => P.stop(s)
+      | `Finish => target.finish(Left);
+    end_slot(first);
+    end_slot(second);
+    target.emit(`String("stale"));
+    target.refresh();
+    target.finish(Revoked);
+    let expected = first == `Finish ? [terminal("left")] : [];
+    check(name, count^ == 1 && !target.current() && take() == expected);
+    P.stop(s);
+  }, [
+    ("unsubscribe then EOF", `Unsubscribe, `Eof),
+    ("EOF then unsubscribe", `Eof, `Unsubscribe),
+    ("finish then unsubscribe", `Finish, `Unsubscribe),
+    ("unsubscribe then finish", `Unsubscribe, `Finish),
+  ]);
+  List.iter(expire_first => {
+    let (config, targets, count, _) = owner(~lease_ms=40, ());
+    let (blocked, wake) = Lwt.wait();
+    let writes = ref(0);
+    let (s, drain, codes) = fixture(~write=_ => {incr(writes); blocked}, config);
+    let target = Hashtbl.find(targets, "p.a");
+    Lwt.async(() => {
+      let* () = Lwt_unix.sleep(expire_first ? 0.08 : 0.);
+      Lwt.wakeup(wake, `Error);
+      Lwt.return_unit;
+    });
+    drain();
+    Lwt_main.run(Lwt_unix.sleep(0.06));
+    target.emit(`Null);
+    target.finish(Revoked);
+    drain();
+    let code = expire_first ? 4000 : 1011;
+    check("one close wins pending write", codes^ == [code] && count^ == 1
+      && writes^ == 1 && !target.current());
+    P.stop(s);
+  }, [true, false]);
+};
+
+let close_code = ws => {
+  let (result, wake) = Lwt.wait();
+  let unexpected = () => Lwt.wakeup(wake, -1);
+  Dream_pure.Stream.read(fst(ws),
+    ~data=(_, _, _, _, _) => unexpected(), ~flush=unexpected,
+    ~ping=(_, _, _) => unexpected(), ~pong=(_, _, _) => unexpected(),
+    ~close=code => Lwt.wakeup(wake, code), ~exn=exn => Lwt.wakeup_exn(wake, exn));
+  result;
+};
+
+let wire_close = () => {
+  let (participants, targets, count, _) = owner(~lease_ms=150, ());
+  let t = runtime(~participants, ~resolve=Lwt.return_some, ~load=_ => Lwt.return("null"),
+    ~disconnect=ref(0), F.Fake_adapter.create());
+  dream(() => {
+    let* a = socket(t);
+    let* b = socket(t);
+    let* _ = Lwt.both(join(a, "p.a"), join(b, "p.b"));
+    let target = Hashtbl.find(targets, "p.b");
+    for (_i in 1 to 51) {target.emit(`Null)};
+    let* (expired, overflow) = Lwt.both(close_code(a), close_code(b));
+    check("Dream close codes", expired == 4000 && overflow == 1011 && count^ == 2);
+    Lwt.return_unit;
+  });
+};
+
 let suite = ("participants", [
+  Alcotest.test_case("overlapping active endings", `Quick, overlap),
+  Alcotest.test_case("Dream close codes", `Quick, wire_close),
   Alcotest.test_case("generation replacement and credential ordering", `Quick, replacement),
   Alcotest.test_case("independent routing and active EOF", `Quick, routing),
   Alcotest.test_case("lost ack and exact outcomes", `Quick, lost_ack),

@@ -132,8 +132,7 @@ let setup t config request socket id delivery stop =
   let module P = Membership.Private in
   let participant = P.create ~config ~delivery ~close:stop in
   Membership.manage t.membership id delivery;
-  let detach writer =
-    let silent = writer && not (Delivery.is_strict delivery) in
+  let detach silent =
     P.stop participant;
     Membership.release t.membership id;
     if silent then Membership.failed t.membership socket

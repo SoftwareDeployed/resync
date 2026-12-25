@@ -135,20 +135,37 @@ let managed = (~setup, request) =>
   Dream.websocket(~close=false, socket => {
     let id = opened();
     let stopped = ref(false);
-    let cleanup = ref(_ => Lwt.return_unit);
-    let stop = (~writer=false, code) =>
+    let cleanup = ref(() => Lwt.return_unit);
+    let stop = code =>
       if (!stopped^) {
         stopped := true;
         detached(id);
-        Lwt.async(() => Lwt.catch(() => cleanup^(writer), _ => Lwt.return_unit));
+        Lwt.async(() => Lwt.catch(cleanup^, _ => Lwt.return_unit));
         Lwt.async(() => Lwt.catch(() => Dream.close_websocket(~code, socket), _ => Lwt.return_unit));
       };
     Lwt.catch(() => {
-      let delivery = Delivery.create(~write=send(socket),
-        ~on_failure=() => {stop(~writer=true, 1011); Lwt.return_unit}, ());
-      let (handle, detach) = setup(request, socket, id, delivery, code => stop(code));
-      cleanup := detach;
-      let rec loop = channels =>
+      /* A failed ordinary queue is evicted, not a transport failure.
+         Wait for unlink before giving the next input a fresh FIFO. */
+      let eviction = ref(None);
+      let start = () => {
+        let failure = ref(() => Lwt.return_unit);
+        let delivery = Delivery.create(~write=send(socket), ~on_failure=() => failure^(), ());
+        let (handle, detach) = setup(request, socket, id, delivery, stop);
+        cleanup := () => detach(false);
+        failure := () => {
+          if (Delivery.is_strict(delivery)) {
+            stop(1011);
+            Lwt.return_unit;
+          } else {
+            let pending = detach(true);
+            cleanup := () => pending;
+            eviction := Some(pending);
+            pending;
+          };
+        };
+        handle;
+      };
+      let rec loop = (handle, channels) =>
         if (stopped^) {Lwt.return_unit} else {
           let* input = Dream.receive(socket);
           switch (input) {
@@ -157,12 +174,19 @@ let managed = (~setup, request) =>
           | Some(payload) when String.length(payload) > 16777216 =>
             stop(1009); Lwt.return_unit
           | Some(payload) =>
+            let* (handle, channels) = switch (eviction^) {
+            | None => Lwt.return((handle, channels))
+            | Some(pending) =>
+              let* () = pending;
+              eviction := None;
+              Lwt.return((start(), []));
+            };
             let* channels = handle(channels, payload);
             let* () = Lwt.pause();
-            loop(channels);
+            loop(handle, channels);
           };
         };
-      loop([]);
+      loop(start(), []);
     }, _ => {stop(1011); Lwt.return_unit});
   });
 
