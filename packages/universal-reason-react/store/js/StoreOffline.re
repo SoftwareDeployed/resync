@@ -575,6 +575,7 @@ module Synced = {
     /* Connection state owned by controller */
     let getConnectionHandle: unit => option(connection);
     let setConnectionHandle: option(connection) => unit;
+    let setBorrowedConnection: connection => unit;
     let disposeConnectionHandle: unit => unit;
     let getHasOpened: unit => bool;
     let setHasOpened: bool => unit;
@@ -609,13 +610,21 @@ module Synced = {
     let hasOpenedRef: ref(bool) = ref(false);
 
     let getConnectionHandle = () => connectionHandleRef.contents;
-    let setConnectionHandle = handle => connectionHandleRef := handle;
+    let borrowed = ref(false);
+    let setConnectionHandle = handle => {
+      borrowed := false;
+      connectionHandleRef := handle;
+    };
+    let setBorrowedConnection = connection => {
+      borrowed := true;
+      connectionHandleRef := Some(connection);
+    };
 
     let disposeConnectionHandle = () => {
       switch (connectionHandleRef.contents) {
-      | Some((handle, _)) =>
-        Mux.dispose(handle);
+      | Some((handle, origin)) =>
         connectionHandleRef := None;
+        if (borrowed^) {Mux.unsubscribe(handle, origin)} else {Mux.dispose(handle)};
       | None => ()
       };
     };
@@ -757,7 +766,19 @@ module Synced = {
     let policy: policy(state);
   };
 
-  module MakeWithPolicy = (Schema: PolicySchema) => {
+  module Owner = RealtimeClientMultiplexed.Owner;
+  module MakeConfigured = (Schema: {
+    include PolicySchema;
+    let owner: option(Owner.t);
+  }) => {
+    let () = Option.iter(owner => {
+      if (Option.is_some(Schema.onMultiplexedHandle)) {
+        invalid_arg("Cannot combine an explicit owner with onMultiplexedHandle");
+      };
+      Owner.checkEndpoint(~eventUrl=Schema.eventUrl, ~baseUrl=Schema.baseUrl, owner);
+    }, Schema.owner);
+    let retired = () => Option.fold(~none=false, ~some=Owner.isRetired, Schema.owner);
+    let unwatch = ref(() => ());
     let privateOnline = switch (Schema.policy) {
     | OfflineFirst => false
     | PrivateOnline(_) => true
@@ -817,6 +838,14 @@ module Synced = {
     let confirmedStateRef: ref(state) = ref(Schema.emptyState);
     let queryResultListenerIdRef:
       ref(option(QueryCache.loaded_result_listener_id)) = ref(None);
+    let listenerCache: ref(option(QueryCache.t)) = ref(None);
+    let removeQueryListener = () => {
+      Option.iter(cache => Option.iter(id =>
+        QueryCache.unlistenLoadedResults(~t=cache, id), queryResultListenerIdRef^
+      ), listenerCache^);
+      listenerCache := None;
+      queryResultListenerIdRef := None;
+    };
     let streamingRef: ref(Schema.streaming_state) = ref(Schema.emptyStreamingState);
     [@melange_only]
     let streamingRevisionRef = ref(0);
@@ -922,6 +951,12 @@ module Synced = {
       );
     };
 
+    let endCommandSubscription = (handle, subscription) =>
+      switch (Schema.owner) {
+      | Some(_) => Mux.endSubscription(handle, subscription)
+      | None => Mux.disconnect(handle)
+      };
+
     let sendCommand = (id, action) =>
       switch (Controller.getConnectionHandle()) {
       | Some((_, subscription)) when Mux.needsSnapshot(subscription) =>
@@ -941,12 +976,12 @@ module Synced = {
           commandSequence := sequence;
           Hashtbl.replace(commands, id, action);
           Controller.scheduleAckTimeout(id, () =>
-            if (Hashtbl.mem(commands, id)) {Mux.disconnect(handle)}
+            if (Hashtbl.mem(commands, id)) {endCommandSubscription(handle, subscription)}
           );
           StoreRuntimeLifecycle.markActionPending(lifecycle, id);
           Ok(id);
         } else {
-          Mux.disconnect(handle);
+          endCommandSubscription(handle, subscription);
           Error("Command was not sent");
         };
       | _ => Error("No confirmed session")
@@ -1293,6 +1328,7 @@ module Synced = {
 
     and executeDispatchWithId = (actionId: string, action: action) =>
       switch (sourceRef.contents) {
+      | _ when retired() => Error("Connection owner retired")
       | _ when !UUID.isValidKey(actionId) => Error("actionId must be a valid UUID")
       | Some(actions) =>
         let currentState = actions.get();
@@ -1568,14 +1604,21 @@ module Synced = {
             resolveUnit(());
           };
           pendingScopeReadyRef := Some((scopeGeneration, resolveScopeReady));
-          let multiplexed =
-            RealtimeClientMultiplexed.Multiplexed.make(
-              ~eventUrl=Schema.eventUrl,
-              ~baseUrl=Schema.baseUrl,
-            );
-          if (privateOnline) {Mux.setManual(multiplexed)};
-          let origin =
+          let multiplexed = switch (Schema.owner) {
+          | Some(owner) => Owner.borrow(owner)
+          | None =>
+            let mux = Mux.make(~eventUrl=Schema.eventUrl, ~baseUrl=Schema.baseUrl);
+            if (privateOnline) {Mux.setManual(mux)};
+            mux;
+          };
+          let _ =
             Mux.subscribeChecked(
+              ~recovery=privateOnline ? RealtimeClient.Manual : RealtimeClient.Automatic,
+              ~onRegistered=origin =>
+                switch (Schema.owner) {
+                | Some(_) => Controller.setBorrowedConnection((multiplexed, origin))
+                | None => Controller.setConnectionHandle(Some((multiplexed, origin)))
+                },
               ~channel=Schema.encodeSubscription(subscription),
               ~updatedAt=Schema.timestampOfState(state),
               ~onOpen=() => {
@@ -1599,7 +1642,7 @@ module Synced = {
                 };
                 resolveScopeReady();
               },
-              ~onClose=() =>
+              ~onCloseCode=code =>
                 if (isCurrentScopeGeneration(scopeGeneration)) {
                   if (privateOnline) {
                     stopCommands();
@@ -1612,7 +1655,7 @@ module Synced = {
                   emitEvent(StoreEvents.Close);
                   switch (Schema.policy) {
                   | OfflineFirst => ()
-                  | PrivateOnline({onDisconnect, _}) => onDisconnect(Mux.closeCode(multiplexed))
+                  | PrivateOnline({onDisconnect, _}) => onDisconnect(code)
                   };
                 },
               ~onPatch=(~payload, ~timestamp) =>
@@ -1640,11 +1683,14 @@ module Synced = {
                 },
               ~onError=message =>
                 if (isCurrentScopeGeneration(scopeGeneration)) {
+                  if (privateOnline && Option.is_some(Schema.owner)) {
+                    Option.iter(((mux, origin)) => Mux.endSubscription(mux, origin),
+                      Controller.getConnectionHandle());
+                  };
                   handleConnectionError(message);
                 },
               multiplexed,
             );
-          Controller.setConnectionHandle(Some((multiplexed, origin)));
           switch (Schema.onMultiplexedHandle) {
           | Some(callback) => callback(multiplexed)
           | None => ()
@@ -1710,7 +1756,41 @@ module Synced = {
       boot;
     };
 
+    let dispose = () => {
+      unwatch^();
+      unwatch := () => ();
+      nextScopeGeneration()->ignore;
+      Controller.disposeConnectionHandle();
+      stopCommands();
+      Hashtbl.iter((id, _) => {
+        Controller.clearAckTimeout(id);
+        finishMutation(id, Error("Store disposed; mutation outcome unknown"));
+        StoreRuntimeLifecycle.markActionSettled(lifecycle, id);
+      }, Hashtbl.copy(pendingActions));
+      Hashtbl.clear(pendingActions);
+      Hashtbl.clear(durableActions);
+      Option.iter(BroadcastChannel.close, Controller.getBroadcastChannel());
+      Controller.setBroadcastChannel(None);
+      removeQueryListener();
+      sourceRef := None;
+      confirmedStateRef := Schema.emptyState;
+      streamingRef := Schema.emptyStreamingState;
+      StoreRuntimeLifecycle.markConnectionNotApplicable(lifecycle);
+    };
+
     let hydrateStore = () => {
+      switch%platform () {
+      | Melange =>
+        if (!privateOnline && Option.is_some(Schema.queries)) {
+          let cache = UseQuery.getQueryCache();
+          QueryCache.checkOwner(~owner=Schema.owner, cache);
+          removeQueryListener();
+          listenerCache := Some(cache);
+        };
+        unwatch^();
+        Option.iter(owner => unwatch := Owner.onRetire(owner, dispose), Schema.owner);
+      | Native => ()
+      };
       if (privateOnline) {stopCommands()};
       let initialState = if (privateOnline) {
         Schema.emptyState;
@@ -1759,13 +1839,15 @@ module Synced = {
               actions => {
                 sourceRef := Some(actions);
                 if (!privateOnline) {
-                  Local.replaceLoadedQueryResultListener(
-                    ~listenerIdRef=queryResultListenerIdRef,
-                    ~queryCache=UseQuery.getQueryCache(),
-                    ~queriesConfig=Schema.queries,
-                    ~confirmedStateRef,
-                    ~refreshOptimisticState,
-                    (),
+                  Option.iter(queryCache =>
+                    Local.replaceLoadedQueryResultListener(
+                      ~listenerIdRef=queryResultListenerIdRef,
+                      ~queryCache,
+                      ~queriesConfig=Schema.queries,
+                      ~confirmedStateRef,
+                      ~refreshOptimisticState,
+                      (),
+                    ), listenerCache^
                   );
                   let channel =
                     StoreBroadcast.openChannel("resync.store." ++ Schema.storeName);
@@ -1830,27 +1912,6 @@ module Synced = {
       };
     };
 
-    let dispose = () => {
-      nextScopeGeneration()->ignore;
-      Controller.disposeConnectionHandle();
-      stopCommands();
-      Hashtbl.iter((id, _) => {
-        Controller.clearAckTimeout(id);
-        finishMutation(id, Error("Store disposed; mutation outcome unknown"));
-        StoreRuntimeLifecycle.markActionSettled(lifecycle, id);
-      }, Hashtbl.copy(pendingActions));
-      Hashtbl.clear(pendingActions);
-      Hashtbl.clear(durableActions);
-      Option.iter(BroadcastChannel.close, Controller.getBroadcastChannel());
-      Controller.setBroadcastChannel(None);
-      Option.iter(id => QueryCache.unlistenLoadedResults(~t=UseQuery.getQueryCache(), id), queryResultListenerIdRef^);
-      queryResultListenerIdRef := None;
-      sourceRef := None;
-      confirmedStateRef := Schema.emptyState;
-      streamingRef := Schema.emptyStreamingState;
-      StoreRuntimeLifecycle.markConnectionNotApplicable(lifecycle);
-    };
-
     module Events = {
       let listen = (listener: listener) => Controller.subscribe(listener);
 
@@ -1905,6 +1966,13 @@ module Synced = {
       StoreRuntimeLifecycle.subscribeStatus(lifecycle, callback);
     let unsubscribeStatus = id =>
       StoreRuntimeLifecycle.unsubscribeStatus(lifecycle, id);
+  };
+
+  module MakeWithPolicy = (Input: PolicySchema) => {
+    include MakeConfigured({
+      include Input;
+      let owner = None;
+    });
   };
 
   /* Existing functor consumers keep offline-first behavior. */

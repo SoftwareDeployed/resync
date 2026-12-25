@@ -398,6 +398,45 @@ type t = store;
 module Context = StoreDef.Context;
 ```
 
+#### Share one connection within a session
+
+Without an owner, each synced store still opens its own connection. To share
+one WebSocket across stores and queries, create an owner **after** resolving
+the signed-in identity and before mounting the providers:
+
+```reason
+module Owner = RealtimeClientMultiplexed.Owner;
+let owner = Owner.make(~eventUrl="/_events", ~baseUrl="", ());
+UseQuery.initCacheWithOwner(owner);
+module Chat = (val StoreBuilder.buildSynced(~owner, chatInput));
+module Items = (val StoreBuilder.buildCrud(~owner, itemsInput));
+```
+
+- Use the same `eventUrl` and `baseUrl` strings in the store transport and
+  owner. The owner is identified by the object, not by those URLs. Do not
+  combine it with `onMultiplexedHandle` or `UseQuery.setConnectionHandle`;
+  those are adapters for isolated connections.
+- Construction does no network I/O. Each mounted subscription borrows one
+  lease. A query entry borrows on its first observer and releases on its
+  last. For a separate cache use `QueryCache.initWithOwner(~owner, cache)`
+  before subscribing, and `QueryCache.dispose(cache)` when finished. A synced
+  store using `withQueries` must mount against a `UseQuery` cache with the
+  same owner. Initialize that cache first. A late independent cache requests
+  its own baseline; another observer of an existing entry shares that entry.
+- Dispose each store on unmount. Changing resource scope or disposing one
+  consumer does not close its peers. The last active release cancels probes,
+  heartbeats and retries and closes the socket. A later mount can reuse the
+  owner. On loss, automatic subscriptions reconnect together; private ones
+  end and cannot be restarted by a sibling's reconnect.
+- On logout or identity change, call `Owner.retire(owner)` **before**
+  switching credentials. This is terminal: subscriptions end, pending calls
+  settle and the old owner cannot reopen. Unmount the old providers, call
+  `UseQuery.disposeCache()` and create fresh stores, cache and owner for the
+  next login. An owner isolates transport, not browser storage. Offline-first
+  stores must still use appropriate store names and scope keys for their
+  IndexedDB ledgers and cross-tab broadcasts. Never reuse another user's
+  ledger for a new identity.
+
 #### Private, online-only sessions
 
 Use `buildSynced` with this optional argument to **`withSync`** when the server
@@ -418,8 +457,15 @@ alone can confirm a command and repeating it would be unsafe:
 The private policy is a single choice, not a cache toggle. It does not change
 `buildLocal` or `buildCrud`. Give each private session its own store instance.
 Keep the scope and subscription stable and non-secret. Never put credentials
-in a channel, query key, URL or SSR payload. Do not share this manual
-connection with stores that require automatic retries.
+in a channel, query key, URL or SSR payload. Use an explicit owner to share
+with automatic subscriptions on different channels. A private ack deadline
+ends only that subscription; it does not interrupt the other stores.
+`onDisconnect` receives `1006` for local send failures and deadlines, not
+an earlier socket's close code. The low-level `Multiplexed.subscribeChecked`
+accepts `~recovery=Manual` or `Automatic`, `~onRegistered` (before `onOpen`)
+and `~onCloseCode` for the subscription's own reason. Use
+`Multiplexed.endSubscription(~code=1006, mux, handle)` for a logical end;
+`unsubscribe` releases silently.
 
 - Mount with `StoreDef.hydrateStore()`. A socket opening is not proof of
   authorization. Wait for `onConfirmed` before enabling commands. The server
@@ -433,7 +479,7 @@ connection with stores that require automatic retries.
   ack closes the session after the deadline; the effect may already have
   committed. Keep the last projection read-only, then dispose and start a
   new session to fetch current state. Never resend to find out.
-- Call `StoreDef.dispose()` on unmount. It closes the owned connection and
+- Call `StoreDef.dispose()` on unmount. It releases the subscription and
   rejects outstanding callers without invoking the recovery UI. These two
   methods are available on the returned synced module, not the narrower
   `Runtime.Exports` interface.
