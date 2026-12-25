@@ -23,6 +23,7 @@ val with_middleware :
   load_snapshot:(Dream.request -> string -> string Lwt.t) ->
   (* Extract the cursor from the same authoritative read as its payload.
      Return None for channels without contiguous patch revisions. *)
+  ?participants:Realtime_membership.participants ->
   ?snapshot_revision:(channel:string -> Yojson.Basic.t -> int option) ->
   (* Only adds the authenticated snapshot route when RESYNC_CLOUDFLARE=true.
      The direct WebSocket handler is always registered. *)

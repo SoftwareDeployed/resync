@@ -11,6 +11,7 @@
   action_id_test
   transport_contract_test
   delivery_test
+  participant_test
   cloudflare_compat_test
   action_store_test
   scoped_guard_test

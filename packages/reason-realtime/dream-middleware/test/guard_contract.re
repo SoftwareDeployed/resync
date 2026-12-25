@@ -79,8 +79,11 @@ let exercise = (~first: G.run, ~second: G.run, ~effect, ~expire, ~blocked) => {
 
   let cursor = G.cursor(~scope=alice, ~last_processed=0);
   let command = (n, pos, callback) =>
-    G.command(cursor, ~authorize=() => Lwt.return(Ok(alice)), ~action_id=id(n),
-      ~action=payload, ~sequence=pos, second, callback);
+    Realtime_actions.command({
+      cursor, authorize: () => Lwt.return(Ok(alice)),
+      with_claim: (claim, apply) => second(claim, () => apply(None)),
+      apply: (_, _) => callback(),
+    }, {channel: "private", action_id: id(n), sequence: pos, action: payload});
   let* collision = command(2, 1, forbidden);
   expect("commands share the mutation ledger", Action_claim.conflict, collision);
   check("key conflict did not advance cursor", G.last_processed(cursor) == 0);

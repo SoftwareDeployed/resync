@@ -62,10 +62,14 @@ let handle = (t: Middleware.t, ~token, request) =>
     ) {
     | (Some("mutation"), _) when Middleware.action_id_of_frame(frame) == None =>
       Dream.respond(~status=`Bad_Request, "")
+    | (_, Some(selection)) when Middleware.private_channel(t, selection) =>
+      Dream.respond(~status=`Forbidden, "")
     | (Some(("select" | "mutation") as kind), Some(selection)) =>
       let* resolved = t.resolve_subscription(request, selection);
       switch (resolved) {
       | None => Dream.respond(~status=`Not_Found, "")
+      | Some(channel) when Middleware.private_channel(t, channel) =>
+        Dream.respond(~status=`Forbidden, "")
       | Some(channel) when kind == "select" =>
         let* state = snapshot(t, request, channel);
         reply([state]);
