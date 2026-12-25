@@ -146,8 +146,14 @@ let custom socket n kind =
   payload frame
 let unsubscribe socket n = send socket ["type", `String "unsubscribe"; "channel", `String (channel n)]
 let play socket n sequence view body =
-  let* () = command socket n sequence (request view body) in
-  ack socket n None
+  command socket n sequence (request view body)
+
+(* A live sender sees the new cursor and view before success. A peer sees
+   its own cursor and no ack. Self-terminating commands are acked first. *)
+let confirmed socket n sequence =
+  let* view = snapshot socket n sequence in
+  let+ () = ack socket n None in
+  view
 
 let status socket =
   let* () = select socket "poker-status" in
@@ -187,7 +193,7 @@ let persisted store =
   check "separate credentials" (credential first <> credential second);
   let* seated = snapshot h 11 0 in
   let* () = play h 11 1 seated C.deal in
-  let* a = snapshot h 11 1 in
+  let* a = confirmed h 11 1 in
   let* b = snapshot g 13 0 in
   let cards frame = member "players" (game frame) |> index 0 |> member "holeCards" in
   check "different seats" (cards a <> cards b);
@@ -211,14 +217,15 @@ let persisted store =
   let* other = custom g 13 "clock" in
   check "private turn" (member "turn" (member "clock" own) = `Int turn &&
                         member "turn" (member "clock" other) = `Null);
-  let* a = snapshot h 11 6 in
+  let* a = confirmed h 11 6 in
   let* _ = snapshot g 13 1 in
   let* () = play h 11 7 a C.fold in
-  let* final = snapshot h 11 7 in
+  let* final = confirmed h 11 7 in
   let* _ = snapshot g 13 1 in
   let* archive = custom h 11 "archive" in
   let* _ = custom g 13 "archive" in
   let* () = play h 11 8 final {|{"version":1,"type":"replay","number":1,"requestId":7}|} in
+  let* () = ack h 11 None in
   let* replay = custom h 11 "replay" in
   check "completed replay" (List.length (member "events" replay |> to_list) = 2);
   let* () = unsubscribe h 11 in
@@ -244,6 +251,7 @@ let persisted store =
   let* _ = snapshot g 13 1 in
   check "restore hand" (game restored = game final && credential restored = credential first);
   let* () = play h 14 9 restored {|{"version":1,"type":"restart"}|} in
+  let* () = ack h 14 None in
   let* rotated = snapshot h 14 9 in
   let* () = ended h 14 "replaced" in
   let* guest = snapshot g 13 1 in
@@ -263,6 +271,7 @@ let persisted store =
   let* () = command g 16 1 (request other_lobby C.deal) in
   let* () = ack g 16 (Some "illegal_move") in
   let* () = play h 15 1 ready C.leave in
+  let* () = ack h 15 None in
   let* () = ended h 15 "left" in
   let* () = still_subscribed rt h in
   excludes ht [credential second; credential guest];
@@ -295,7 +304,7 @@ let failed_commit store ~lost =
   let* _ = snapshot g 21 0 in
   let* lobby = snapshot h 20 0 in
   let* () = play h 20 1 lobby C.deal in
-  let* before = snapshot h 20 1 in
+  let* before = confirmed h 20 1 in
   let* _ = snapshot g 21 0 in
   let* () = close h in
   let* h = connect (Middleware.websocket (runtime ~store ~wrap_connection ())) in
@@ -330,9 +339,13 @@ let failed_commit store ~lost =
   check "atomic journal" (revision actual = revision before + (if lost then 1 else 0));
   check "one debit or none" (chips actual = chips before - (if lost then 50 else 0));
   let* () = command g 23 2 action in
-  let* () = ack g 23 None in
-  let* () = if lost then select g (channel 23) else Lwt.return_unit in
-  let* retried = snapshot g 23 2 in
+  let* retried =
+    if lost then begin
+      (* Replaying a committed receipt does not republish the view. *)
+      let* () = ack g 23 None in
+      let* () = select g (channel 23) in
+      snapshot g 23 2
+    end else confirmed g 23 2 in
   check "receipt and journal agree" (chips retried = chips before - 50 && revision retried = revision before + 1);
   let* () = close h in
   close g
@@ -349,7 +362,7 @@ let late_bet store =
   let* _ = snapshot g 51 0 in
   let* lobby = snapshot h 50 0 in
   let* () = play h 50 1 lobby C.deal in
-  let* before = snapshot h 50 1 in
+  let* before = confirmed h 50 1 in
   let* _ = snapshot g 51 0 in
   let table = Hashtbl.find PokerRoom.tables (code first) in
   let clock = (Option.get table.seats.(0)).clock in
@@ -400,21 +413,21 @@ let mixed_commit store =
   let* () = ended h 61 "busy" in
   let live = Hashtbl.find PokerSavedRoom.active (code lobby) in
   let* () = play h 60 1 lobby C.deal in
-  let* before = snapshot h 60 1 in
+  let* before = confirmed h 60 1 in
   let* guest = receive g in
   let chips state = member "game" state |> member "players" |> index 0 |> member "chips" |> to_int in
   let revision = live.log.revision in
   arm ();
   let* () = command h 60 2 (request before C.raise_to) in
   let* () = entered in
-  let sender = ack h 60 None and peer = receive g in
+  let sender = snapshot h 60 2 and peer = receive g in
   let* () = M.send (fst g) C.call in
   let* () = Lwt.pause () in
   check "successful commit held" (Lwt.is_sleeping sender && Lwt.is_sleeping peer &&
     live.log.revision = revision && live.log.guarded);
   resume ();
-  let* () = sender in
-  let* _ = snapshot h 60 2 in
+  let* _ = sender in
+  let* () = ack h 60 None in
   let* raise_view = peer in
   let* called = receive g in
   let* () = select h (channel 60) in
@@ -513,10 +526,10 @@ let queued_restart store =
   let* second = snapshot g 81 0 in
   let* lobby = snapshot h 80 0 in
   let* () = play h 80 1 lobby C.deal in
-  let* dealt = snapshot h 80 1 in
+  let* dealt = confirmed h 80 1 in
   let* _ = snapshot g 81 0 in
   let* () = play h 80 2 dealt C.fold in
-  let* host = snapshot h 80 2 in
+  let* host = confirmed h 80 2 in
   let* guest = snapshot g 81 0 in
   let* _ = custom h 80 "archive" in
   let* _ = custom g 81 "archive" in
@@ -541,6 +554,31 @@ let queued_restart store =
   check "reclaimed guest" (member "host" (member "room" (state rebound)) = `Bool false);
   let* () = close h in
   close g
+
+let back_to_back () =
+  let handler = Middleware.websocket (runtime ()) in
+  let* h = connect handler in
+  let* g = connect handler in
+  let* () = attach h 90 (intent "host") in
+  let* first = snapshot h 90 0 in
+  let* () = attach g 91 (join first) in
+  let* _ = snapshot g 91 0 in
+  let* lobby = snapshot h 90 0 in
+  let* () = play h 90 1 lobby C.deal in
+  let* dealt = snapshot h 90 1 in
+  let next = request dealt C.raise_to in
+  let* () = ack h 90 None in
+  let* () = command h 90 2 next in
+  let* raised = confirmed h 90 2 in
+  let* _ = snapshot g 91 0 in
+  let* peer = snapshot g 91 0 in
+  check "immediate raise from pre-ack view"
+    (member "currentBet" (game raised) = `Int 60 && member "currentBet" (game peer) = `Int 60);
+  let* () = send g ["type", `String "ping"] in
+  let* pong = receive g in
+  check "no peer ack" (member "type" pong = `String "pong");
+  let* () = close g in
+  close h
 
 let mounted prefix =
   let runtime = runtime () in
@@ -572,13 +610,12 @@ let mounted prefix =
   let* lobby = snapshot h 30 0 in
   let* _ = receive g in
   let* () = play h 30 1 lobby C.deal in
-  let* host = snapshot h 30 1 in
+  let* host = confirmed h 30 1 in
   let* guest = receive g in
   let table = Hashtbl.find PokerRoom.tables (code first) in
   check "one game" (table.game.handNumber = 1 && PokerRoom.count table = 2);
   let* () = Lwt.join [command h 30 2 (request host C.raise_to); M.send (fst g) C.raise_to] in
-  let* () = ack h 30 None in
-  let* after = snapshot h 30 2 in
+  let* after = confirmed h 30 2 in
   let chips game = member "players" game |> index 0 |> member "chips" |> to_int in
   check "single debit" (chips (game after) = chips (game host) - 50 &&
                         chips (member "game" guest) = 980 && table.game.currentBet = 60);

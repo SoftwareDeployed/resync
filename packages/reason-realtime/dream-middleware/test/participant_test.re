@@ -843,7 +843,95 @@ let missing_slot = () => without_secrets(() => {
   P.stop(s);
 });
 
+/* Both viewers serialize with the same owner. A client may dispatch its
+   next revision-checked action as soon as it sees the previous ack. */
+let command_output = mode => {
+  let serial = Lwt_mutex.with_lock(Lwt_mutex.create());
+  let revision = ref(0);
+  let (peer, peers, _, _) = owner(~scope={...Guard_contract.alice, principal: "bob"}, ());
+  let (p, peer_frames, _) = capture(bind(peer, b =>
+    {...b, serial, load_snapshot: () => Lwt.return(`Int(revision^))}));
+  ignore(peer_frames());
+  let (sender, targets, _, _) = owner();
+  let fail_view = ref(false);
+  let config = bind(sender, b => {
+    let target = Hashtbl.find(targets, "p.a");
+    let publish = () => {
+      check("current generation", target.generation == Hashtbl.find(targets, "p.a").generation);
+      switch (mode) {
+      | `Leave => target.finish(Left)
+      | `Exception => failwith(secret)
+      | _ =>
+        fail_view := mode == `SnapshotFailure;
+        target.refresh();
+        Hashtbl.find(peers, "p.a").refresh();
+        if (mode == `Events) {target.emit(`String("notice"))};
+      };
+      Lwt.return_unit;
+    };
+    {...b, serial,
+      load_snapshot: () => fail_view^ ? Lwt.fail_with(secret) : Lwt.return(`Int(revision^)),
+      execution: {...b.execution, apply: (_, action) =>
+        if (action != `Int(revision^)) {
+          Lwt.return(Mutation_result.Ack(Error("stale_revision")));
+        } else {
+          incr(revision);
+          if (mode == `Apply) {
+            let* () = publish();
+            Lwt.return(Mutation_result.Ack(Ok(())));
+          } else {Lwt.return(Mutation_result.Ack_after_commit(publish))};
+        },
+      },
+    };
+  });
+  let (s, frames, _) = capture(config);
+  ignore(frames());
+  let snapshot = (last_processed, value) => J.from_string(Frame.private_snapshot(
+    ~channel="p.a", ~last_processed, ~credential=Keep, `Int(value)));
+  let run = (sequence, seen) => {
+    Lwt_main.run(P.command(s, cmd(~action=`Int(seen), sequence)));
+    frames();
+  };
+  let first = run(1, 0);
+  switch (mode) {
+  | `Leave => check("leave ack before terminal", first == [ack(1), terminal("left")])
+  | `Exception => check("publish failed after commit", first == [ack(1), terminal("resync")])
+  | `SnapshotFailure =>
+    check("no ack without updated view", first == [terminal("resync")]);
+    fail_view := false;
+    let (next, take, _) = capture(config);
+    check("reattach sees commit", List.map(Frame.field("lastProcessed"), take()) == [Some(`Int(1))]);
+    P.stop(next);
+  | `Events =>
+    check("events before ack", List.map(Frame.text("type"), first)
+      == [Some("snapshot"), Some("custom"), Some("ack")])
+  | `Next =>
+    let rec at_ack = (seen, messages) => switch (messages) {
+    | [head, ..._] when head == ack(1) => seen
+    | [head, ...rest] => at_ack(J.Util.to_int(J.Util.member("payload", head)), rest)
+    | [] => failwith("missing ack")
+    };
+    check("next revision accepted", run(2, at_ack(0, first)) == [snapshot(2, 2), ack(2)]);
+  | `Apply | `Publish =>
+    check("sender view with settled position before ok", first == [snapshot(1, 1), ack(1)]);
+    check("peer view with independent position", peer_frames() == [snapshot(0, 1)]);
+    check("duplicate only replays ok", run(1, 0) == [ack(1)]);
+    check("conflict order", run(1, 1) == [
+      ack(~error="Action ID already used for another request", 1), terminal("resync"),
+    ]);
+  };
+  P.stop(s);
+  P.stop(p);
+};
+
 let suite = ("participants", [
+  Alcotest.test_case("apply refresh before ok", `Quick, () => command_output(`Apply)),
+  Alcotest.test_case("publish refresh before ok", `Quick, () => command_output(`Publish)),
+  Alcotest.test_case("sender events before ok", `Quick, () => command_output(`Events)),
+  Alcotest.test_case("next revision at ack", `Quick, () => command_output(`Next)),
+  Alcotest.test_case("leave ack before terminal", `Quick, () => command_output(`Leave)),
+  Alcotest.test_case("publish exception after commit", `Quick, () => command_output(`Exception)),
+  Alcotest.test_case("refresh failure after commit", `Quick, () => command_output(`SnapshotFailure)),
   Alcotest.test_case("commands before select and after finish", `Quick, missing_slot),
   Alcotest.test_case("replacement beats waiting command", `Quick, waiting_command),
   Alcotest.test_case("replacement follows executing command", `Quick, executing_command),

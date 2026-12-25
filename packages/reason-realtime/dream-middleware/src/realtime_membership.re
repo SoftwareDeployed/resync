@@ -260,7 +260,12 @@ module Private = {
         let* result = Realtime_actions.command(execution, frame);
         let ack = (~error=?, status) =>
           if (current(s, slot)) {
-            send(s, Frame.ack(~channel, ~action_id=frame.action_id, ~status, ~error?, ()));
+            let reply = Frame.ack(~channel, ~action_id=frame.action_id, ~status, ~error?, ());
+            /* The next command can use the confirmed view as soon as ok
+               arrives. Never stage behind a terminal that ends the FIFO. */
+            if (status == "ok" && !slot.finishing && !Queue.is_empty(slot.pending)) {
+              enqueue(s, channel, slot, Event(reply));
+            } else {send(s, reply)};
           };
         let resync = () => if (!slot.finishing) {retire(s, channel, slot, Some(Resync))};
         switch (result) {
@@ -277,7 +282,15 @@ module Private = {
         | Ack(Ok(())) => ack("ok"); Lwt.return_unit
         | Ack_after_commit(publish) =>
           /* Delivery loss never suppresses an already committed effect. */
-          Lwt.finalize(() => {ack("ok"); Lwt.return_unit}, publish)
+          let* () = Lwt.catch(publish, exn => {
+            /* The commit is known even if its notification failed. */
+            if (current(s, slot)) {
+              send(s, Frame.ack(~channel, ~action_id=frame.action_id, ~status="ok", ()));
+            };
+            Lwt.fail(exn);
+          });
+          ack("ok");
+          Lwt.return_unit;
         };
       })
     | _ => reject(s, channel, Resync); Lwt.return_unit

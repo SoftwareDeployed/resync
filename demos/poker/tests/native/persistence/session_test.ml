@@ -372,6 +372,7 @@ let solo store mode =
       check "solo local parity" (R.state view = state && member "status" (R.payload view) = status);
       let* _ = R.custom s 40 "archive" in
       let* () = R.play s 40 1 view {|{"version":1,"type":"restart"}|} in
+      let* () = R.ack s 40 None in
       let* reset = R.snapshot s 40 1 in
       check "explicit clear" (List.assoc "credential" (to_assoc reset) = `Null);
       let revision frame = member "revision" (R.payload frame) |> to_int in
