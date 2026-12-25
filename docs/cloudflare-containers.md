@@ -56,13 +56,23 @@ subscribes to public status. The stateless edge transport refuses private
 selections. `RealtimeHub` can answer pings itself; its pong proves nothing
 about Dream or the game session.
 
-The poker Chromium suite's paused-server scenarios exercise both transports
-locally: while Dream is stopped there are no more pongs and the client times
-out (a pending private command can hit its ack deadline first). This does
-not test a Worker. Before rollout, repeat through the real staging Worker
-with a connected, idle test seat on each transport. Keep the Worker running
+At root and under `/demos/poker`, the native deployment test checks the
+server-rendered mount marker (absent at root), asset references, upstream
+asset and readiness routes, and both WebSocket upgrades. It does not run
+the hydrated page's socket or readiness requests.
+
+With Dream paused and an action in flight, the local poker Chromium suite
+checks time to disconnect from the last pong on the bridge, but from command
+submission on `resync` (the shorter ack deadline). The persisted scenarios
+check disconnection and recovery, not that pong counts stop. None of these
+checks establishes pong origin behind a Worker.
+
+Before rollout, test each transport through the real staging Worker with
+an idle, connected seat confirmed saved at a PostgreSQL-backed table.
+Memory-only tables release seats on disconnect. Keep the Worker running
 and pause only Dream. Require no further application pongs or snapshots and
-a heartbeat timeout. Resume Dream and verify reconnect and seat restore.
+a heartbeat timeout. Resume Dream, click **Reconnect** (the bridge reloads
+the page; `resync` starts a new binding) and verify the same seat returns.
 Check the upstream path, Host, Origin and instance without recording frames.
 
 ## Persistence
