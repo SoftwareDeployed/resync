@@ -40,7 +40,7 @@ module Lease = {
       let timer = t.sleep(max(0., at -. t.now()));
       t.timer = Some(timer);
       let* () = timer;
-      if (t.timer === None || !Option.fold(~none=false, ~some=x => x === timer, t.timer)) {
+      if (!Option.fold(~none=false, ~some=x => x === timer, t.timer)) {
         Lwt.return_unit;
       } else {
         t.timer = None;
@@ -128,6 +128,43 @@ let rec receive = (~handle, ~detach, websocket, id, channels) => {
     receive(~handle, ~detach, websocket, id, next);
   };
 };
+
+/* Private handlers never pass application exceptions to Dream's logger.
+   The close path fences synchronously, even during a noncancelable commit. */
+let managed = (~setup, request) =>
+  Dream.websocket(~close=false, socket => {
+    let id = opened();
+    let stopped = ref(false);
+    let cleanup = ref(() => Lwt.return_unit);
+    let stop = code =>
+      if (!stopped^) {
+        stopped := true;
+        detached(id);
+        Lwt.async(() => Lwt.catch(cleanup^, _ => Lwt.return_unit));
+        Lwt.async(() => Lwt.catch(() => Dream.close_websocket(~code, socket), _ => Lwt.return_unit));
+      };
+    Lwt.catch(() => {
+      let delivery = Delivery.create(~write=send(socket),
+        ~on_failure=() => {stop(1011); Lwt.return_unit}, ());
+      let (handle, detach) = setup(request, socket, id, delivery, stop);
+      cleanup := detach;
+      let rec loop = channels =>
+        if (stopped^) {Lwt.return_unit} else {
+          let* input = Dream.receive(socket);
+          switch (input) {
+          | None | Some("") => stop(1000); Lwt.return_unit
+          | Some(_) when stopped^ => Lwt.return_unit
+          | Some(payload) when String.length(payload) > 16777216 =>
+            stop(1009); Lwt.return_unit
+          | Some(payload) =>
+            let* channels = handle(channels, payload);
+            let* () = Lwt.pause();
+            loop(channels);
+          };
+        };
+      loop([]);
+    }, _ => {stop(1011); Lwt.return_unit});
+  });
 
 let websocket = (~handle, ~detach, request) =>
   Dream.websocket(~close=false, socket => {

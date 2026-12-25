@@ -14,6 +14,7 @@ type dispatch_mutation = Actions.dispatch_mutation
 
 type t = {
   membership : Membership.t;
+  participants : Membership.participants option;
   resolve_subscription : Dream.request -> string -> string option Lwt.t;
   load_snapshot : Dream.request -> string -> string Lwt.t;
   snapshot_revision : (channel:string -> Yojson.Basic.t -> int option) option;
@@ -21,7 +22,7 @@ type t = {
   media : (Dream.request -> string -> string -> (unit, string) result Lwt.t) option;
 }
 
-let create ~adapter ~resolve_subscription ~load_snapshot ?snapshot_revision ?handle_mutation
+let create ?participants ~adapter ~resolve_subscription ~load_snapshot ?snapshot_revision ?handle_mutation
     ?handle_mutation_without_db ?dispatch_mutation ?validate_mutation
     ?handle_media ?handle_disconnect
     ?action_store ?authorize_action ?scoped_action_store
@@ -51,7 +52,12 @@ let create ~adapter ~resolve_subscription ~load_snapshot ?snapshot_revision ?han
       ~handle_mutation_without_db ~dispatch_mutation ~validate_mutation
   in
   let media = Option.map (fun handler -> handler broadcast) handle_media in
-  { membership; resolve_subscription; load_snapshot; snapshot_revision; execute; media }
+  { membership; participants; resolve_subscription; load_snapshot; snapshot_revision; execute; media }
+
+let private_channel t channel =
+  match t.participants with
+  | None -> false
+  | Some config -> config.private_channel channel
 
 let custom_event = Frame.custom_event
 let patch_event ?event_id ?revision data =
@@ -72,6 +78,7 @@ let send_to_channel t = Membership.send_to_channel t.membership
 let channels_for_websocket t = Membership.channels_for t.membership
 
 let subscribe_websocket ?(connection_id = 0) t request websocket channel =
+  if private_channel t channel then Lwt.return_none else
   Membership.subscribe t.membership ~connection_id
     ~load_snapshot:(t.load_snapshot request) ?snapshot_revision:t.snapshot_revision websocket channel
 
@@ -121,8 +128,32 @@ let handle_message t request websocket connection_id channels message =
     ~unsubscribe:(fun channel ->
       remove_websocket_from_channel ~connection_id t channel websocket)
 
+let setup t config request socket id delivery stop =
+  let module P = Membership.Private in
+  let participant = P.create ~config ~delivery ~close:stop in
+  Membership.manage t.membership id delivery;
+  let detach () =
+    P.stop participant;
+    Membership.release t.membership id;
+    Membership.detach t.membership socket
+  in
+  let handle channels payload =
+    Connection.received ~channels:(Membership.count t.membership);
+    let frame = Frame.parse_managed ~private_channel:config.private_channel payload in
+    Dispatch.handle ~participant ~protocol_error:stop
+      ~resolve:t.resolve_subscription ~execute:t.execute ~media:t.media
+      ~send:(Delivery.enqueue delivery)
+      ~close:(fun () -> Lwt.map (fun () -> stop 1000) (Delivery.finish delivery))
+      ~subscribe:(subscribe_websocket ~connection_id:id t request socket)
+      ~unsubscribe:(fun channel -> remove_websocket_from_channel t channel socket)
+      request channels frame
+  in
+  handle, detach
+
 let websocket t =
-  Connection.websocket ~handle:(handle_message t)
+  match t.participants with
+  | Some config -> Connection.managed ~setup:(setup t config)
+  | None -> Connection.websocket ~handle:(handle_message t)
     ~detach:(fun ws connection_id -> detach_websocket ~connection_id t ws)
 
 let route path t = Dream.get path (websocket t)

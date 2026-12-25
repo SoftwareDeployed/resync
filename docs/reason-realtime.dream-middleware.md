@@ -351,46 +351,124 @@ Upgrade Dream and the edge before enabling new multiplexed writers. An older
 server may acknowledge on the wrong channel; the client ignores that reply
 rather than settling the wrong caller.
 
-### Private subscriptions (planned)
+### Private subscriptions
 
-The [Resync migration plan](poker-realtime-plan.md) adds privacy and
-participant lifecycle to ordinary subscriptions on the shared WebSocket.
-It does not require a separate session runtime or a second action ledger.
-UUID routing, scoped guards and per-subscription event deduplication are available. Participant attachment and command handling on the shared socket are still planned.
+Pass optional `~participants: Realtime_membership.participants` to
+`Middleware.create` or `Server_builder.with_middleware`. Without it attach
+and command are ignored. Route sockets directly to Dream. Stateless edge
+rejects private selections, including aliases.
 
-**Authorization and delivery.** A `select` identifies a subscription; it
-does not grant access. Authenticate the participant before sending a
-viewer-specific snapshot. Keep credentials out of URLs, selection strings
-and channel names. Route commands, acknowledgements and private events to
-the authorized subscription, never to whichever channel subscribed last.
+```reason
+/* Realtime_frame */
+type credential = Keep | Clear | Replace(Yojson.Basic.t);
+/* Realtime_actions */
+type db = (module Caqti_lwt.CONNECTION);
+type execution = {
+  cursor: Action_guard.cursor,
+  authorize: Action_guard.authorize,
+  with_claim: (Action_claim.t, option(db) => Lwt.t(Mutation_result.t)) => Lwt.t(Mutation_result.t),
+  apply: (option(db), Yojson.Basic.t) => Lwt.t(Mutation_result.t),
+};
 
-**Duplicate handling.** Resync handles three distinct concerns:
+/* Action_guard */
+type authorize = unit => Lwt.t(result(Action_claim.scope, string));
+let cursor: (~scope: Action_claim.scope, ~last_processed: int) => cursor;
+let last_processed: cursor => int;
 
-| Field | Purpose |
-| --- | --- |
-| `actionId` | The store generates one opaque UUID per dispatch. Mutations and commands use it as the idempotency key. A retry keeps it; a new dispatch gets a new UUID. |
-| `eventId` | The producer assigns one ID per patch or custom event. Each subscriber filters repeat deliveries within a bounded window. One action can emit several distinct events. |
-| `sequence` or revision | Detect gaps and stale commands independently of either ID. The application still checks whether a move is legal on the current turn. |
+/* Realtime_membership */
+type generation;
+type reason = Invalid_attach | Denied | Busy | Revoked | Idle | Resync | Left | Replaced;
+type target = {
+  channel: string,
+  generation: generation,
+  current: unit => bool,
+  emit: Yojson.Basic.t => unit,
+  refresh: (~credential: Realtime_frame.credential=?, unit) => unit,
+  finish: reason => unit,
+};
+type binding = {
+  credential: Realtime_frame.credential,
+  load_snapshot: unit => Lwt.t(Yojson.Basic.t),
+  execution: Realtime_actions.execution,
+  serial: (unit => Lwt.t(unit)) => Lwt.t(unit),
+  detach: unit => Lwt.t(unit),
+};
+type participants = {
+  private_channel: string => bool,
+  attach: (Dream.request, target, Yojson.Basic.t) => Lwt.t(result(binding, reason)),
+  lease_ms: int,
+};
+let participants: (
+  ~lease_ms: int=?,
+  ~private_channel: string => bool,
+  ~attach: (Dream.request, target, Yojson.Basic.t) => Lwt.t(result(binding, reason)),
+  unit,
+) => participants;
+```
 
-Commands use the same UUID validation as mutations. Send `sequence` as its
-own field, never as a suffix on `actionId`.
+Example using an application owner that authenticates and reserves an
+occupancy and compares generations before releasing it:
 
-After authorization, the shared `Action_store` guard scopes each key to the
-authenticated participant and resource. Matching duplicates share one
-execution and return the original success or rejection without repeating
-broadcasts. Reusing the key for a different operation or payload is an error.
-For durable writes, commit the outcome and effect in the same transaction.
-Protection lasts only while the record is retained; in-memory records do not
-survive a restart.
+```reason
+module M = Realtime_membership;
+let participants = M.participants(
+  ~private_channel=String.starts_with(~prefix="room."),
+  ~attach=(request, target, payload) => {
+    let* seat = Owner.reserve(request, target, payload);
+    switch (seat) {
+    | None => Lwt.return(Error(M.Denied))
+    | Some(seat) => Lwt.return(Ok({
+        M.credential: Keep,
+        serial: task => Owner.serial(seat, task),
+        detach: () => Owner.release(seat, target.generation),
+        load_snapshot: () => Owner.view(seat),
+        execution: {
+          cursor: Owner.cursor(seat),
+          authorize: () => Owner.authorize(seat, target.generation),
+          with_claim: (claim, run) =>
+            In_memory_action_store.with_claim(receipts, claim, () => run(None)),
+          apply: (_, action) => Owner.apply(seat, action),
+        },
+      }))
+    };
+  }, ());
+let runtime = Middleware.create(~participants, ~adapter, ~resolve_subscription, ~load_snapshot, ());
+```
 
-**Disconnects and recovery.** Unsubscribing releases only that participant.
-A late disconnect must not evict a replacement or interrupt sibling
-subscriptions. The existing `handle_disconnect` callback still applies when
-the last subscriber leaves a channel.
-
-If a bet's acknowledgement is lost, the bet may already have committed.
-`PrivateOnline` must not resend it automatically. Reconnect, reauthorize
-and load a fresh snapshot before enabling play.
+* Reserve the entire namespace. Use a fresh public `namespace.<32 lowercase hex>`
+  channel per attempt, never a credential. Select reserves only (32 slots per
+  socket); ordinary resolution, snapshots, broadcast, media and mutations
+  cannot access a binding. Send one `attach {channel,payload}` after select.
+  Authenticate before returning a binding and unwind partial reservations on
+  failure. Never log payloads, tokens, actions or hook exceptions.
+* The first frame is a full snapshot with channel, lastProcessed (0 initially),
+  optional credential and the viewer's payload. Keep omits credential,
+  Clear sends null, Replace sends a non-null value. Repeated active selects
+  and `target.refresh(~credential, ())` request full views, never patches.
+  `target.emit(data)` assigns a fresh eventId for one targeted custom event.
+  Queue refresh before finish to rotate a credential before replacement.
+* Serialize loads and commands with the resource owner via serial. Use
+  synchronous target methods inside the owner. Check `target.current()`
+  and compare generation before replacing or detaching. Unsubscribe, transport
+  loss, late attach completion and finish fence the target and call detach
+  once per successful binding. Ordinary last-listener callbacks remain separate.
+* `command {channel,actionId,sequence,action}` requires a UUID and a positive
+  safe integer. Authorize every attempt **before replay** using server-derived
+  principal and resource. Restore the cursor from authoritative storage.
+  Apply only fresh requests; return safe business codes (not the reserved
+  Action_claim conflict/unavailable codes). A rejection consumes a position.
+  Identical retained duplicates replay the ack without effects. Conflict sends
+  an error ack then resync; gaps, missing receipts, NoAck or exceptions end
+  with resync. Never retry an unknown outcome automatically.
+  Use Sql_action_store.with_claim on the same connection as durable writes,
+  passing Some(db) to the callback. Publish through Ack_after_commit even if
+  the sender has gone. Quarantine uncertain state and reload before reuse.
+* Terminal scoped error messages are invalid_attach, denied, busy, revoked,
+  idle, resync, left or replaced. Siblings survive logical termination.
+  Only ping renews the 15 s lease from first private select (override lease_ms);
+  expiry closes with 4000. Strict FIFO overflow (50 pending frames or 16 MiB),
+  timeout or failed write closes with 1011. A physical close affects all
+  subscriptions, not an in-flight commit.
 
 ### Mutation Example
 

@@ -29,7 +29,10 @@ let mutation = (~execute: Realtime_actions.t, ~channel, ~send, ~close, request, 
   | _ => Lwt.return_unit
   };
 
+module P = Realtime_membership.Private;
+
 let handle = (
+  ~participant=?, ~protocol_error=?,
   ~resolve, ~execute, ~media, ~send, ~close, ~subscribe, ~unsubscribe,
   request, channels, frame,
 ) => {
@@ -40,7 +43,30 @@ let handle = (
   let without = channel => List.filter(c => c != channel, channels);
   let unchanged = () => Lwt.return(channels);
 
-  switch (frame) {
+  let private_channel = channel => Option.fold(~none=false,
+    ~some=s => P.private_channel(s, channel), participant);
+  let invalid = () => {
+    Option.iter(stop => stop(1008), protocol_error);
+    unchanged();
+  };
+  switch (participant, frame) {
+  | (Some(s), _) when !P.live(s) => unchanged()
+  | (Some(s), Frame.Ping) when !P.ping(s) => unchanged()
+  | (Some(s), Select(channel)) when private_channel(channel) =>
+    P.select(s, channel); unchanged()
+  | (Some(s), Unsubscribe(channel)) when private_channel(channel) =>
+    P.unsubscribe(s, channel); unchanged()
+  | (Some(s), Attach(channel, payload)) when private_channel(channel) =>
+    P.attach(s, request, channel, payload); unchanged()
+  | (Some(s), Command(command)) when private_channel(command.channel) =>
+    let* () = P.command(s, command);
+    unchanged();
+  | (Some(s), InvalidPrivate(Some(channel)) | Mutation(Some(channel), _)
+              | InvalidMutation(Some(channel), _, _)) when private_channel(channel) =>
+    P.reject(s, channel, Resync); unchanged()
+  | (Some(_), (Malformed | InvalidPrivate(_) | Attach(_) | Command(_))) => invalid()
+  | (Some(s), Mutation(None, _)) when channels == [] && P.occupied(s) => unchanged()
+  | _ => switch (frame) {
   | Frame.Ping =>
     let* () = send(Frame.pong);
     unchanged();
@@ -48,6 +74,7 @@ let handle = (
     let* resolved = resolve(request, selection);
     switch (resolved) {
     | None => unchanged()
+    | Some(channel) when private_channel(channel) => invalid()
     | Some(channel) =>
       let* subscribed = subscribe(channel);
       switch (subscribed) {
@@ -91,5 +118,6 @@ let handle = (
     ));
     unchanged();
   | Attach(_) | Command(_) | InvalidPrivate(_) | Ignore => unchanged()
+    }
   };
 };

@@ -124,6 +124,26 @@ let parse = message =>
     | Yojson.Json_error(_) => Malformed
     };
 
+/* Only opted-in sockets use strict ping and addressed media handling.
+   Never route a media frame naming a private target to an ordinary head. */
+let parse_managed = (~private_channel, message) =>
+  if (message == "ping") {Ping} else {
+    try {
+      let json = Json.from_string(message);
+      switch (decode(json)) {
+      | Ping when json != `Assoc([("type", `String("ping"))]) => Ignore
+      | Media(_) as frame =>
+        switch (text("channel", json)) {
+        | Some(channel) when private_channel(channel) => Ignore
+        | _ => frame
+        }
+      | frame => frame
+      };
+    } {
+    | Yojson.Json_error(_) | Stack_overflow => Malformed
+    };
+  };
+
 let encode = fields => Json.to_string(`Assoc(fields));
 let pong = encode([("type", `String("pong"))]);
 let error = message => encode([("type", `String("error")), ("message", `String(message))]);
