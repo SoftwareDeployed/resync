@@ -116,6 +116,7 @@ type delivery =
   | Archive of Yojson.Safe.t
   | Replay_result of Yojson.Safe.t
   | Notice of string
+  | Quarantine
 
 let clock_event ~owner clock = envelope "clock" [ "clock", clock_json ~owner clock ]
 

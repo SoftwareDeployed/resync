@@ -8,16 +8,28 @@ let active : (string, unit) Hashtbl.t = Hashtbl.create 16
 type t = {
   store : PokerStore.t option;
   mutable log : Journal.t option;
+  mutable provisional : Journal.t option;
   mutable due_ms : int option;
   (* Only the same bounded, public events already sent to the decision rail. *)
   mutable recent : Yojson.Safe.t list;
 }
 
-let create store = { store; log = None; due_ms = None; recent = [] }
+let create store = { store; log = None; provisional = None; due_ms = None; recent = [] }
+
+(* Allocate the SQL scope before deal without saving an empty checkpoint. *)
+let prepare t store =
+  match t.provisional with
+  | Some log -> log
+  | None ->
+      let log = Journal.create store in
+      log.provisional <- Some (Dream.to_base64url (Dream.random 32));
+      t.provisional <- Some log;
+      log
 
 let release t =
   Option.iter (fun log -> Hashtbl.remove active (Journal.id log)) t.log;
   t.log <- None;
+  t.provisional <- None;
   t.recent <- [];
   t.due_ms <- None
 
@@ -40,16 +52,17 @@ let delay t =
 
 let publish t ~mode ~clock ~send ~game ~decision ~diagnostic notify =
   match t.store with
-  | None -> notify ()
+  | None -> Journal.defer notify
   | Some _ when game.PokerTypes.handNumber = 0 ->
       (match t.log with
-       | None -> notify ()
+       | None -> Journal.defer notify
        | Some log -> Journal.close log [send] (fun () -> release t; notify ()))
   | Some store ->
       let log = match t.log with
         | Some log -> log
         | None ->
-            let log = Journal.create store in
+            let log = prepare t store in
+            t.provisional <- None;
             if not (reserve t log) then failwith "Poker session unavailable";
             log in
       t.due_ms <- (if not clock.PokerClock.sitting_out && automatic game then

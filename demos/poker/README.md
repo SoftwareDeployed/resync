@@ -44,6 +44,19 @@ Docker Compose sets `DB_URL` to local PostgreSQL automatically. A standalone nat
 
 In a dedicated database, apply [poker.sql](server/sql/poker.sql) as the permanent owner. Grant the separate runtime login only schema usage and the four functions listed in the migration header. Do not grant table access. Keep parameter logging disabled. The application never runs DDL. For the opt-in integration test set `POKER_TEST_DB_URL` to a disposable local database with these grants (explicit loopback address or absolute Unix socket directory; no service or host overrides), then run `dune exec demos/poker/tests/native/persistence/session_test.exe`. No real model calls are made.
 
+For guarded commands and the persistence suite, also install the [scoped ledger](../../packages/reason-realtime/dream-middleware/sql/README.md) offline as owner **in that same database**. For a fresh database, from the repository root:
+
+```sh
+psql -X -v ON_ERROR_STOP=1 "$OWNER_DB_URL" \
+  -c 'CREATE SCHEMA ledger; SET search_path TO ledger' \
+  -f packages/reason-realtime/dream-middleware/sql/scoped_actions.sql \
+  -c 'GRANT USAGE ON SCHEMA ledger TO poker_app;
+      GRANT SELECT, INSERT, UPDATE ON ledger._resync_actions, ledger._resync_command_cursors TO poker_app;
+      ALTER ROLE poker_app SET search_path TO ledger;'
+```
+
+Use a trusted schema where the runtime cannot create objects. Verify the new login's search path and access to `txid_current()` and `txid_status(bigint)`. These grants are for the two ledger tables only, **never** the private `river_room` tables. Keep command cursors until the corresponding occupancy is permanently retired, even if receipts expire. The legacy bridge alone does not require this migration.
+
 Dream owns the live table. The journal commits the private checkpoint, clocks, memberships and redacted per-seat frames in one revision-checked transaction before publishing the state over the existing WebSocket. Retry uses the same operation ID. No transaction stays open while waiting for a player or Jev. Native `NOTIFY river_room` contains only game ID and revision. Keep a single active instance for live private tables: notifications are not a distributed room coordinator.
 
 A random credential in tab-local session storage resumes the seat. If the browser blocks those writes, the current navigation entry is the fallback. Neither the URL nor shared local storage contains a resume credential. PostgreSQL keeps its digest only. Invite links do not authorize replays. A seat cannot be attached twice. Explicit leave, reopening the lobby or restarting revokes access. On reconnect the server restores deadlines and resumes pending runouts and deals. The `archive` message lists only settled hands for this seat; `replay` reads one by hand number. Neither exposes the native deck or credentials.
@@ -179,4 +192,4 @@ demos/poker/
   tests/native/       Dune/Alcotest engine, Jev validation, and stream protocol regressions
 ```
 
-`PokerEngine` owns all state transitions on the native server and exposes `legalOptions`; human stream intents, Jev answers, and local computer decisions all go through the same `applyAction` validation. `server/src/protocol/PokerProtocol.ml` owns the versioned wire format, public privacy projection, exact native snapshots, and direct native-to-Jev adapter. `server/src/jev/JevDecision.ml` owns upstream question construction, answer validation, and chip sizing without duplicating betting or settlement rules. `server/src/PokerStream.ml` owns per-connection scheduling, cancellation, fallback, and next-hand timers.
+`PokerEngine` owns all state transitions on the native server and exposes `legalOptions`; human stream intents, Jev answers, and local computer decisions all go through the same `applyAction` validation. `server/src/protocol/PokerProtocol.ml` owns the versioned wire format, public privacy projection, exact native snapshots, and direct native-to-Jev adapter. `server/src/jev/JevDecision.ml` owns upstream question construction, answer validation, and chip sizing without duplicating betting or settlement rules. `server/src/PokerOwner.ml` owns admissions, viewer events, scheduling, cancellation, fallback, and next-hand timers. `server/src/PokerStream.ml` adapts the v1 socket and its transport lease.

@@ -7,7 +7,7 @@
  (wrapped false)
  (modules :standard \ session_test owner_test)
  (libraries
-  poker_native poker_protocol poker_jev
+  poker_native poker_protocol poker_jev reason_realtime_dream_middleware
   caqti-driver-postgresql caqti.classic caqti-lwt.unix digestif
   dream dream-pure yojson lwt.unix mtime.clock)
  (modes native))

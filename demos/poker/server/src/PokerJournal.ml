@@ -13,6 +13,8 @@ type t = {
   mutable pending : unit Lwt.t;
   mutable failed : bool;
   mutable closed : bool;
+  mutable guarded : bool;
+  mutable provisional : string option;
 }
 
 type loaded = {
@@ -37,7 +39,7 @@ let id journal = journal.id
 
 let make store id revision members snapshot =
   { store; id; revision; members; snapshot; pending = Lwt.return_unit;
-    failed = false; closed = false }
+    failed = false; closed = false; guarded = false; provisional = None }
 
 let create store = make store (random_id ()) 0 [] None
 
@@ -68,46 +70,120 @@ let rec await_writes hash =
 
 let deliver send text = try send text with _ -> ()
 
-let enqueue journal ~members ~checkpoint ~events ~diagnostic ~sends publish =
-  let previous = journal.pending in
-  let affected = journal.members @ members in
-  journal.members <- members;
-  let operation = random_id () in
-  let work =
-    (* Install the tail before invoking even a synchronous store or callback. *)
-    let* () = Lwt.pause () in
-    let* () = previous in
-    if journal.failed then Lwt.return_unit
-    else Lwt.catch (fun () ->
-        let revision = journal.revision in
-        let member (seat, hash) = `Assoc [ "seat", `Int seat; "digest", `String hash ] in
-        let payload = `Assoc [
-          "id", `String journal.id; "operation", `String operation;
-          "revision", `Int revision; "checkpoint", checkpoint;
-          "members", `List (List.map member members); "events", `List events;
-          "diagnostic", Option.value diagnostic ~default:`Null ] in
-        (* A lost response is indistinguishable from a failed transaction.
-           Retry the identical operation, never a new write at a newer revision. *)
-        let commit () = PokerStore.save journal.store payload in
-        let* committed = Lwt.catch commit (fun _ -> commit ()) in
-        if committed <> revision + 1 then Lwt.fail_with "Unexpected poker revision"
-        else begin
-          journal.revision <- committed;
-          publish ()
-        end)
-      (fun _ ->
-         journal.failed <- true;
-         let error = Protocol.Notice "Could not save this table. Reload to reconnect." in
-         List.iter (fun send -> deliver send error) sends;
-         Lwt.return_unit)
-  in
-  journal.pending <- work;
+(* A restore SELECT can start before a write, but finish after the writer
+   has been evicted. Invalidate just those overlapping reads by digest. *)
+let reading : (string, bool ref list) Hashtbl.t = Hashtbl.create 16
+
+let track work affected =
+  List.iter (fun (_, hash) ->
+      Option.iter (List.iter (fun stale -> stale := true)) (Hashtbl.find_opt reading hash)) affected;
   List.iter (fun (_, hash) -> Hashtbl.replace writing hash work) affected;
   Lwt.on_success work (fun () ->
       List.iter (fun (_, hash) ->
           match Hashtbl.find_opt writing hash with
           | Some current when current == work -> Hashtbl.remove writing hash
           | _ -> ()) affected)
+
+(* A command holds the moving tail from before SQL claim until confirmation.
+   Capture only synchronous engine callbacks, never I/O or timer continuations. *)
+type write = {
+  journal : t;
+  payload : Yojson.Safe.t;
+  revision : int;
+  publish : unit -> unit Lwt.t;
+}
+
+type batch = {
+  barrier : unit Lwt.t;
+  release : unit Lwt.u;
+  mutable logs : t list;
+  writes : write Queue.t;
+  notifications : (unit -> unit) Queue.t;
+}
+
+let capture : batch Lwt.key = Lwt.new_key ()
+let staging () = Option.is_some (Lwt.get capture)
+let defer f = match Lwt.get capture with
+  | None -> f ()
+  | Some batch -> Queue.add f batch.notifications
+
+let fence batch journal =
+  if journal.pending != batch.barrier then begin
+    journal.guarded <- true;
+    journal.pending <- batch.barrier;
+    batch.logs <- journal :: batch.logs;
+    track batch.barrier journal.members
+  end
+
+let begin_command log =
+  let barrier, release = Lwt.wait () in
+  let batch = { barrier; release; logs = []; writes = Queue.create (); notifications = Queue.create () } in
+  Option.iter (fence batch) log;
+  batch
+
+let finish batch ~failed =
+  List.iter (fun log ->
+      log.guarded <- false;
+      if failed then log.failed <- true) batch.logs;
+  Lwt.wakeup_later batch.release ()
+
+let commit_on db batch =
+  Lwt_list.iter_s (fun write ->
+      let* revision = PokerStore.save_on db write.payload in
+      if revision <> write.revision + 1 then Lwt.fail_with "Unexpected poker revision"
+      else Lwt.return_unit) (List.of_seq (Queue.to_seq batch.writes))
+
+let publish batch =
+  Queue.iter (fun write ->
+      write.journal.revision <- write.revision + 1;
+      Lwt.async write.publish) batch.writes;
+  Queue.iter (fun f -> f ()) batch.notifications
+
+let enqueue journal ~members ~checkpoint ~events ~diagnostic ~sends publish =
+  let previous = journal.pending in
+  let affected = journal.members @ members in
+  journal.members <- members;
+  let operation = random_id () in
+  let stage () =
+    let revision = journal.revision in
+    let member (seat, hash) = `Assoc [ "seat", `Int seat; "digest", `String hash ] in
+    let payload = `Assoc [
+      "id", `String journal.id; "operation", `String operation;
+      "revision", `Int revision; "checkpoint", checkpoint;
+      "members", `List (List.map member members); "events", `List events;
+      "diagnostic", Option.value diagnostic ~default:`Null ] in
+    { journal; payload; revision; publish }
+  in
+  match Lwt.get capture with
+  | Some batch ->
+      fence batch journal;
+      track batch.barrier affected;
+      Queue.add (stage ()) batch.writes
+  | None ->
+      let work =
+        (* Install the tail before invoking even a synchronous store or callback. *)
+        let* () = Lwt.pause () in
+        let* () = previous in
+        if journal.failed then Lwt.return_unit
+        else Lwt.catch (fun () ->
+            let { payload; revision; _ } = stage () in
+            (* A lost response is indistinguishable from a failed transaction.
+               Retry the identical operation, never a new write at a newer revision. *)
+            let commit () = PokerStore.save journal.store payload in
+            let* committed = Lwt.catch commit (fun _ -> commit ()) in
+            if committed <> revision + 1 then Lwt.fail_with "Unexpected poker revision"
+            else begin
+              journal.revision <- committed;
+              publish ()
+            end)
+          (fun _ ->
+             journal.failed <- true;
+             let error = Protocol.Notice "Could not save this table. Reload to reconnect." in
+             List.iter (fun send -> deliver send error) sends;
+             Lwt.return_unit)
+      in
+      journal.pending <- work;
+      track work affected
 
 let save ?diagnostic journal ~meta ~players ~(game : PokerTypes.game) ~decision (notify : unit -> unit) =
   if not journal.failed && not journal.closed then begin
@@ -119,7 +195,9 @@ let save ?diagnostic journal ~meta ~players ~(game : PokerTypes.game) ~decision 
         let hash = match List.assoc_opt seat journal.members with
           | Some hash -> hash
           | None ->
-              let token = Dream.to_base64url (Dream.random 32) in
+              let token = match journal.provisional with
+                | Some token -> journal.provisional <- None; token
+                | None -> Dream.to_base64url (Dream.random 32) in
               issued := (send, token) :: !issued;
               digest token in
         seat, hash) players in
@@ -143,7 +221,8 @@ let save ?diagnostic journal ~meta ~players ~(game : PokerTypes.game) ~decision 
             (* A summary read failure cannot undo a committed hand. *)
             Lwt.catch (fun () ->
                 let+ text = archive journal.store (List.assoc seat members) in
-                deliver send text)
+                if not journal.closed && List.assoc_opt seat journal.members = List.assoc_opt seat members then
+                  deliver send text)
               (fun _ -> Lwt.return_unit)) players)
   end
 
@@ -179,9 +258,19 @@ let decode store hash row =
 
 let load store ~token =
   let hash = digest token in
-  let* () = await_writes hash in
-  let+ row = PokerStore.load store hash in
-  Option.map (decode store hash) row
+  let readers () = Option.value (Hashtbl.find_opt reading hash) ~default:[] in
+  let rec read () =
+    let* () = await_writes hash in
+    let stale = ref false in
+    Hashtbl.replace reading hash (stale :: readers ());
+    let* row = Lwt.finalize (fun () -> PokerStore.load store hash) (fun () ->
+        (match List.filter ((!=) stale) (readers ()) with
+         | [] -> Hashtbl.remove reading hash
+         | rest -> Hashtbl.replace reading hash rest);
+        Lwt.return_unit) in
+    if !stale then read () else Lwt.return (Option.map (decode store hash) row)
+  in
+  read ()
 
 let authorized journal seat hash =
   not journal.failed && not journal.closed && List.assoc_opt seat journal.members = Some hash

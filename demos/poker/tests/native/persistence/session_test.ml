@@ -371,5 +371,7 @@ let () =
   let store = PokerStore.create url in
   Lwt_main.run (Lwt_unix.with_timeout 12. (fun () ->
       let* () = PokerStore.check store in
+      if Array.length Sys.argv = 2 && Sys.argv.(1) = "retry" then CommandCases.retry store
+      else let* () = CommandCases.run ~store () in
       Lwt.join [heartbeat_restore store; heartbeat_fold store; private_game store; reopen_lobby store;
                 solo store "local"; solo store "jev"; solo store "fallback"]))

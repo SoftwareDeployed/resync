@@ -14,6 +14,8 @@ type table = {
   mutable persist : ((unit -> unit) -> unit) option;
   mutable disposed : bool;
   mutable revision : int;
+  mutable identity : string option;
+  serial : Lwt_mutex.t;
 }
 
 type member = { table : table; seat : int }
@@ -188,7 +190,7 @@ let sit table seat connection =
   Ok { table; seat }
 
 let create ~after_hand ~code ~seats ~host ~game =
-  { code; after_hand; seats; host; game; persist = None; disposed = false; revision = 0 }
+  { code; after_hand; seats; host; game; persist = None; disposed = false; revision = 0; identity = None; serial = Lwt_mutex.create () }
 
 let host_with setup ~after_hand ~code ~send ~clock =
   if Hashtbl.mem tables code then Error "Could not open a table. Please try again."

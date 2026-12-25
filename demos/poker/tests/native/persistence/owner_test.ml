@@ -72,4 +72,4 @@ let run () =
   print_endline "Owner: admission, projection, v1 bytes, preconditions and release OK";
   Lwt.return_unit
 
-let () = Lwt_main.run (run ())
+let () = Lwt_main.run (let* () = run () in CommandCases.run ())

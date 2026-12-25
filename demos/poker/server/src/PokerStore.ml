@@ -16,6 +16,13 @@ let create url : t =
   | _ -> invalid_arg "Poker requires a PostgreSQL DB_URL"
 
 (* Keep credentials, checkpoints and driver diagnostics out of application logs. *)
+let with_connection (pool : t) f =
+  let* result = Caqti_lwt_unix.Pool.use (fun db ->
+      let+ value = f db in Ok value) pool in
+  match result with
+  | Ok value -> Lwt.return value
+  | Error _ -> Lwt.fail_with "Poker database connection failed"
+
 let find (pool : t) query params =
   let* result =
     Caqti_lwt_unix.Pool.use
@@ -42,6 +49,12 @@ let check pool =
 
 let save_query =
   Caqti_type.(redacted string ->! int) "SELECT river_room.save($1::jsonb)"
+
+let save_on (module Db : Caqti_lwt.CONNECTION) (change : Yojson.Safe.t) =
+  let* result = Db.find save_query (Yojson.Safe.to_string change) in
+  match result with
+  | Ok value -> Lwt.return value
+  | Error _ -> Lwt.fail_with "Poker journal write failed"
 
 let save pool (change : Yojson.Safe.t) =
   find pool save_query (Yojson.Safe.to_string change)

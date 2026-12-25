@@ -7,10 +7,11 @@ let think_time = PokerPace.target_ms ~draw:(Random.State.int timing_rng)
 
 (* Shared tables can outlive the host socket. Don't capture its solo driver. *)
 let after_hand resume =
-  Lwt.async (fun () ->
-      let* () = Lwt_unix.sleep next_hand_delay in
-      resume ();
-      Lwt.return_unit)
+  PokerJournal.defer (fun () ->
+      Lwt.async (fun () ->
+          let* () = Lwt_unix.sleep next_hand_delay in
+          resume ();
+          Lwt.return_unit))
 
 (* Server-only display options. No WebSocket intent can change them. *)
 let cards_face_up = Sys.getenv_opt "POKER_CARDS_FACE_UP" = Some "true"
@@ -38,9 +39,36 @@ type event =
   | Notice of string
   | End of ending
 
+module Journal = PokerJournal
+open Mutation_result
+
+type db = (module Caqti_lwt.CONNECTION)
+type execution = {
+  cursor : Action_guard.cursor;
+  authorize : Action_guard.authorize;
+  with_claim : Action_claim.t -> (db option -> Mutation_result.t Lwt.t) -> Mutation_result.t Lwt.t;
+  apply : db option -> Yojson.Basic.t -> Mutation_result.t Lwt.t;
+}
+
+let receipts = In_memory_action_store.create ()
+
+let decode (action : Yojson.Basic.t) =
+  match action with
+  | `Assoc fields when P.exact_fields ["revision"; "hand"; "turn"; "intent"] fields ->
+      let get key = List.assoc key fields in
+      (match get "revision", get "hand", get "turn" with
+       | `Int revision, `Int hand, ((`Null | `Int _) as value) ->
+           let turn = match value with `Int n -> Some n | _ -> None in
+           Result.map (fun intent -> { revision; hand; turn }, intent)
+             (P.parse_intent (Yojson.Basic.to_string (get "intent")))
+       | _ -> Error "invalid_command")
+  | _ -> Error "invalid_command"
+
 (* A viewer is a one-shot attachment. Only the bridge keeps the viewer
    across changes of table; a participant opens a fresh one on each attach. *)
 type viewer = {
+  execution : unit -> execution option Lwt.t;
+  serial : (unit -> unit Lwt.t) -> unit Lwt.t;
   admit : admission -> (unit, failure) result Lwt.t;
   apply : ?expected:preconditions -> P.intent -> outcome Lwt.t;
   projection : unit -> view option Lwt.t;
@@ -49,7 +77,7 @@ type viewer = {
   invalid : string -> unit Lwt.t;
 }
 
-let open_viewer ?store ?(bridge=false) ?(expired=fun () -> false)
+let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun () -> false)
     ~configured_model ~configured_key ~upstream_decision ~sink () =
   let game = ref (PokerEngine.createGame ~seed:(Random.int 1_073_741_823) ()) in
   let opponent_mode =
@@ -61,9 +89,25 @@ let open_viewer ?store ?(bridge=false) ?(expired=fun () -> false)
   let journal () = match !membership with
     | None -> solo.log
     | Some member -> PokerSavedRoom.journal member in
-  let ready () = match journal () with
+  let owner_log () = match !membership with
+    | None when Option.is_none solo.log -> solo.provisional
+    | _ -> journal () in
+  (* A reopen can install a new journal while a waiter is asleep. Follow
+     the owner, not just the tail that was current when we entered. *)
+  let rec ready () = match owner_log () with
     | None -> Lwt.return_true
-    | Some log -> PokerJournal.ready log in
+    | Some log ->
+        let* ok = Journal.ready log in
+        match owner_log () with
+        | Some next when ok && next != log -> ready ()
+        | _ -> Lwt.return ok in
+  let solo_lock = Lwt_mutex.create () in
+  let serial f =
+    let lock = match !membership with None -> solo_lock | Some m -> m.table.serial in
+    Lwt_mutex.with_lock lock (fun () ->
+        let* ok = ready () in
+        if ok then f () else Lwt.fail_with "resync")
+  in
   let clock = PokerClock.create PokerJournal.now in
   let changed = Lwt_condition.create () in
   let decision_in_flight = ref false in
@@ -106,11 +150,16 @@ let open_viewer ?store ?(bridge=false) ?(expired=fun () -> false)
   (* Room.sit and restore can synchronously broadcast before returning
      the new seat. Bind the projection to that seat before delivery. *)
   let buffering = ref false and buffered = Queue.create () in
-  let replacing = ref false in
+  let replacing = ref false and final_view = ref None in
   let deliver = function
+    | P.Quarantine -> finish Resync
     | P.State state ->
-        emit (View (view state, `State));
-        if !replacing && not bridge then finish Replaced
+        let next = view state in
+        emit (View (next, `State));
+        if !replacing && not bridge then begin
+          final_view := Some next;
+          finish Replaced
+        end
     | P.Clock json -> emit (Clock json); emit (View (project (), `Refresh))
     | P.Credential token ->
         if token = None && Option.is_some !membership then replacing := true;
@@ -120,7 +169,7 @@ let open_viewer ?store ?(bridge=false) ?(expired=fun () -> false)
     | P.Notice message -> send_error message
   in
   let enqueue event =
-    if !buffering then Queue.add event buffered else deliver event
+    Journal.defer (fun () -> if !buffering then Queue.add event buffered else deliver event)
   in
   let invalidate_work () =
     incr epoch;
@@ -286,7 +335,9 @@ let open_viewer ?store ?(bridge=false) ?(expired=fun () -> false)
     match !membership, intent with
     | Some member, intent -> PokerRoom.handle member intent
     | None, PokerProtocol.Host ->
-        let setup table = Option.iter (fun db -> PokerSavedRoom.hook db table) store in
+        let setup table = match store with
+          | Some db -> PokerSavedRoom.hook db table
+          | None -> table.PokerRoom.identity <- Some (Journal.random_id ()) in
         enter (fun () ->
             PokerRoom.host_with setup ~clock ~after_hand
               ~code:(Dream.to_base64url (Dream.random 18)) ~send:enqueue)
@@ -328,7 +379,7 @@ let open_viewer ?store ?(bridge=false) ?(expired=fun () -> false)
   in
   let rec restore ~retry db token =
     let* saved = PokerJournal.load db ~token in
-    match saved with
+    if not (live ()) then Lwt.return (Error Busy) else match saved with
     | None ->
         enqueue (PokerJournal.session None);
         send_error "The previous session has ended.";
@@ -353,6 +404,11 @@ let open_viewer ?store ?(bridge=false) ?(expired=fun () -> false)
           | _ -> Lwt.fail_with "Invalid table"
         in
         (match restored, retry with
+         | Ok (), _ when not (live ()) ->
+             Option.iter PokerSavedRoom.disconnect !membership;
+             membership := None;
+             PokerSolo.release solo;
+             Lwt.return (Error Busy)
          | Ok (), _ -> PokerClock.activity clock; Lwt.return (Ok ())
          | Error _, delay :: rest ->
              (* The previous socket may still be draining through the
@@ -418,11 +474,16 @@ let open_viewer ?store ?(bridge=false) ?(expired=fun () -> false)
     if not !closed then begin
       closed := true;
       invalidate_work ();
-      PokerSolo.release solo;
-      Option.iter (fun (m : PokerRoom.member) ->
-          match m.table.seats.(m.seat) with
-          | Some c when c.clock == clock && c.online -> PokerSavedRoom.disconnect m
-          | _ -> ()) !membership;
+      let detach () =
+        PokerSolo.release solo;
+        Option.iter (fun (m : PokerRoom.member) ->
+            match m.table.seats.(m.seat) with
+            | Some c when c.clock == clock && c.online -> PokerSavedRoom.disconnect m
+            | _ -> ()) !membership in
+      (match owner_log () with
+       | Some log when log.guarded ->
+           Lwt.async (fun () -> let+ _ = Journal.ready log in detach ())
+       | _ -> detach ());
       finish Released
     end
   in
@@ -441,6 +502,15 @@ let open_viewer ?store ?(bridge=false) ?(expired=fun () -> false)
   let valid n s = String.length s = n &&
     String.for_all (function 'A'..'Z' | 'a'..'z' | '0'..'9' | '-' | '_' -> true | _ -> false) s in
   let admitting = ref false in
+  let rec ready_to_join code =
+    match Hashtbl.find_opt PokerSavedRoom.active code with
+    | None -> Lwt.return_true
+    | Some live ->
+        let* ok = Journal.ready live.log in
+        match Hashtbl.find_opt PokerSavedRoom.active code with
+        | Some next when ok && next != live -> ready_to_join code
+        | _ -> Lwt.return ok
+  in
   let admit_once (admission : admission) =
     let first = not !admitted in
     let* result = match admission with
@@ -458,15 +528,12 @@ let open_viewer ?store ?(bridge=false) ?(expired=fun () -> false)
                let retry = if bridge then [0.25; 0.5; 1.; 1.5] else [] in
                Lwt.catch (fun () -> restore ~retry db token)
                  (function Lwt.Canceled -> Lwt.fail Lwt.Canceled
-                     | _ -> Lwt.return (Error Busy)))
+                     | exn -> if bridge then Lwt.fail exn else Lwt.return (Error Busy)))
       | Restore _ -> send_error (if Option.is_none !membership then "No matching table."
                                  else "Leave this table first."); Lwt.return (Error Denied)
       | Host | Join _ ->
           let* ok = match admission with
-            | Join code ->
-                (match Hashtbl.find_opt PokerSavedRoom.active code with
-                 | Some live -> PokerJournal.ready live.log
-                 | None -> Lwt.return_true)
+            | Join code -> ready_to_join code
             | _ -> Lwt.return_true in
           if not ok || not (current ()) then Lwt.return (Error Busy) else begin
             buffering := true;
@@ -514,12 +581,16 @@ let open_viewer ?store ?(bridge=false) ?(expired=fun () -> false)
              | Some log ->
                  let seat = match !membership with None -> 0 | Some m -> m.seat in
                  pending := Some (log, seat, number, request_id);
-                 if not !reading then begin reading := true; Lwt.async read_replay end;
+                 Journal.defer (fun () ->
+                     if not !reading then begin reading := true; Lwt.async read_replay end);
                  Lwt.return Applied)
         | Leave when Option.is_some !membership ->
-            let+ () = leave (Option.get !membership) in
-            if not bridge then finish Left;
-            Applied
+            if bridge then (let+ () = leave (Option.get !membership) in Applied)
+            else begin
+              PokerRoom.leave (Option.get !membership);
+              Journal.defer (fun () -> finish Left);
+              Lwt.return Applied
+            end
         | _ ->
             match handle_intent intent with
             | Error message ->
@@ -531,6 +602,8 @@ let open_viewer ?store ?(bridge=false) ?(expired=fun () -> false)
                 Lwt.return (Rejected code)
             | Ok () ->
                 (match intent with Set_mode _ -> () | _ -> PokerClock.activity clock);
+                if not bridge && intent = P.Restart && !membership = None
+                   && Option.is_some solo.log then Journal.defer (fun () -> finish Left);
                 Lwt.return Applied
   in
   let receive f =
@@ -556,6 +629,107 @@ let open_viewer ?store ?(bridge=false) ?(expired=fun () -> false)
   in
   let projection () =
     let+ ok = ready () in
-    if ok && !admitted && current () then Some (project ()) else None
+    if ok && !admitted && current () then Some (project ()) else !final_view
   in
-  { admit; apply; release; projection; wake; invalid }
+  let occupant = Journal.random_id () and solo_id = Journal.random_id () in
+  let scope () =
+    let id, principal = match store, !membership with
+      | None, None -> solo_id, occupant
+      | None, Some m -> Option.get m.table.identity, occupant
+      | Some pool, _ ->
+          let log = match journal () with
+            | Some log -> log
+            | None -> PokerSolo.prepare solo pool in
+          let seat = match !membership with None -> 0 | Some m -> m.seat in
+          let hash = match log.provisional with
+            | Some token -> Journal.digest token
+            | None -> List.assoc seat log.members in
+          log.id, hash in
+    { Action_claim.resource = "river-room/v1/" ^ id; principal = "occupant/" ^ principal }
+  in
+  let quarantine member =
+    invalidate_work ();
+    PokerSolo.release solo;
+    Option.iter (fun (m : PokerRoom.member) ->
+        (match PokerSavedRoom.find m.table with
+         | Some live -> PokerSavedRoom.discard live
+         | None -> PokerRoom.dispose m.table);
+        PokerRoom.iter m.table (fun _ c -> Journal.deliver c.send P.Quarantine)) member;
+    finish Resync
+  in
+  let execution_for identity cursor =
+    let authorized () = current () && scope () = identity in
+    let authorize () =
+      let+ ok = ready () in
+      if ok && authorized () then Ok identity else failwith "resync"
+    in
+    let apply db action =
+      match Lwt.get Journal.capture, decode action with
+      | None, _ -> Lwt.return NoAck
+      | _, Error _ -> Lwt.return (Ack (Error "invalid_command"))
+      | Some batch, Ok (expected, intent) ->
+          let* outcome =
+            if not (authorized ()) then Lwt.return Unknown
+            else match PokerClock.due clock with
+              | `Disconnect | `Fold -> Lwt.return (Rejected "stale_turn")
+              | `Wait _ -> apply_now ~expected intent in
+          match outcome with
+          | Rejected code -> Lwt.return (Ack (Error code))
+          | Unknown -> Lwt.return NoAck
+          | Applied ->
+              let* () = match db with
+                | None -> Lwt.return_unit
+                | Some db -> Journal.commit_on db batch in
+              Lwt.return (Ack (Ok ()))
+    in
+    let with_claim claim callback =
+      let* ok = ready () in
+      if not ok || not (authorized ()) then Lwt.return NoAck else
+      let member = !membership in
+      let batch = Journal.begin_command (owner_log ()) in
+      let invoke db () = Lwt.with_value Journal.capture (Some batch) (fun () -> callback db) in
+      let* result = Lwt.catch (fun () ->
+          match store with
+          | None -> In_memory_action_store.with_claim receipts claim (invoke None)
+          | Some pool -> PokerStore.with_connection pool (fun connection ->
+              let db = wrap_connection connection in
+              Sql_action_store.with_claim db claim (invoke (Some db))))
+          (fun _ -> Lwt.return NoAck) in
+      let finish_batch failed =
+        Journal.finish batch ~failed;
+        wake () in
+      match result with
+      | NoAck ->
+          Fun.protect ~finally:(fun () -> finish_batch true) (fun () -> quarantine member);
+          Lwt.return NoAck
+      | Ack (Ok ()) when not (Queue.is_empty batch.writes && Queue.is_empty batch.notifications) ->
+          (* The guard advances the cursor before calling this hook. Keep
+             the game fenced until the new baseline can include that cursor. *)
+          Lwt.return (Ack_after_commit (fun () ->
+              if Lwt.is_sleeping batch.barrier then
+                Fun.protect ~finally:(fun () -> finish_batch false) (fun () -> Journal.publish batch);
+              Lwt.return_unit))
+      | _ -> finish_batch false; Lwt.return result
+    in
+    { cursor; authorize; with_claim; apply }
+  in
+  let cached = ref None in
+  let execution () =
+    let* ok = ready () in
+    if bridge || not ok || not !admitted || not (current ()) then Lwt.return_none else
+    match !cached with
+    | Some job -> Lwt.protected job
+    | None ->
+        let identity = scope () in
+        let job =
+          let* cursor = match store with
+            | None -> Lwt.return (Action_guard.cursor ~scope:identity ~last_processed:0)
+            | Some pool ->
+                PokerStore.with_connection pool (fun db -> Sql_action_store.load_cursor db ~scope:identity) in
+          let+ ok = ready () in
+          if ok && current () && scope () = identity then Some (execution_for identity cursor)
+          else None in
+        cached := Some job;
+        Lwt.protected job
+  in
+  { admit; apply; release; projection; wake; invalid; execution; serial }
