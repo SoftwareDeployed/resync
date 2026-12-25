@@ -16,7 +16,7 @@ external window: global = "window";
 [@mel.send] external dispatch: (socket, event) => bool = "dispatchEvent";
 [@mel.send] external stop: event => unit = "stopImmediatePropagation";
 [@mel.send] external close: socket => unit = "close";
-[@mel.send] external send: (socket, string) => unit = "send";
+[@mel.scope "location"] external search: string = "search";
 [@mel.get] external data: event => string = "data";
 [@mel.get] external code: event => int = "code";
 [@mel.new] external closeEvent: (string, {. "code": int}) => event = "CloseEvent";
@@ -46,7 +46,21 @@ external localStorage: Js.Json.t = "localStorage";
 [@mel.get] external broadcast: global => constructor = "BroadcastChannel";
 [@mel.set] external installBroadcast: (global, constructor) => unit = "BroadcastChannel";
 [@mel.set] external setPrivacy: (global, string => Js.Promise.t(bool)) => unit = "pokerPrivacy";
+/* The application only exposes whether its private serialization is
+   exactly null, never the serialized value, even on failure. */
+[@mel.set] external setAudit: (global, bool => unit) => unit = "pokerAuditSnapshot";
+[@mel.set] external setLoaded: (global, unit => unit) => unit = "pokerStatusLoaded";
+[@mel.set] external setCount: (global, int) => unit = "pokerQueryResults";
+let snapshots = ref(0);
+let redacted = ref(true);
+let results = ref(0);
+setAudit(window, valid => {incr(snapshots); redacted := redacted^ && valid});
+setLoaded(window, () => {incr(results); setCount(window, results^)});
 let broadcasts = ref(0);
+let credential = ref(None);
+let holding = ref(search == "?hold");
+let queued = ref([||]);
+[@mel.set] external setHeld: (global, bool) => unit = "pokerHeld";
 installBroadcast(window, proxy(broadcast(window), intercept(~construct=(target, args) => {
   incr(broadcasts);
   construct(target, args);
@@ -54,7 +68,9 @@ installBroadcast(window, proxy(broadcast(window), intercept(~construct=(target, 
 
 /* The only exception is the one tab-local restore credential. Neither
    capability belongs in SSR data, the query cache, IDB or cross-tab traffic. */
-setPrivacy(window, expected => {
+setPrivacy(window, request => {
+  let persisted = Js.String.startsWith(~prefix="!", request);
+  let expected = persisted ? Js.String.slice(~start=1, request) : request;
   let tree = clone(root, true);
   let invite = query(tree, "#table-invite")->Js.Null.toOption;
   let share = Option.map(value, invite);
@@ -64,12 +80,13 @@ setPrivacy(window, expected => {
   let body = markup(tree) ++ Js.Json.stringify(localStorage);
   let code = Js.String.slice(~start=(-24), expected);
   let clean = needle => !Js.String.includes(~search=needle, body);
-  let valid = switch (token) {
+  let valid = credential^ == token && (!persisted || token != None) && switch (token) {
   | Some(secret) => clean(secret) && Array.length(Js.String.split(~sep=secret, tab)) == 2
   | None => true
   };
   databases() |> Js.Promise.then_(dbs => Js.Promise.resolve(
-    valid && broadcasts^ == 0 && Array.length(dbs) == 0 && hash == ""
+    valid && (getItem("poker.transport")->Js.Null.toOption != Some("resync") || (snapshots^ > 0 && redacted^))
+    && broadcasts^ == 0 && Array.length(dbs) == 0 && hash == ""
     && clean(code) && !Js.String.includes(~search=code, tab)
     && (expected == code ? share == None : share == Some(expected))
   ));
@@ -80,14 +97,16 @@ let watch = (target, args) => {
   let latest = ref(None);
   let channel = ref(None);
   let dropping = ref(false);
-  let lastPosition = ref(None);
+  let prior = ref(None);
   let deliver = payload => ignore(dispatch(socket, message("message", {"data": Js.Json.stringify(payload)})));
   let rec observe = (event, payload) => {
     let dict = obj(payload);
     switch (get(dict, "type")->Js.Json.decodeString) {
     | Some("batch") => get(dict, "messages")->Js.Json.decodeArray->Option.get->Js.Array.forEach(~f=observe(event))
     | Some("state") => latest := Some(payload)
+    | Some("session") => credential := Js.Json.decodeString(get(dict, "token"))
     | Some("snapshot") when get(dict, "channel") != str("poker-status") =>
+      Option.iter(token => credential := Js.Json.decodeString(token), Js.Dict.get(dict, "credential"));
       channel := Some(get(dict, "channel"));
       latest := Some(payload)
     | Some("ack") when dropping^ && get(dict, "status") == str("ok") =>
@@ -98,7 +117,15 @@ let watch = (target, args) => {
     };
   };
   listen(socket, "close", event => setCode(window, code(event)));
-  listen(socket, "message", event => observe(event, Js.Json.parseExn(data(event))));
+  listen(socket, "message", event => {
+    let frame = Js.Json.parseExn(data(event));
+    observe(event, frame);
+    if (holding^ && latest^ != None) {
+      stop(event);
+      queued := (queued^)->Js.Array.concat(~other=[|frame|]);
+      setHeld(window, true);
+    };
+  });
   setIdle(window, () => switch (channel^) {
   | None => ignore(dispatch(socket, closeEvent("close", {"code": 4001})))
   | Some(channel) => deliver(json([|("type", str("error")), ("channel", channel), ("message", str("idle"))|]))
@@ -126,29 +153,29 @@ let watch = (target, args) => {
   });
   setFixture(window, fun
     | "drop" => dropping := true
-    | "remember" => {
-      let frame = snapshot();
-      let payload = obj(get(frame, "payload"));
-      let state = obj(get(payload, "state"));
-      let game = obj(get(state, "game"));
-      let action = json([|
-        ("revision", get(payload, "revision")), ("hand", get(game, "handNumber")),
-        ("turn", get(obj(get(state, "clock")), "turn")),
-        ("intent", json([|("version", num(1.)), ("type", str("action")),
-          ("action", json([|("kind", str("call"))|]))|])),
-      |]);
-      lastPosition := Some(action);
+    | "release" => {
+      holding := false;
+      (queued^)->Js.Array.forEach(~f=deliver);
+      queued := [||];
     }
+    | "remember" => prior := Some(snapshot())
     | "stale" => {
-      let cursor = get(snapshot(), "lastProcessed")->Js.Json.decodeNumber->Option.get;
-      send(socket, Js.Json.stringify(json([|
-        ("type", str("command")), ("channel", Option.get(channel^)), ("sequence", num(cursor +. 1.)),
-        ("actionId", str(uuid())), ("action", Option.get(lastPosition^)),
-      |])));
+      /* Present the prior turn and its legal call, but preserve the current
+         revision and debit. The second click still goes through the driver. */
+      let frame = Option.get(prior^);
+      let current = snapshot();
+      let projection = obj(get(frame, "payload"));
+      let latest = obj(get(current, "payload"));
+      let hero = view => {
+        let game = obj(get(obj(get(view, "state")), "game"));
+        let players = get(game, "players")->Js.Json.decodeArray->Option.get;
+        obj(players[0]);
+      };
+      Js.Dict.set(hero(projection), "chips", get(hero(latest), "chips"));
+      Js.Dict.set(projection, "revision", get(latest, "revision"));
+      Js.Dict.set(frame, "lastProcessed", get(current, "lastProcessed"));
+      deliver(Js.Json.object_(frame));
     }
-    | "status" => send(socket, Js.Json.stringify(json([|
-        ("type", str("select")), ("subscription", str("poker-status")), ("updatedAt", num(0.)),
-      |])))
     | ("thinking" | "old-hand" | "old-street") as kind => {
       let frame = snapshot();
       let payload = obj(get(frame, "payload"));

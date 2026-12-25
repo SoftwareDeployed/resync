@@ -34,8 +34,8 @@ let fixture = (page, name) => evaluate(page, value => runFixture(value), name);
 [@mel.scope "window"] external privacy: string => t(bool) = "pokerPrivacy";
 [@mel.send] external audit: (P.page, string => t(bool), string) => t(bool) = "evaluate";
 [@mel.scope "sessionStorage"] external getItem: string => Js.Null.t(string) = "getItem";
-let privateOnly = (page, expected) => {
-  let* clean = audit(page, expected => privacy(expected), expected);
+let privateOnly = (~persisted=false, page, expected) => {
+  let* clean = audit(page, expected => privacy(expected), persisted ? "!" ++ expected : expected);
   check(clean, "capability escaped its tab or share control");
   resolve();
 };
@@ -53,9 +53,46 @@ type timings = {
   mutable slowest: float,
   mutable interruptNext: bool,
 };
+let prompt = timings => timings.slowest < 900. && timings.outstanding == 0;
 let assertPrompt = timings =>
-  check(timings.slowest < 900. && timings.outstanding == 0,
+  check(prompt(timings),
     "Missing or late ack: check the WebSocket frame queue (httpun-ws)");
+
+/* A scoped terminal is not evidence of a committed or rejected command.
+   Track the exact socket/channel/action tuple, even across channel changes. */
+let track = (timings, waiting, id, dict, now) => {
+  let field = key => Js.Dict.unsafeGet(dict, key)->Js.Json.decodeString->Option.get;
+  let key = () => (id, field("channel"), field("actionId"));
+  switch (field("type")) {
+  | "command" when timings.interruptNext => timings.interruptNext = false
+  | "command" =>
+    Hashtbl.add(waiting, key(), now);
+    timings.outstanding = timings.outstanding + 1;
+  | "ack" =>
+    let key = key();
+    Option.iter(sent => {
+      timings.slowest = max(timings.slowest, now -. sent);
+      timings.outstanding = timings.outstanding - 1;
+      Hashtbl.remove(waiting, key);
+    }, Hashtbl.find_opt(waiting, key));
+  | _ => ()
+  };
+};
+
+let verifyWatchdog = () => {
+  let timings = {slowest: 0., outstanding: 0, interruptNext: false};
+  let waiting = Hashtbl.create(1);
+  let frame = (kind, id, now) => track(timings, waiting, 1, Js.Dict.fromArray([|
+    ("type", Js.Json.string(kind)), ("actionId", Js.Json.string(id)),
+    ("channel", Js.Json.string("test")),
+  |]), now);
+  frame("command", "a", 0.);
+  frame("error", "a", 10.);
+  frame("ack", "b", 20.);
+  check(!prompt(timings), "terminal or unrelated ack settled command");
+  frame("ack", "a", 1000.);
+  check(timings.outstanding == 0 && !prompt(timings), "watchdog accepted a late ack");
+};
 
 type counts = {
   timings,
@@ -65,6 +102,10 @@ type counts = {
   mutable sequence: int,
   mutable cursor: int,
   mutable rejected: int,
+  mutable rejection: string,
+  mutable replaced: int,
+  mutable restored: int,
+  mutable lifecycleOk: bool,
   mutable actions: int,
   mutable kinds: array(ref(array(string))),
   mutable states: int,
@@ -75,41 +116,26 @@ type counts = {
   mutable lastPong: float,
 };
 
-/* Observe across reloads without retaining credentials, cards or frame bodies. */
+/* Compare the last credential in memory only. Never print it or retain any frame. */
 let observe = (~viewer="host", ~timings={outstanding: 0, slowest: 0., interruptNext: false}, page) => {
   let waiting = Hashtbl.create(4);
   let frames = {
-    timings,
+    timings, rejection: "", replaced: 0, restored: 0, lifecycleOk: true,
     sockets: 0, attaches: 0, publicViews: 0, sequence: 0, cursor: 0, rejected: 0, actions: 0, kinds: [||], states: 0,
     lastPing: 0., pingGap: 0., pongs: 0, lastPong: 0., maxPongGap: 0.,
   };
+  let channels = Hashtbl.create(4);
+  let retired = Hashtbl.create(4);
+  let credential = ref(None);
+  let rotated = ref(false);
+  let restoring = ref(false);
   let tracing = Js.Dict.get(TestServer.env, "POKER_BROWSER_TRACE") == Some("1");
   let rec kind = (id, payload) => {
     let object_ = value => value->Js.Json.decodeObject->Option.get;
     let field = (dict, key) => Js.Dict.unsafeGet(dict, key)->Js.Json.decodeString->Option.get;
     let dict = object_(payload);
     let number = key => Js.Dict.unsafeGet(dict, key)->Js.Json.decodeNumber->Option.get->int_of_float;
-    let settle = (key, sent) => {
-      timings.slowest = max(timings.slowest, Js.Date.now() -. sent);
-      timings.outstanding = timings.outstanding - 1;
-      Hashtbl.remove(waiting, key);
-    };
-    switch (field(dict, "type")) {
-    | "command" when timings.interruptNext => timings.interruptNext = false
-    | "command" =>
-      let key = (id, field(dict, "channel"), field(dict, "actionId"));
-      Hashtbl.add(waiting, key, Js.Date.now());
-      timings.outstanding = timings.outstanding + 1;
-    | "ack" =>
-      let key = (id, field(dict, "channel"), field(dict, "actionId"));
-      Option.iter(sent => settle(key, sent), Hashtbl.find_opt(waiting, key));
-    | "error" when Js.Dict.get(dict, "channel") != None =>
-      let channel = field(dict, "channel");
-      let ended = Hashtbl.fold((((socket, name, _) as key), sent, acc) =>
-        socket == id && name == channel ? [(key, sent), ...acc] : acc, waiting, []);
-      List.iter(((key, sent)) => settle(key, sent), ended);
-    | _ => ()
-    };
+    track(timings, waiting, id, dict, Js.Date.now());
     if (tracing) {
       let name = field(dict, "type");
       let optional = (dict, key) => Option.value(Js.Dict.get(dict, key), ~default=Js.Json.null);
@@ -129,6 +155,8 @@ let observe = (~viewer="host", ~timings={outstanding: 0, slowest: 0., interruptN
       | _ => ()
       };
     };
+    let verify = ok => if (!ok) {frames.lifecycleOk = false};
+    Option.iter(channel => verify(!Hashtbl.mem(retired, channel)), Js.Dict.get(dict, "channel"));
     switch (field(dict, "type")) {
     | "batch" =>
       Js.Dict.unsafeGet(dict, "messages")->Js.Json.decodeArray->Option.get
@@ -136,12 +164,35 @@ let observe = (~viewer="host", ~timings={outstanding: 0, slowest: 0., interruptN
         if (kind(id, item) == "snapshot") {frames.states = frames.states + 1};
       })
     | "snapshot" when field(dict, "channel") == "poker-status" => frames.publicViews = frames.publicViews + 1
-    | "snapshot" => frames.cursor = number("lastProcessed")
+    | "snapshot" =>
+      frames.cursor = number("lastProcessed");
+      Option.iter(value => {
+        let token = Js.Json.decodeString(value);
+        rotated := credential^ != None && token != None && token != credential^;
+        credential := token;
+      }, Js.Dict.get(dict, "credential"))
+    | "error" when Js.Dict.get(dict, "channel") != None && field(dict, "message") == "replaced" =>
+      verify(rotated^ && !restoring^);
+      rotated := false;
+      restoring := true;
+      frames.replaced = frames.replaced + 1;
+      Hashtbl.add(retired, Js.Dict.unsafeGet(dict, "channel"), ())
     | "command" => frames.sequence = number("sequence")
     | "ack" when field(dict, "status") == "error" =>
       frames.rejected = frames.rejected + 1;
-      Js.log2("rejection", field(dict, "error"))
-    | "attach" => frames.attaches = frames.attaches + 1
+      frames.rejection = field(dict, "error")
+    | "attach" =>
+      frames.attaches = frames.attaches + 1;
+      let channel = field(dict, "channel");
+      verify(!Hashtbl.mem(channels, channel));
+      Hashtbl.add(channels, channel, ());
+      let payload = object_(Js.Dict.unsafeGet(dict, "payload"));
+      if (restoring^) {
+        verify(field(payload, "type") == "restore"
+          && Option.map(Js.Json.decodeString, Js.Dict.get(payload, "token")) == Some(credential^));
+        restoring := false;
+        frames.restored = frames.restored + 1;
+      }
     | _ => ()
     };
     let intent = field(dict, "type") == "command"
@@ -191,6 +242,28 @@ let disconnected = ".next-hand-status:has-text('Disconnected from the table')";
 let idleMessage = ".next-hand-status:has-text('Disconnected after 10 minutes of inactivity')";
 let hand = ".eyebrow:text-is('HAND 1')";
 
+[@mel.scope "window"] external loaded: int = "pokerQueryResults";
+[@mel.scope "window"] external held: bool = "pokerHeld";
+[@mel.scope "location"] external fragment: string = "hash";
+[@mel.set] external setHash: (Js.Json.t, string) => unit = "hash";
+external location: Js.Json.t = "location";
+
+let rec until = (condition, attempts, label) => {
+  let* done_ = condition();
+  if (done_) {resolve()} else if (attempts == 0) {reject(Failure(label))} else {
+    let* () = sleep(20);
+    until(condition, attempts - 1, label);
+  };
+};
+
+let heldShell = page => {
+  let* () = until(() => P.evaluate(page, () => held), 250, "initial frame not held");
+  let* interactive = count(P.locator(page,
+    ".seat, .your-stack, .game-layout, .seat-cards, button:enabled, input:enabled, a[href], select:enabled"));
+  check(interactive == 0, "unconfirmed hydrated client exposed a table or control");
+  resolve();
+};
+
 let scenario = (~transport, browser, server, label, test) =>
   using(P.newContext(browser), P.closeContext, context => {
     let label = transport ++ " " ++ label;
@@ -201,15 +274,21 @@ let scenario = (~transport, browser, server, label, test) =>
     P.onPageError(page, "pageerror", _ => errors := errors^ + 1);
     let* () = init(page, value => setItem("poker.transport", value), transport);
     let* () = P.addInitScriptFile(page, {"path": "demos/poker/tests/browser/generated/poker-probe.js"});
-    let* response = P.goto(page, Server.baseUrl);
+    let hold = BrowserTestUtils.includes(label, "SSR, hydration");
+    let* response = P.goto(page, Server.baseUrl ++ (hold ? "/?hold" : ""));
     let* body = html(response->Js.Nullable.toOption->Option.get);
     check(BrowserTestUtils.includes(body, "Connecting to the table stream"), "missing SSR lobby");
     check(!BrowserTestUtils.includes(body, "Deal first hand") && !BrowserTestUtils.includes(body, "your-stack"),
       "private table rendered by SSR");
+    let* () = if (hold) {
+      let* () = heldShell(page);
+      fixture(page, "release");
+    } else {resolve()};
     let* _ = wait(page, deal);
     check(frames.sockets == 1 && frames.attaches == (transport == "bridge" ? 0 : 1), "wrong transport");
     let* () = test({transport, page, context, server, frames})
       |> catch(error => {
+        assertPrompt(frames.timings);
         Js.log4("actions / views / rejections", frames.actions, frames.states, frames.rejected);
         Js.log4("sequence / cursor / page errors", frames.sequence, frames.cursor, errors^);
         reject(Js.Exn.anyToExnInternal(error));
@@ -345,6 +424,7 @@ let background = (({page, context, server, frames, _}) as table) => {
 let expiry = (~slow, {page, frames, transport, _}) => {
   let* () = P.click(page, "button:text-is('Play with friends')");
   let* _ = wait(page, "#table-invite");
+  let* views = transport == "bridge" ? resolve(0) : P.evaluate(page, () => loaded);
   let started = Js.Date.now();
   let* () = slow ? resolve() : P.evaluate(page, () => idle());
   let* _ = P.waitForSelectorWithTimeout(page, idleMessage, ~timeout=slow ? 625000 : 5000);
@@ -354,9 +434,10 @@ let expiry = (~slow, {page, frames, transport, _}) => {
     check(code == 4001, "not player-idle close");
     resolve();
   } else {
-    let views = frames.publicViews;
-    let* () = fixture(page, "status");
-    let* () = sleep(400);
+    let* () = until(() => {
+      let* updates = P.evaluate(page, () => loaded);
+      resolve(updates > views);
+    }, 100, "no new poker-status result reached the query consumer after idle");
     check(frames.sockets == 1 && views > 0 && frames.publicViews > views && frames.attaches == 2,
       "idle ended sibling query or retried");
     resolve();
@@ -375,7 +456,7 @@ let persisted = ({page, server, frames, transport, _}) => {
   let* () = P.click(page, "button:text-is('Play with friends')");
   let invite = () => inputValue(P.locator(page, "#table-invite"));
   let* before = invite();
-  let* () = privateOnly(page, before);
+  let* () = privateOnly(~persisted=true, page, before);
   Server.pause(server);
   let* () = assertLost(page, ());
   Server.resume(server);
@@ -385,6 +466,8 @@ let persisted = ({page, server, frames, transport, _}) => {
   check(before == after && before != "", "host seat changed");
   let* () = P.click(page, "button:text-is('Leave table')");
   let* _ = wait(page, deal);
+  let* saved = P.evaluate(page, () => getItem("poker.session.v1"));
+  check(Js.Null.toOption(saved) == None, "leave retained the resume credential");
   let* _ = P.reload(page);
   let* _ = wait(page, deal);
   let* () = startHand(page);
@@ -400,6 +483,9 @@ let persisted = ({page, server, frames, transport, _}) => {
     resolve((first, second));
   };
   let* original = cards();
+  let* _ = wait(page, call);
+  let* history = BrowserTestUtils.textOrEmpty(page, ".rr-log");
+  check(history != "", "missing action history");
   Server.pause(server);
   let* () = assertLost(page, ());
   Server.resume(server);
@@ -407,6 +493,8 @@ let persisted = ({page, server, frames, transport, _}) => {
   let* () = P.click(page, reconnect);
   let* _ = wait(page, hand);
   let* restored = cards();
+  let* restoredHistory = BrowserTestUtils.textOrEmpty(page, ".rr-log");
+  check(BrowserTestUtils.includes(restoredHistory, history), "action history lost on restore");
   check(original == restored && frames.actions == (transport == "bridge" ? 3 : 2), "hand changed or action replayed");
   resolve();
 };
@@ -441,15 +529,23 @@ let bank = ({page, context, transport, frames, _}) => {
   resolve();
 };
 
+let rejectedTurn = (frames, code) =>
+  frames.rejected == 1 && frames.rejection == code && frames.sequence == 3;
+
 let expiredTurn = ({page, frames, _}) => {
   let* () = startHand(page);
   let* _ = wait(page, call);
   let* () = fixture(page, "remember");
   let* () = P.click(page, call);
   let* _ = wait(page, ".seat-0 .last-action:has-text('Call')");
+  let* debit = BrowserTestUtils.textOrEmpty(page, ".seat-0 .stack");
   let* () = fixture(page, "stale");
-  let* () = sleep(500);
-  check(frames.rejected == 1 && frames.sequence == 3, "stale turn with a fresh ID was not rejected");
+  let* () = P.click(page, call);
+  let* _ = wait(page, ".status-bar:has-text('The table rejected that request')");
+  let* after = BrowserTestUtils.textOrEmpty(page, ".seat-0 .stack");
+  check(!rejectedTurn(frames, "stale_revision"), "rejected for revision rather than expired turn");
+  check(after == debit && rejectedTurn(frames, "stale_turn"),
+    "stale turn with a fresh ID was not rejected without a second debit");
   resolve();
 };
 
@@ -470,7 +566,7 @@ let events = ({page, _}) => {
   resolve();
 };
 
-let shared = (~guest, ~sameContext, browser, {page, context, frames, transport, _}) => {
+let shared = (~persisted=false, ~guest, ~sameContext, browser, {page, context, frames, transport, _}) => {
   let* () = P.click(page, "button:text-is('Play with friends')");
   let* url = inputValue(P.locator(page, "#table-invite"));
   let join = guestContext => {
@@ -480,33 +576,49 @@ let shared = (~guest, ~sameContext, browser, {page, context, frames, transport, 
     let* () = P.addInitScriptFile(other, {"path": "demos/poker/tests/browser/generated/poker-probe.js"});
     let* _ = P.goto(other, url);
     let* _ = wait(other, ".next-hand-status:has-text('Waiting for the host')");
-    let* () = privateOnly(page, url);
-    let* () = privateOnly(other, Js.String.slice(~start=(-24), url));
-    let* () = startHand(page);
-    let* _ = wait(other, hand);
-    let verify = viewer => {
-      let* own = count(P.locator(viewer, ".seat-0 .seat-cards [aria-label*=' of ']"));
-      let* visible = count(P.locator(viewer, ".seat-cards [aria-label*=' of ']"));
-      check(own == 2 && visible == own, "unexpected hole card visibility");
+    let play = round => {
+      let* url = inputValue(P.locator(page, "#table-invite"));
+      let* () = privateOnly(~persisted, page, url);
+      let* () = privateOnly(~persisted, other, Js.String.slice(~start=(-24), url));
+      let* () = startHand(page);
+      let* _ = wait(other, hand);
+      let verify = viewer => {
+        let* own = count(P.locator(viewer, ".seat-0 .seat-cards [aria-label*=' of ']"));
+        let* visible = count(P.locator(viewer, ".seat-cards [aria-label*=' of ']"));
+        check(own == 2 && visible == own, "unexpected hole card visibility");
+        resolve();
+      };
+      let* () = verify(page);
+      let* () = verify(other);
+      let stack = (viewer, seat) => BrowserTestUtils.textOrEmpty(viewer, ".seat-" ++ seat ++ " .stack");
+      let* host = stack(page, "0");
+      let* visitor = stack(other, "0");
+      let* hostSeen = BrowserTestUtils.textOrEmpty(other, ".seat:not(.seat-0) .stack");
+      let* visitorSeen = BrowserTestUtils.textOrEmpty(page, ".seat:not(.seat-0) .stack");
+      check(host == hostSeen && visitor == visitorSeen && host != visitor, "inconsistent blind stacks");
+      check(frames.sockets == 1 && otherFrames.sockets == 1
+        && frames.attaches == (transport == "resync" ? 1 + round : 0)
+        && otherFrames.attaches == (guest == "resync" ? round : 0), "wrong socket or binding count");
+      let* () = P.click(page, ".action-buttons .raise-action:enabled");
+      let* _ = wait(other, call);
+      let* raised = stack(page, "0");
+      let* onGuest = BrowserTestUtils.textOrEmpty(other, ".seat:not(.seat-0) .stack");
+      check(raised == "960 chips" && onGuest == raised, "raise to 40 was not projected to both viewers");
+      let* () = P.click(other, ".action-buttons .fold-action:enabled");
+      let* _ = wait(page, "button:text-is('Reopen lobby')");
+      let* () = P.click(page, "button:text-is('Reopen lobby')");
+      let* _ = wait(page, "#table-invite");
+      let* _ = wait(other, ".next-hand-status:has-text('Waiting for the host')");
+      if (persisted) {
+        let restored = (f, initial) => f.lifecycleOk && f.replaced == round && f.restored == round
+          && f.attaches == initial + round;
+        check(restored(frames, 2) && restored(otherFrames, 1),
+          "expected exactly one fresh restore per replacement on both viewers");
+      };
       resolve();
     };
-    let* () = verify(page);
-    let* () = verify(other);
-    let stack = (viewer, seat) => BrowserTestUtils.textOrEmpty(viewer, ".seat-" ++ seat ++ " .stack");
-    let* host = stack(page, "0");
-    let* visitor = stack(other, "0");
-    let* hostSeen = BrowserTestUtils.textOrEmpty(other, ".seat:not(.seat-0) .stack");
-    let* visitorSeen = BrowserTestUtils.textOrEmpty(page, ".seat:not(.seat-0) .stack");
-    check(host == hostSeen && visitor == visitorSeen && host != visitor, "inconsistent blind stacks");
-    check(frames.sockets == 1 && otherFrames.sockets == 1
-      && frames.attaches == (transport == "resync" ? 2 : 0)
-      && otherFrames.attaches == (guest == "resync" ? 1 : 0), "wrong socket or binding count");
-    let* () = P.click(page, ".action-buttons .raise-action:enabled");
-    let* _ = wait(other, call);
-    let* () = P.click(other, ".action-buttons .fold-action:enabled");
-    let* _ = wait(page, "button:text-is('Reopen lobby')");
-    let* () = P.click(page, "button:text-is('Reopen lobby')");
-    let* _ = wait(page, "#table-invite");
+    let* () = play(1);
+    let* () = persisted ? play(2) : resolve();
     let* () = P.click(other, "button:text-is('Leave table')");
     let* _ = wait(other, deal);
     check(frames.sockets == 1 && otherFrames.sockets == 1, "reopened a physical connection");
@@ -515,12 +627,41 @@ let shared = (~guest, ~sameContext, browser, {page, context, frames, transport, 
   sameContext ? join(context) : using(P.newContext(browser), P.closeContext, join);
 };
 
+let duringAdmission = ({page, context, _}) => {
+  let* () = P.click(page, "button:text-is('Play with friends')");
+  let* url = inputValue(P.locator(page, "#table-invite"));
+  let* guest = P.newPageInContext(context);
+  let frames = observe(~viewer="guest", guest);
+  let* () = init(guest, value => setItem("poker.transport", value), "resync");
+  let* () = P.addInitScriptFile(guest, {"path": "demos/poker/tests/browser/generated/poker-probe.js"});
+  let* _ = P.goto(guest, Server.baseUrl ++ "/?hold");
+  let* () = heldShell(guest);
+  let* () = evaluate(guest, code => setHash(location, "table=" ++ code), Js.String.slice(~start=(-24), url));
+  let* () = until(() => P.evaluate(guest, () => fragment == ""), 100, "pending invite was left in URL");
+  check(frames.attaches == 1, "invite raced the first admission");
+  let* () = fixture(guest, "release");
+  let* _ = wait(guest, ".next-hand-status:has-text('Waiting for the host')");
+  check(frames.attaches == 2 && frames.sockets == 1, "did not join after the held admission");
+  resolve();
+};
+
+let shellRecovery = page => {
+  let* () = assertLost(page, ~focused=true, ());
+  let* active = count(P.locator(page, "button:enabled, input:enabled, select:enabled, a[href], textarea:enabled"));
+  let* hash = P.evaluate(page, () => fragment);
+  check(active == 1 && hash == "", "unexpected control or retained invite");
+  resolve();
+};
+
 let invalid = ({page, frames, _}) => {
   let* _ = P.goto(page, Server.baseUrl ++ "/?invite#table=invalid");
   let* _ = wait(page, ".next-hand-status:has-text('Invalid table link')");
-  let* () = assertLost(page, ());
-  let* buttons = count(P.locator(page, "button:enabled"));
-  check(buttons == 1 && frames.attaches == 1, "invalid invite fell back to solo");
+  let* () = shellRecovery(page);
+  check(frames.attaches == 1, "invalid invite fell back to solo");
+  let* _ = P.goto(page, Server.baseUrl ++ "/?denied#table=" ++ String.make(24, 'X'));
+  let* _ = wait(page, ".next-hand-status:has-text('Invalid table link')");
+  let* () = shellRecovery(page);
+  check(frames.attaches == 2, "denied invite fell back to solo");
   resolve();
 };
 
@@ -538,7 +679,7 @@ let refused = ({page, context, _}) => {
     }, secret);
     let* _ = P.goto(tab, Server.baseUrl);
     let* _ = wait(tab, ".next-hand-status:has-text('" ++ text ++ "')");
-    let* () = assertLost(tab, ());
+    let* () = shellRecovery(tab);
     let* () = sleep(700);
     let* saved = P.evaluate(tab, () => getItem("poker.session.v1"));
     assertPrompt(frames.timings);
@@ -579,17 +720,22 @@ let ackLoss = ({page, frames, _}) => {
 };
 
 let run = browser => {
+  verifyWatchdog();
+  let selected = (transport, name) =>
+    switch (Js.Dict.get(TestServer.env, "POKER_BROWSER_FILTER")) {
+    | Some(filter) => BrowserTestUtils.includes(transport ++ " " ++ name, filter)
+    | None => true
+    };
+  let scenario = (~transport, browser, server, name, run) =>
+    selected(transport, name) ? scenario(~transport, browser, server, name, run) : resolve();
   let* () = using(Server.start(None), Server.stop, server => {
     let runFor = transport => {
-      let test = (name, run) =>
-        switch (Js.Dict.get(TestServer.env, "POKER_BROWSER_FILTER")) {
-        | Some(filter) when !BrowserTestUtils.includes(transport ++ " " ++ name, filter) => resolve()
-        | _ => scenario(~transport, browser, server, name, run)
-        };
+      let test = (name, run) => scenario(~transport, browser, server, name, run);
       let* () = test("SSR, hydration and confirmed chips", smoke);
       let* () = test("two viewers, betting, restart and leave", shared(~guest=transport, ~sameContext=false, browser));
       let* () = if (transport == "resync") {
         let* () = test("mixed same-origin tabs", shared(~guest="bridge", ~sameContext=true, browser));
+        let* () = test("invite during admission", duringAdmission);
         let* () = test("invalid invite", invalid);
         let* () = test("stale second click", expiredTurn);
         test("same-hand events and duplicate batches", events);
@@ -609,6 +755,8 @@ let run = browser => {
   switch (Server.database()) {
   | None => resolve()
   | Some(_) as db => using(Server.start(db), Server.stop, server => {
+      let* () = scenario(~transport="resync", browser, server, "persisted double replacement",
+        shared(~persisted=true, ~guest="resync", ~sameContext=false, browser));
       let test = transport => scenario(~transport, browser, server, "persisted host, explicit leave and solo hand", persisted);
       let* () = test("bridge");
       let* () = test("resync");
