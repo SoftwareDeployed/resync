@@ -79,6 +79,15 @@ let make = () => {
 let ensureLive = t =>
   if (t.disposed) {invalid_arg("Query cache is disposed")};
 
+let checkOwner = (~owner, t) => {
+  ensureLive(t);
+  switch (owner, t.owner) {
+  | (None, None) => ()
+  | (Some(expected), Some(actual)) when expected === actual => ()
+  | _ => invalid_arg("A store with queries must use the same owner as UseQuery")
+  };
+};
+
 let ensureIsolated = t => {
   ensureLive(t);
   if (Option.is_some(t.owner)) {
@@ -276,6 +285,7 @@ let dispose = (_t: t) => ();
 let initWithOwner = (~owner, t) => {
   ensureIsolated(t);
   if (t.eventUrl != "" || Option.is_some(t.sharedConnection)
+      || Array.length(t.loadedResultListenersRef^) > 0
       || Js.Dict.entries(t.entries)->Js.Array.some(~f=((_, entry)) => entry.refCount > 0)) {
     invalid_arg("Initialize a fresh query cache with its owner before subscribing");
   };

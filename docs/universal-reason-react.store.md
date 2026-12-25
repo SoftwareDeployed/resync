@@ -419,7 +419,10 @@ module Items = (val StoreBuilder.buildCrud(~owner, itemsInput));
 - Construction does no network I/O. Each mounted subscription borrows one
   lease. A query entry borrows on its first observer and releases on its
   last. For a separate cache use `QueryCache.initWithOwner(~owner, cache)`
-  before subscribing, and `QueryCache.dispose(cache)` when finished.
+  before subscribing, and `QueryCache.dispose(cache)` when finished. A synced
+  store using `withQueries` must mount against a `UseQuery` cache with the
+  same owner. Initialize that cache first. A late independent cache requests
+  its own baseline; another observer of an existing entry shares that entry.
 - Dispose each store on unmount. Changing resource scope or disposing one
   consumer does not close its peers. The last active release cancels probes,
   heartbeats and retries and closes the socket. A later mount can reuse the
@@ -457,6 +460,12 @@ Keep the scope and subscription stable and non-secret. Never put credentials
 in a channel, query key, URL or SSR payload. Use an explicit owner to share
 with automatic subscriptions on different channels. A private ack deadline
 ends only that subscription; it does not interrupt the other stores.
+`onDisconnect` receives `1006` for local send failures and deadlines, not
+an earlier socket's close code. The low-level `Multiplexed.subscribeChecked`
+accepts `~recovery=Manual` or `Automatic`, `~onRegistered` (before `onOpen`)
+and `~onCloseCode` for the subscription's own reason. Use
+`Multiplexed.endSubscription(~code=1006, mux, handle)` for a logical end;
+`unsubscribe` releases silently.
 
 - Mount with `StoreDef.hydrateStore()`. A socket opening is not proof of
   authorization. Wait for `onConfirmed` before enabling commands. The server

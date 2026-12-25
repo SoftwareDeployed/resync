@@ -38,7 +38,7 @@ module Multiplexed = {
     channel: string,
     id: int,
     socket: Socket.connection_handle,
-    onClose: unit => unit,
+    onClose: int => unit,
   };
   type t = {
     owner: Socket.multiplexed_state,
@@ -102,6 +102,7 @@ module Multiplexed = {
   let setManual = t => {
     if (t.owner.shared) {invalid_arg("Set recovery per subscription on a shared owner")};
     t.owner.manual = true;
+    Socket.clearReconnectTimeout(t.owner);
     t.pending = [||];
   };
   let closeCode = t => t.owner.closeCode;
@@ -134,30 +135,35 @@ module Multiplexed = {
       Socket.disposeHandle(handle.socket);
     };
 
-  let endSubscription = (t, handle) =>
+  let endSubscription = (~code=1006, t, handle) =>
     if (active(t, handle)) {
       unsubscribe(t, handle);
-      Socket.safely(handle.onClose);
+      Socket.safely(() => handle.onClose(code));
     };
 
   let subscribeChecked = (
     ~channel, ~recovery=?, ~onRegistered=_ => (), ~updatedAt=0.0, ~onOpen=() => (), ~onClose=() => (),
-    ~onPatch, ~onSnapshot, ~onSnapshotConfirmed=?, ~onAck, ~onCustom=?, ~onMedia=?, ~onError=?, t,
+    ~onCloseCode=?, ~onPatch, ~onSnapshot, ~onSnapshotConfirmed=?, ~onAck, ~onCustom=?, ~onMedia=?, ~onError=?, t,
   ) => {
     if (t.disposed) {invalid_arg("Cannot subscribe to a disposed connection")};
     let id = t.nextId;
     t.nextId = id + 1;
     let recovery = Option.value(recovery, ~default=t.owner.manual ? Manual : Automatic);
+    let notify = code => {
+      Option.iter(handler => handler(code), onCloseCode);
+      onClose();
+    };
     let registered = ref(None);
     let register = (socket: Socket.connection_handle) => {
-      let handle = {channel: socket.channelId, id, socket, onClose};
+      let handle = {channel: socket.channelId, id, socket, onClose: notify};
       registered := Some(handle);
       Hashtbl.replace(t.handles, id, socket);
       onRegistered(handle);
     };
-    let close = () => switch (recovery, registered^) {
-    | (Manual, Some(handle)) => endSubscription(t, handle)
-    | _ => onClose()
+    let close = () => switch (registered^) {
+    | Some(handle) when t.owner.manual || recovery == Manual =>
+      endSubscription(~code=t.owner.closeCode, t, handle)
+    | _ => notify(t.owner.closeCode)
     };
     try {
       let _ = Socket.subscribeChecked(
@@ -202,30 +208,30 @@ module Multiplexed = {
   let closeCode = _t => 1006;
   let disconnect = _t => ();
   let make = (~eventUrl as _, ~baseUrl as _) => ();
-  let subscribe =
-      (
-        ~channel as _,
-        ~recovery as _=?,
-        ~onRegistered as _=?,
-        ~updatedAt as _,
-        ~onOpen as _,
-        ~onClose as _,
-        ~onPatch as _,
-        ~onSnapshot as _,
-        ~onSnapshotConfirmed as _=?,
-        ~onAck as _,
-        ~onCustom as _=?,
-        ~onMedia as _=?,
-        ~onError as _=?,
-        _t,
-      ) => {
-    channel: "",
-    id: 0,
-  };
-  let subscribeChecked = subscribe;
+  let subscribeChecked = (
+    ~channel: string, ~recovery as _: option(recovery)=?, ~onRegistered as _: option((subscription_handle => unit))=?,
+    ~updatedAt as _: option(float)=?, ~onOpen as _: option((unit => unit))=?, ~onClose as _: option((unit => unit))=?,
+    ~onCloseCode as _: option((int => unit))=?,
+    ~onPatch as _: ((~payload: StoreJson.json, ~timestamp: float) => bool),
+    ~onSnapshot as _: (StoreJson.json => bool), ~onSnapshotConfirmed as _: option(unit => unit)=?,
+    ~onAck as _: ((string, string, option(string)) => unit),
+    ~onCustom as _: option((StoreJson.json => unit))=?, ~onMedia as _: option((StoreJson.json => unit))=?,
+    ~onError as _: option((string => unit))=?, _t: t,
+  ) => {channel, id: 0};
+
+  let subscribe = (
+    ~channel, ~updatedAt=?, ~onOpen=?, ~onClose=?, ~onPatch, ~onSnapshot,
+    ~onAck, ~onCustom=?, ~onMedia=?, ~onError=?, t,
+  ) =>
+    subscribeChecked(
+      ~channel, ~updatedAt?, ~onOpen?, ~onClose?, ~onAck, ~onCustom?, ~onMedia?, ~onError?,
+      ~onPatch=(~payload, ~timestamp) => {onPatch(~payload, ~timestamp); true;},
+      ~onSnapshot=data => {onSnapshot(data); true;},
+      t,
+    );
   let needsSnapshot = _ => false;
   let unsubscribe = (_t, _handle) => ();
-  let endSubscription = (_t, _handle) => ();
+  let endSubscription = (~code as _: option(int)=?, _t: t, _handle: subscription_handle) => ();
   let sendAction = (~actionId as _, ~action as _, _t) => false;
   let sendMutation = (~subscription as _, ~actionId as _, ~action as _, _t) => false;
   let sendCommand = (~subscription as _, ~actionId as _, ~sequence as _, ~action as _, _t) => false;
@@ -297,16 +303,11 @@ module Owner: {
       Option.iter((mux: Multiplexed.t) => {
         switch%platform () {
         | Melange =>
-          let alreadyClosed = mux.owner.isClosing;
           let state = mux.owner;
           RealtimeClient.Socket.disposeState(state);
-          if (!alreadyClosed) {
-            Js.Dict.entries(state.subscriptions)->Js.Array.forEach(~f=((_, callbacks)) =>
-              callbacks->Js.Array.forEach(~f=callback =>
-                if (!callback.disposed^) {RealtimeClient.Socket.safely(callback.onClose)}
-              )
-            );
-          };
+          Js.Dict.entries(state.subscriptions)->Js.Array.forEach(~f=((_, callbacks)) =>
+            callbacks->Js.Array.forEach(~f=RealtimeClient.Socket.notifyClosed)
+          );
         | Native => ()
         };
         Multiplexed.dispose(mux);

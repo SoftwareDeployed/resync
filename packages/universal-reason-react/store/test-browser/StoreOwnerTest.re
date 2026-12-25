@@ -78,13 +78,14 @@ let transport = () => {
   let manual = ref(0);
   let patches = ref(0);
   let acks = ref([||]);
-  let ack = (id, status, _) => acks := (acks^)->Js.Array.concat(~other=[|(id, status)|]);
-  let a = subscribe(~channel="one", ~ack, ~onOpen=() => incr(opens), ~onClose=() => incr(closes),
+  let ack = (origin, id, status, _) =>
+    acks := (acks^)->Js.Array.concat(~other=[|(origin, id, status)|]);
+  let a = subscribe(~channel="one", ~ack=ack("one"), ~onOpen=() => incr(opens), ~onClose=() => incr(closes),
     ~patch=_ => incr(patches), mux);
   let* _ = wait("first select", s => selects(s, 1) == [|"one"|]);
   let installed = ref(false);
   let hot = ref(false);
-  let b = subscribe(~channel="two", ~recovery=Manual, ~ack,
+  let b = subscribe(~channel="two", ~recovery=Manual, ~ack=ack("two"),
     ~onRegistered=_ => installed := true, ~onOpen=() => hot := installed^,
     ~onClose=() => incr(manual), mux);
   check(hot^ && Mux.sendMutation(~subscription=a, ~actionId, ~action, mux)
@@ -99,16 +100,29 @@ let transport = () => {
   let previous = Option.get(mux.owner.websocket);
   mux.owner.connectionState.last_pong = Js.Date.now() -. 16000.;
   let* () = send(~frame="broken", 1);
+  let* () = send(~frame={|{"type":"ponG"}|}, 1);
   let* () = send(~frame={|{"type":"batch","messages":[null,|} ++ reply("other", "error")
     ++ "," ++ reply("two", "error") ++ "," ++ reply("two", "ok") ++ "," ++ reply("one", "ok")
     ++ "," ++ patch ++ "]}", 1);
   let* _ = wait("batch", _ => patches^ == 1);
-  check(acks^ == [|(actionId, "error"), (actionId, "ok")|], "ack routing");
+  check(acks^ == [|("two", actionId, "error"), ("one", actionId, "ok")|], "ack routing");
+  let released = subscribe(~channel="released", ~ack=ack("released"), mux);
+  check(Mux.sendMutation(~subscription=released, ~actionId, ~action, mux), "disposed write");
+  Mux.unsubscribe(mux, released);
+  let uuidChannel = UUID.make();
+  let uuid = subscribe(~channel=String.uppercase_ascii(uuidChannel), ~ack=ack("uuid"), mux);
+  check(Mux.sendMutation(~subscription=uuid, ~actionId, ~action, mux), "uuid write");
+  let* () = send(~frame=reply("released", "error"), 1);
+  let* () = send(~frame=reply(uuidChannel, "ok"), 1);
+  let* _ = wait("uuid channel", _ => Array.length(acks^) >= 3);
+  check(Array.length(acks^) == 3 && (acks^)[2] == ("uuid", actionId, "ok"), "disposed ack");
   wake(event("pageshow"));
   check(manual^ == 1 && closes^ == 1 && mux.owner.websocket == None, "timeout before close");
+  Mux.unsubscribe(mux, uuid);
   let* next = wait("automatic reconnect", s => selects(s, 2) == [|"one"|]);
   emit(previous, message("message", {"data": patch}));
   emit(previous, event("error"));
+  emit(previous, event("close"));
   let* () = send(~frame=patch, 2);
   let* _ = wait("peer still usable", _ => patches^ >= 2);
   check(next.upgrades == 2 && opens^ == 2 && patches^ == 2 && closes^ == 1 && manual^ == 1,
@@ -128,11 +142,13 @@ let transport = () => {
   Mux.unsubscribe(mux, d);
   Owner.retire(first);
   Owner.retire(second);
-  let retry = Owner.borrow(owner(~eventUrl="/retry/_events", ()));
+  let retryOwner = owner(~eventUrl="/retry/_events", ());
+  let retry = Owner.borrow(retryOwner);
   let e = subscribe(~channel="retry", retry);
   let* before = wait("readiness", s => s.probes > 0 && retry.owner.probe.timer != None);
   Mux.unsubscribe(retry, e);
-  let stalled = Owner.borrow(owner(~eventUrl="/stall/_events", ()));
+  let stalledOwner = owner(~eventUrl="/stall/_events", ());
+  let stalled = Owner.borrow(stalledOwner);
   let f = subscribe(~channel="opening", stalled);
   let* _ = wait("opening", s => s.openings == 1);
   Mux.unsubscribe(stalled, f);
@@ -145,5 +161,13 @@ let transport = () => {
     ++ string_of_int(before.probes) ++ "/" ++ string_of_int(final.probes)
     ++ ", openings " ++ string_of_int(final.openings) ++ ", upgrades " ++ string_of_int(final.upgrades)
     ++ ", active " ++ string_of_int(final.active) ++ ", idle " ++ string_of_bool(idle(stalled)));
+  let ended = ref(0);
+  let _ = subscribe(~channel="again", ~onClose=() => incr(ended), retry);
+  check(retry.owner.probe.delay == 250, "fresh owner readiness backoff");
+  let _ = subscribe(~channel="again", ~onClose=() => incr(ended), stalled);
+  let* _ = wait("retirement in progress", s => s.openings == 3 && retry.owner.probe.timer != None);
+  Owner.retire(retryOwner);
+  Owner.retire(stalledOwner);
+  check(ended^ == 2 && idle(retry) && idle(stalled), "opening and readiness retirement");
   resolve();
 };

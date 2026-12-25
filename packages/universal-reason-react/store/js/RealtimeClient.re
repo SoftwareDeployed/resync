@@ -293,6 +293,8 @@ module Socket = {
   type subscription_callbacks = {
     id: string,
     recovery: recovery,
+    mutable closeNotified: bool,
+    mutable receivedSnapshot: bool,
     onOpen: unit => unit,
     onClose: unit => unit,
     onPatch: (~payload: StoreJson.json, ~timestamp: float) => bool,
@@ -352,7 +354,7 @@ module Socket = {
     mutable isClosing: bool,
   };
 
-  [@mel.scope "Reflect"] external deleteState: (Js.Dict.t(multiplexed_state), string) => bool = "deleteProperty";
+  [@mel.scope "Reflect"] external deleteState: (Js.Dict.t('a), string) => bool = "deleteProperty";
 
   /* Global websocket state per URL combination */
   let globalStatesRef: ref(Js.Dict.t(multiplexed_state)) = ref(Js.Dict.empty());
@@ -499,7 +501,7 @@ module Socket = {
     let key = ackKey(origin.channel, actionId);
     let previous = Hashtbl.find_opt(state.pendingAcks, key);
     switch (previous) {
-    | _ when origin.disposed^ || (origin.recovery == Manual) != Option.is_some(sequence) => false
+    | _ when origin.disposed^ || (state.manual || origin.recovery == Manual) != Option.is_some(sequence) => false
     | _ when Option.is_some(sequence) && Events.needsSnapshot(origin.events) => false
     | Some(pending) when pending.origin !== origin => false
     | _ =>
@@ -615,6 +617,7 @@ module Socket = {
            Only the consumer knows whether the baseline actually changed. */
         if (Events.acceptsSnapshot(callback.events, revision)
             && callback.onSnapshot(data) && !callback.disposed^) {
+          callback.receivedSnapshot = true;
           Events.confirmedSnapshot(callback.events, revision);
           callback.onSnapshotConfirmed();
         }
@@ -698,7 +701,19 @@ module Socket = {
     Js.Dict.entries(state.subscriptions)
     ->Js.Array.some(~f=((_, callbacks)) => Array.length(activeCallbacks(callbacks)) > 0);
 
-  let maybeClose = state => if (!hasSubscriptions(state)) {release(state)};
+  let maybeClose = state => if (!hasSubscriptions(state)) {
+    release(state);
+    /* A new lease starts fresh. Only a retry inherits probe backoff. */
+    if (state.shared) {state.probe.delay = 250};
+  };
+
+  /* A consumer joining during backoff has not yet received a close. Mark
+     before calling user code: a close handler can retire the owner. */
+  let notifyClosed = callback =>
+    if (!callback.disposed^ && !callback.closeNotified) {
+      callback.closeNotified = true;
+      safely(callback.onClose);
+    };
 
   let heartbeatExpired = (lastPing, lastPong) => lastPing -. lastPong > pingTimeoutMs;
 
@@ -722,7 +737,7 @@ module Socket = {
         let subs = Js.Dict.entries(state.subscriptions);
         /* Install the single retry before invoking user code. A reentrant
            join shares it; a reentrant last release cancels it. */
-        if (subs->Js.Array.some(~f=((_, callbacks)) =>
+        if (!state.manual && subs->Js.Array.some(~f=((_, callbacks)) =>
           callbacks->Js.Array.some(~f=cb => !cb.disposed^ && cb.recovery == Automatic)
         )) {
           state.reconnectTimeoutId = Some(setTimeout(() => {
@@ -732,9 +747,7 @@ module Socket = {
           }, 1000));
         };
         subs->Js.Array.forEach(~f=((_, callbacks)) =>
-          callbacks->Js.Array.forEach(~f=callback =>
-            if (!callback.disposed^) {safely(callback.onClose)}
-          )
+          callbacks->Js.Array.forEach(~f=notifyClosed)
         );
       };
     }
@@ -743,6 +756,12 @@ module Socket = {
     if (!state.isConnecting && !state.isClosing && state.websocket == None) {
       clearReconnectTimeout(state);
       state.isConnecting = true;
+      Js.Dict.entries(state.subscriptions)->Js.Array.forEach(~f=((_, callbacks)) =>
+        callbacks->Js.Array.forEach(~f=callback => {
+          callback.closeNotified = false;
+          callback.receivedSnapshot = false;
+        })
+      );
       let probe = newProbe();
       /* The opening deadline can expire during readiness backoff. */
       probe.delay = state.probe.delay;
@@ -927,6 +946,8 @@ module Socket = {
 
     let callbacks = {
       id: callbackId,
+      closeNotified: false,
+      receivedSnapshot: false,
       recovery: Option.value(recovery, ~default=state.manual ? Manual : Automatic),
       onOpen,
       onClose,
@@ -956,8 +977,13 @@ module Socket = {
     )) {
       invalid_arg("Cannot mix manual and automatic listeners on one channel");
     };
-    let hadActiveSubscription =
-      activeCallbacks(existing)->Js.Array.some(~f=callback => callback.subscription == subscription);
+    /* An independent late consumer cannot use another listener's cached
+       state. Share an in-flight select, but request a new baseline once
+       the previous one has already arrived. */
+    let shareSelect = activeCallbacks(existing)->Js.Array.some(~f=callback =>
+      callback.subscription == subscription &&
+      (!state.shared || callback.recovery == Manual || !callback.receivedSnapshot)
+    );
     Js.Dict.set(
       state.subscriptions,
       channelId,
@@ -984,9 +1010,11 @@ module Socket = {
               )
             | None => [||]
             };
-          Js.Dict.set(state.subscriptions, channelId, remaining);
           if (Array.length(remaining) == 0) {
-            let _ = sendFrame(state, unsubscribeFrameString(channelId));
+            deleteState(state.subscriptions, channelId)->ignore;
+            sendFrame(state, unsubscribeFrameString(channelId))->ignore;
+          } else {
+            Js.Dict.set(state.subscriptions, channelId, remaining);
           };
           maybeClose(state);
         };
@@ -1002,7 +1030,7 @@ module Socket = {
         connect(state);
         switch (state.websocket) {
         | Some(ws) when ws->WebSocket.readyState == 1 =>
-          if (!hadActiveSubscription) {
+          if (!shareSelect) {
             sendFrame(state, selectFrameString(subscription, updatedAt))->ignore;
           };
           onOpen();

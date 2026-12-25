@@ -71,6 +71,7 @@
  (target StorePolicyApp.bundle.js)
  (deps
   (package resync)
+  (glob_files dist/node_modules/resync.universal_reason_react_store_js/*.mjs)
   dist/packages/universal-reason-react/store/test-browser/StoreOwnerTest.mjs
   (:entrypoint dist/packages/universal-reason-react/store/test-browser/StorePolicyApp.mjs))
  (mode (promote (until-clean) (into generated)))

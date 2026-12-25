@@ -838,6 +838,14 @@ module Synced = {
     let confirmedStateRef: ref(state) = ref(Schema.emptyState);
     let queryResultListenerIdRef:
       ref(option(QueryCache.loaded_result_listener_id)) = ref(None);
+    let listenerCache: ref(option(QueryCache.t)) = ref(None);
+    let removeQueryListener = () => {
+      Option.iter(cache => Option.iter(id =>
+        QueryCache.unlistenLoadedResults(~t=cache, id), queryResultListenerIdRef^
+      ), listenerCache^);
+      listenerCache := None;
+      queryResultListenerIdRef := None;
+    };
     let streamingRef: ref(Schema.streaming_state) = ref(Schema.emptyStreamingState);
     [@melange_only]
     let streamingRevisionRef = ref(0);
@@ -1634,7 +1642,7 @@ module Synced = {
                 };
                 resolveScopeReady();
               },
-              ~onClose=() =>
+              ~onCloseCode=code =>
                 if (isCurrentScopeGeneration(scopeGeneration)) {
                   if (privateOnline) {
                     stopCommands();
@@ -1647,7 +1655,7 @@ module Synced = {
                   emitEvent(StoreEvents.Close);
                   switch (Schema.policy) {
                   | OfflineFirst => ()
-                  | PrivateOnline({onDisconnect, _}) => onDisconnect(Mux.closeCode(multiplexed))
+                  | PrivateOnline({onDisconnect, _}) => onDisconnect(code)
                   };
                 },
               ~onPatch=(~payload, ~timestamp) =>
@@ -1763,8 +1771,7 @@ module Synced = {
       Hashtbl.clear(durableActions);
       Option.iter(BroadcastChannel.close, Controller.getBroadcastChannel());
       Controller.setBroadcastChannel(None);
-      Option.iter(id => QueryCache.unlistenLoadedResults(~t=UseQuery.getQueryCache(), id), queryResultListenerIdRef^);
-      queryResultListenerIdRef := None;
+      removeQueryListener();
       sourceRef := None;
       confirmedStateRef := Schema.emptyState;
       streamingRef := Schema.emptyStreamingState;
@@ -1774,6 +1781,12 @@ module Synced = {
     let hydrateStore = () => {
       switch%platform () {
       | Melange =>
+        if (!privateOnline && Option.is_some(Schema.queries)) {
+          let cache = UseQuery.getQueryCache();
+          QueryCache.checkOwner(~owner=Schema.owner, cache);
+          removeQueryListener();
+          listenerCache := Some(cache);
+        };
         unwatch^();
         Option.iter(owner => unwatch := Owner.onRetire(owner, dispose), Schema.owner);
       | Native => ()
@@ -1826,13 +1839,15 @@ module Synced = {
               actions => {
                 sourceRef := Some(actions);
                 if (!privateOnline) {
-                  Local.replaceLoadedQueryResultListener(
-                    ~listenerIdRef=queryResultListenerIdRef,
-                    ~queryCache=UseQuery.getQueryCache(),
-                    ~queriesConfig=Schema.queries,
-                    ~confirmedStateRef,
-                    ~refreshOptimisticState,
-                    (),
+                  Option.iter(queryCache =>
+                    Local.replaceLoadedQueryResultListener(
+                      ~listenerIdRef=queryResultListenerIdRef,
+                      ~queryCache,
+                      ~queriesConfig=Schema.queries,
+                      ~confirmedStateRef,
+                      ~refreshOptimisticState,
+                      (),
+                    ), listenerCache^
                   );
                   let channel =
                     StoreBroadcast.openChannel("resync.store." ++ Schema.storeName);
