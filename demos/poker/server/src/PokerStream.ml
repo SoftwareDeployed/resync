@@ -85,8 +85,14 @@ let handler ?store ?(heartbeat_timeout_ms = 15_000) ~configured_model ~configure
                 viewer.wake ();
                 let+ () = send_text (Yojson.Safe.to_string (`Assoc ["type", `String "pong"])) in
                 `Continue
-            | Ok (`Intent intent) -> let+ outcome = viewer.apply intent in
-                if outcome = Unknown then `Closed else `Continue
+            | Ok (`Intent intent) ->
+                let+ outcome = viewer.apply intent in
+                (* An idle input ends the viewer synchronously. Preserve its
+                   reason even if receive wins the race with the watchdog. *)
+                (match Lwt.state terminated with
+                 | Lwt.Return `Idle -> `Idle
+                 | Lwt.Return `Closed -> `Closed
+                 | _ -> if outcome = Unknown then `Closed else `Continue)
             | Error message -> let+ () = viewer.invalid message in `Continue
             in
             match result with

@@ -104,6 +104,24 @@ let heartbeat_restore store =
   print_endline "Heartbeat: stale socket released and same lobby host restored OK";
   Lwt.return_unit
 
+let idle_close store =
+  let* host = connect store in
+  let* () = send host "host" in
+  let* _ = credential host in
+  let* lobby = read host "state" in
+  let code = member "code" (member "room" lobby) |> to_string in
+  let table = Hashtbl.find PokerRoom.tables code in
+  let clock = (Option.get table.seats.(0)).clock in
+  clock.idle_at <- clock.now () - 1;
+  let* () = send host "deal" in
+  let closed, signal = Lwt.wait () in
+  let unexpected _ _ _ = failwith "unexpected control frame" in
+  Dream_pure.Stream.read host ~data:(fun _ _ _ _ _ -> failwith "unexpected data")
+    ~flush:(fun () -> failwith "unexpected flush") ~ping:unexpected ~pong:unexpected
+    ~close:(Lwt.wakeup_later signal) ~exn:(Lwt.wakeup_later_exn signal);
+  let+ reason = closed in
+  check "idle closes with 4001" (reason = 4001)
+
 let heartbeat_fold store =
   let* host = connect store in
   let* guest = connect store in
@@ -369,9 +387,10 @@ let () =
      || Sys.getenv_opt "PGSERVICE" <> None then
     failwith "POKER_TEST_DB_URL must target local PostgreSQL without host overrides";
   let store = PokerStore.create url in
-  Lwt_main.run (Lwt_unix.with_timeout 12. (fun () ->
+  Lwt_main.run (Lwt_unix.with_timeout 30. (fun () ->
       let* () = PokerStore.check store in
       if Array.length Sys.argv = 2 && Sys.argv.(1) = "retry" then CommandCases.retry store
-      else let* () = CommandCases.run ~store () in
-      Lwt.join [heartbeat_restore store; heartbeat_fold store; private_game store; reopen_lobby store;
+      else let* () = BridgeBytes.run store in
+      let* () = CommandCases.run ~store () in
+      Lwt.join [CommandCases.lobby_grace store; idle_close store; heartbeat_restore store; heartbeat_fold store; private_game store; reopen_lobby store;
                 solo store "local"; solo store "jev"; solo store "fallback"]))
