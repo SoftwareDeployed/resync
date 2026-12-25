@@ -230,6 +230,26 @@ WebSocket.prototype.send = function (message) {
 };
 ```
 
+### Realtime messages handled one message late
+
+**Problem:** The server acts on a WebSocket message only when the client's next message arrives. A mutation or command is acknowledged at the next ping, up to 5 seconds later, and may by then be rejected as stale. It starts after a burst of messages, for example several subscriptions opening at once, and lasts until the socket closes. Messages from the server are not delayed.
+
+**Cause:** Dream reads WebSocket frames through `httpun-ws`. Release 0.2.0 hands the application only the first two frames of one socket read and then stays one frame behind. `dune-project` pins the fix proposed upstream in [anmonteiro/httpun-ws#83](https://github.com/anmonteiro/httpun-ws/pull/83); a switch created before that pin still has the release.
+
+**Check:**
+```bash
+dune exec packages/reason-realtime/dream-middleware/test/dream_middleware_test.exe
+# The "websocket frames" tests fail on the unpinned library.
+```
+
+**Solution:**
+```bash
+bash scripts/opam-pin-from-dune-project.sh
+opam install httpun-ws   # rebuilds httpun-ws, dream-httpaf and dream
+```
+
+Then rebuild and restart every server. Production images need the same pin.
+
 ### Database connection errors
 
 **Problem:** Can't connect to PostgreSQL

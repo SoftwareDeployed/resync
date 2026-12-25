@@ -57,6 +57,15 @@ opam install . --deps-only --with-test
 pnpm install --frozen-lockfile
 ```
 
+`dune-project` pins a few dependencies, and the script applies those pins to the switch. After you pull a change to a pin, run the same two commands again in your existing switch. opam rebuilds the re-pinned package and everything that depends on it:
+
+```bash
+bash scripts/opam-pin-from-dune-project.sh
+opam install . --deps-only --with-test
+```
+
+`httpun-ws` is pinned because release 0.2.0 delays WebSocket messages. Its pin rebuilds Dream. See [Realtime messages handled one message late](TROUBLESHOOTING.md#realtime-messages-handled-one-message-late).
+
 ### 3. Setup PostgreSQL
 
 ```bash
