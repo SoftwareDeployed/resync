@@ -183,6 +183,13 @@ let run = () => {
 };
 
 switch (mode) {
+| "#owner" =>
+  StoreOwnerTest.transport()
+  |> then_(() => {report(body, "Owner checks passed"); resolve()})
+  |> catch(error => {
+       report(body, "Owner failure: " ++ Js.String.make(error));
+       resolve();
+     })
 | "#sender" => handoff(~sender=true, ())
 | "#peer" => handoff(~sender=false, ())
 | "#sender-pruned" => handoff(~sender=true, ~prune=true, ())

@@ -243,6 +243,30 @@ module PolicyTest = {
       ++ "," ++ reply("todos", "ok") ++ "," ++ reply("todos", "error") ++ "]}");
   };
 
+  let owner = browser => {
+    let baseUrl = "http://127.0.0.1:8096";
+    let target = "packages/universal-reason-react/store/test-browser/owner_wire.exe";
+    let* server = TestServer.buildAndStart(
+      ~buildArgs=[|"build", "-j", "2", target|], ~spawnArgs=[|"_build/default/" ++ target|],
+      ~baseUrl, ~timeoutLabel="owner wire", (),
+    );
+    let test = () => {
+      let* page = Playwright.newPage(browser);
+      let* _ = Playwright.goto(page, baseUrl ++ "/#owner");
+      let* () = addScript(page, {"path": Playwright.cwd()
+        ++ "/packages/universal-reason-react/store/test-browser/generated/StorePolicyApp.bundle.js"});
+      let* _ = Playwright.waitForSelector(page, "body[data-policy-result]");
+      let* result = BrowserTestUtils.bodyText(page);
+      BrowserTestUtils.assertTrue(
+        ~label="Shared transport: real upgrades, recovery, wake, stalled handshake and release",
+        result == "Owner checks passed", ~details=result,
+      );
+    };
+    test()
+    |> catch(error => TestServer.stop(server) |> then_(() => BrowserTestUtils.rejectPromiseError(error)))
+    |> then_(() => TestServer.stop(server));
+  };
+
   let handoff = (browser, suffix) => {
     let* context = Playwright.newContext(browser);
     let* sender = Playwright.newPageInContext(context);
@@ -1596,6 +1620,7 @@ let run = () => {
             |> then_(_ => testOptionalQueryHooksPreserveHookOrder(~browser))
             |> then_(_ => testUseMutationResultBrowserState(~browser))
             |> then_(_ => PolicyTest.run(browser))
+            |> then_(_ => PolicyTest.owner(browser))
             |> then_(_ => browser->Playwright.close)
           )
      })
