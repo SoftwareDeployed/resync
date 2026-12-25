@@ -23,6 +23,7 @@ type binding = {send: PokerIntent.command => unit, dispose: unit => unit};
 [@melange_only]
 module Client = {
   module Session = PokerSession.Session;
+  [@mel.scope "window"] external auditSnapshot: Js.Undefined.t(bool => unit) = "pokerAuditSnapshot";
   module Owner = RealtimeClientMultiplexed.Owner;
   let eventUrl = () => UniversalRouter.publicPath(UniversalRouter.Realtime.events.path);
   let owner = () => Owner.make(~eventUrl=eventUrl(), ~baseUrl="", ());
@@ -92,10 +93,14 @@ module Client = {
         };
       },
     };
+    /* An optional monitor can check the private serializer without ever
+       receiving its output, even if the policy regresses. */
+    let audit = ref(_ => ());
     let confirm = fun
       | Some(view: view) => {
         if (current^ == None && view.status.persistent) {reset()};
         current := Some({baseline: view, clock: view.clock, thinking: None});
+        audit^(Some(view));
         observer.confirmed(view);
         observer.phase(Playable);
       }
@@ -171,6 +176,9 @@ module Client = {
       |> ignore;
     | _ => ()
     };
+    Option.iter(report => {
+      audit := state => report(Seat.serializeSnapshot(state) == "null");
+    }, Js.Undefined.toOption(auditSnapshot));
     dispatch := send;
     observer.phase(Connecting);
     let _ = Seat.hydrateStore();

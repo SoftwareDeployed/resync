@@ -21,6 +21,7 @@ type callbacks = {
 [@melange_only]
 module Browser = {
   module Session = PokerSession.Session;
+  [@mel.scope "window"] external statusLoaded: Js.Undefined.t(unit => unit) = "pokerStatusLoaded";
   type meta;
   [@mel.scope "document"] external query: string => Js.Null.t(meta) = "querySelector";
   [@mel.get] external content: meta => string = "content";
@@ -55,11 +56,27 @@ module Browser = {
   let store = (ui: callbacks) => {
     let owner = Client.owner();
     UseQuery.initCacheWithOwner(owner);
-    let (_, release) = QueryCache.subscribe(~t=UseQuery.getQueryCache(),
-      ~key="poker-status", ~channel="poker-status", ());
+    let t = UseQuery.getQueryCache();
+    let key = "poker-status";
+    let listener = QueryCache.listenLoadedResults(~t, result =>
+      if (result.channel == key && Array.length(result.rows) == 1) {
+        Option.iter(report => report(), Js.Undefined.toOption(statusLoaded));
+      }
+    );
+    let (_, release) = QueryCache.subscribe(~t, ~key, ~channel=key, ());
+    let refreshStatus = () => {
+      let entry = QueryCache.getOrCreateEntry(~t, ~key, ());
+      Option.iter(handle =>
+        ignore(QueryCache.sendSelectFrame(~handle, ~channel=key, ~updatedAt=0.)),
+        entry.subscriptionHandle);
+    };
     let active = ref(None: option(binding));
     let playable = ref(false);
     let shared = ref(false);
+    /* Strip same-document links immediately, but never race admission.
+       The pending invite lives only until the binding settles. */
+    let pendingInvite = ref(None);
+    let attaching = ref(false);
     let stop = () => {
       playable := false;
       Option.iter(binding => binding.dispose(), active^);
@@ -67,14 +84,25 @@ module Browser = {
     };
     let rec start = (~replaced=false, admission) => {
       stop();
+      attaching := true;
+      let recovering = ref(replaced);
       let phase = phase => {
         playable := phase == Playable;
         switch (phase) {
+        | Playable =>
+          attaching := false;
+          recovering := false;
+          let invite = pendingInvite^;
+          pendingInvite := None;
+          ui.phase(phase);
+          Option.iter(join, invite)
+        | Expired(_) => attaching := false; ui.phase(phase); refreshStatus()
         | Disconnected("left") => start(Solo)
-        | Disconnected("replaced") when !replaced => switch (Session.load()) {
+        | Disconnected("replaced") when !recovering^ => switch (Session.load()) {
           | Some(token) => start(Restore(token), ~replaced=true)
           | None => ui.phase(phase)
           }
+        | Disconnected(_) => attaching := false; pendingInvite := None; ui.phase(phase)
         | _ => ui.phase(phase)
         };
       };
@@ -89,18 +117,20 @@ module Browser = {
         tick: ui.clock, thinking: ui.thinking, decision: ui.decision,
         notice: ui.notice, archive: ui.archive,
       }));
-    };
-    let invite = () => Session.takeInvite(~attached=shared^,
-      ~join=code => if (shared^) {
+    }
+    and join = code =>
+      if (shared^) {
         ui.notice("Leave this table before joining another.");
-      } else {start(Join(code))},
-      ~onServerError=message => if (playable^) {ui.notice(message)} else {
+      } else {start(Join(code))};
+    let invite = () => Session.takeInvite(~attached=(shared^ || attaching^),
+      ~join=code => if (attaching^) {pendingInvite := Some(code)} else {join(code)},
+      ~onServerError=message => if (playable^ || attaching^) {ui.notice(message)} else {
         ui.phase(Disconnected(message));
       });
     let reconnect = () => if (Session.invited()) {invite()} else {
       start(switch (Session.load()) { | Some(token) => Restore(token) | None => Solo });
     };
-    let onHash = () => if (playable^) {invite()};
+    let onHash = () => if (playable^ || attaching^) {invite()};
     Session.listen(onHash);
     reconnect();
     {
@@ -110,6 +140,7 @@ module Browser = {
       close: () => {
         Session.unlisten(onHash);
         stop();
+        QueryCache.unlistenLoadedResults(~t, listener);
         release();
         Client.Owner.retire(owner);
         UseQuery.disposeCache();

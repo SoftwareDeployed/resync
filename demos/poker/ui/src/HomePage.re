@@ -429,7 +429,7 @@ let make = () => {
         <p className="next-hand-status" role="status"> {React.string(status)} </p>
         {switch (connectionState) {
          | Disconnected(_) =>
-           <button className="primary-action" type_="button" onClick={_ => reconnect()}>
+           <button className="primary-action" type_="button" autoFocus=true onClick={_ => reconnect()}>
              {React.string("Reconnect")}
            </button>
          | _ => React.null
