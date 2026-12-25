@@ -148,6 +148,8 @@ let create: (
   ?authorize_action: Realtime_actions.authorize_action,
   ?scoped_action_store: (module Action_store.Scoped),
   ?action_store: (module Action_store.S),
+  ?memory_receipt_capacity: int,
+  ?memory_receipt_ttl: float,
   ?dispatch_mutation: ((module Caqti_lwt.CONNECTION) => mutation_name:string => Yojson.Basic.t => (unit, string) result Lwt.t option),
   unit,
 ) => Middleware.t;
@@ -156,6 +158,27 @@ let create: (
 Build middleware and provide callbacks for subscription resolution, snapshot loading, and optional action execution. If `~dispatch_mutation` is provided, it is tried first for every mutation frame; only mutations it returns `None` for fall through to `~handle_mutation`.
 
 Use `~handle_mutation_without_db` only when the server intentionally has no `Dream.sql` pool, such as an in-memory demo transport. It is selected when neither `~dispatch_mutation` nor DB-backed `~handle_mutation` is configured. Without `authorize_action`, the existing per-runtime memory key remains (mutation name, normalized UUID); exceptions produce error acknowledgements. Existing database handlers and custom `Action_store.S` stores retain their unscoped interface. These legacy keys are not isolation boundaries for private data.
+
+#### Compatibility change: no-DB replay is bounded
+
+Unscoped no-DB handlers previously retained settled acknowledgements for the
+runtime's lifetime. They now replay a success or rejection for the same
+(mutation name, lowercase action UUID) **only while retained**. A retry after
+expiry, eviction, runtime replacement or on another process can execute again
+against newer state. An unscoped `NoAck` releases the key immediately.
+
+For both scoped and unscoped no-DB handlers, configure `Middleware.create` or
+`Server_builder.with_middleware` with `~memory_receipt_capacity` (positive
+integer, default 4096 slots across the runtime) and `~memory_receipt_ttl`
+(positive finite seconds from settlement, default 3600). Replays do not
+extend retention. At capacity the oldest completed receipt is evicted to
+admit a new key, even before expiry. Pending claims are never evicted; if all
+slots are pending, a new key gets `NoAck`.
+
+Size both limits for the retry horizon and peak traffic. If repeats would
+be unsafe, check a server-issued generation on the action (e.g. a leave
+must match the current join instance, not just room and peer), or use a
+durable ledger retained beyond every possible retry.
 
 #### Scoped action receipts
 
@@ -181,13 +204,13 @@ Both Dream and the HTTP edge path check the UUID, resolve access, then run optio
 A receipt is keyed by a SHA-256 digest of the principal/resource pair and the lowercase UUID. A second digest binds the operation and JSON, including command position. Object keys are sorted recursively; array order and number types are significant. Duplicate object keys and non-finite floats are rejected. Different requests sharing a key conflict without revealing a previous outcome. Only hashes, operation name, UUID and outcome metadata are retained. Use a short public error for `Ack(Error(message))`; that message is stored and replayed verbatim.
 
 - **PostgreSQL:** apply the [offline migration](../packages/reason-realtime/dream-middleware/sql/README.md) before enabling scoped writes. Do not mix old and scoped writers. The default `Sql_action_store.with_claim` owns a single transaction on the supplied connection. Use that connection for all writes; do not commit inside the handler. A business rejection rolls back handler work to a savepoint and commits only the rejection. An explicit `NoAck` or handler exception rolls back the claim, allowing a later attempt. The guard confirms the original PostgreSQL transaction ID after commit: a driver can reconnect and successfully send an empty `COMMIT`. Unconfirmed outcomes return `NoAck`, never a fabricated success or failure. A later authorized attempt with the same key consults the ledger. Retain rows beyond the maximum retry horizon. Deleting a receipt permits reuse of that key.
-- **Memory:** each no-DB runtime has 4,096 slots, with completed receipts expiring after one hour or earlier under capacity pressure. `In_memory_action_store.create(~capacity, ~ttl, ())` accepts custom limits in seconds for direct use. Pending claims are never evicted; a full set of pending claims returns `NoAck`. Unlike SQL, memory cannot roll back. In scoped mode both a handler's `NoAck` and an exception suppress re-execution while retained. Unscoped `NoAck` still releases the key. Memory cannot coordinate processes or survive restart.
+- **Memory:** the bounds above apply. `In_memory_action_store.create(~capacity, ~ttl, ())` accepts equivalent limits for direct use. Unlike SQL, memory cannot roll back. In scoped mode both a handler's `NoAck` and an exception suppress re-execution while retained. Unscoped `NoAck` still releases the key. Memory cannot coordinate processes or survive restart.
 - **Side effects:** concurrent duplicates share the outcome, never the `Ack_after_commit` callback. Put nontransactional broadcasts there, not inside a transaction that might roll back. The callback may be lost if the original caller disappears. Use a transactional outbox when delivery must survive a crash.
 - **Custom stores:** supply `~scoped_action_store` implementing `Action_store.Scoped` alongside `~authorize_action`. Do not pass `~action_store` in scoped mode. An unconfirmed outcome must not invoke a separate failure recorder.
 
 For ordered sessions use `Action_guard.command` with the same backend, for example `In_memory_action_store.with_claim(receipts)` or `Sql_action_store.with_claim(db)`. The server owns one `Action_guard.cursor(~scope, ~last_processed)` per ordered session, not per socket. Success and business rejection advance the cursor. Stale positions are replay-only: a missing receipt or gap requires resync, never re-execution. After an unknown outcome, resync from authoritative state. Private commands must not be automatically resent on reconnect.
 
-For PostgreSQL, call `Sql_action_store.load_cursor(db, ~scope)` **after authorization** to start or resume the session. The SQL guard reserves the next position for that scope before the handler savepoint: business rejection preserves the position, transaction rollback releases it, and another process cannot take it with a different UUID. Receipt cleanup never resets the position. Use one ordered stream per authorized scope; on reattach continue from the server's position. Custom durable stores must provide equivalent serialization and recovery. The in-process cursor alone is not a distributed lock.
+For PostgreSQL, call `Sql_action_store.load_cursor(db, ~scope)` **after authorization** to start or resume the session. The SQL guard reserves the next position for that scope before the handler savepoint: business rejection preserves the position, transaction rollback releases it, and another process cannot take it with a different UUID. Receipt cleanup never resets the position. Use one ordered stream per authorized scope; on reattach continue from the server's position. If two restored cursors overlap, a matching replay at the next position synchronizes the local cursor with PostgreSQL's committed position. Conflicts and misses do not advance it. Custom durable stores must provide equivalent serialization and recovery; to support overlapping cursors, call `Action_claim.confirm_replay(claim, position)` only on a confirmed fingerprint match, before returning the stored acknowledgement. Memory requires one shared cursor per scope; separate cursors cannot serialize distinct keys. The in-process cursor alone is not a distributed lock.
 
 #### `Middleware.route`
 

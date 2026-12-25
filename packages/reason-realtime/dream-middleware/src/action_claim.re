@@ -10,11 +10,20 @@ type t = {
   request_hash: string,
   sequence: option(int),
   replay_only: bool,
+  mutable replay_position: option(int),
 };
 
 let conflict = Mutation_result.Ack(Error("Action ID already used for another request"));
 let unavailable = Mutation_result.Ack(Error("Action receipt unavailable; resync required"));
 let replay_only = claim => {...claim, replay_only: true};
+
+/* A business rejection can have exactly the same text as a conflict.
+   Only the store knows whether a matching receipt was found. */
+let confirm_replay = (claim, position) =>
+  switch (claim.sequence) {
+  | Some(n) when position >= n => claim.replay_position = Some(position)
+  | _ => ()
+  };
 
 let digest = json =>
   Json.to_string(json) |> Digestif.SHA256.digest_string |> Digestif.SHA256.to_hex;
@@ -62,6 +71,7 @@ let make = (~scope, ~action_id, ~operation, ~action) => {
         request_hash: digest(`List([kind, `String(mutation_name), canonical])),
         sequence,
         replay_only: false,
+        replay_position: None,
       });
     };
   };

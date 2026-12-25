@@ -212,6 +212,7 @@ let resume_commands = db => {
     Lwt.return(NoAck);
   });
   expect("aborted command", NoAck, lost);
+  let* overlapping = load();
   let* recovered = load();
   check("rollback did not advance position", G.last_processed(recovered) == 2);
   let* accepted = command(db, recovered, 15, 3, () => {
@@ -221,6 +222,13 @@ let resume_commands = db => {
   expect("next command after recovery", ok, accepted);
   let* final_cursor = load();
   check("success advanced position", G.last_processed(final_cursor) == 3);
+  let* rejected = command(db, final_cursor, 16, 4, () => Lwt.return(Action_claim.conflict));
+  expect("business error can match conflict text", Action_claim.conflict, rejected);
+  let* replay = command(db, overlapping, 15, 3, forbidden);
+  expect("matching earlier success", ok, replay);
+  check("catch up to durable position beyond replay", G.last_processed(overlapping) == 4);
+  let* continued = command(db, overlapping, 17, 5, () => Lwt.return(ok));
+  expect("continue after overlapping restore", ok, continued);
   total(db, 15, 1);
 };
 

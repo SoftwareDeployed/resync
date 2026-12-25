@@ -38,11 +38,13 @@ let replay = function
   | Ack_after_commit _ -> Ack (Ok ())
   | result -> result
 
-let run t key fingerprint ~replay_only callback =
+let run ?(on_match = fun () -> ()) t key fingerprint ~replay_only callback =
   expire t (t.now ());
   match Hashtbl.find_opt t.entries key with
   | Some (hash, _) when hash <> fingerprint -> Lwt.return Action_claim.conflict
-  | Some (_, result) -> Lwt.protected result
+  | Some (_, result) ->
+    on_match ();
+    Lwt.protected result
   | None when replay_only -> Lwt.return Action_claim.unavailable
   | None when not (reserve t) -> Lwt.return NoAck
   | None ->
@@ -75,6 +77,7 @@ let run t key fingerprint ~replay_only callback =
 let with_claim t (claim : Action_claim.t) =
   run t (Scoped (claim.scope_hash, claim.action_id)) claim.request_hash
     ~replay_only:claim.replay_only
+    ~on_match:(fun () -> Option.iter (Action_claim.confirm_replay claim) claim.sequence)
 
 let with_receipts t ~mutation_name ~action_id =
   run t (Legacy (mutation_name, action_id)) "" ~replay_only:false

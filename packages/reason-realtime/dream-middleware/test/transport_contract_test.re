@@ -230,6 +230,29 @@ let concurrent_commit = cancel_original => {
   };
 };
 
+let bounded_replay = () => {
+  let calls = ref(0);
+  let runtime = Middleware.create(
+    ~adapter=Adapter.pack((module F.Fake_adapter), F.Fake_adapter.create()),
+    ~resolve_subscription=(_, selection) => Lwt.return_some(selection),
+    ~load_snapshot=(_, _) => Lwt.return("{}"),
+    ~memory_receipt_capacity=1,
+    ~memory_receipt_ttl=3600.,
+    ~handle_mutation_without_db=(_, _, ~action_id as _, ~mutation_name as _, _) => {
+      incr(calls);
+      Lwt.return(Mutation_result.Ack(Ok(())));
+    },
+    (),
+  );
+  let send = n => ignore(Lwt_main.run(socket(runtime, frame(n), ())));
+  send(56);
+  send(56);
+  Alcotest.(check(int, "retained unscoped key replays", 1, calls^));
+  send(57);
+  send(56);
+  Alcotest.(check(int, "evicted unscoped key executes again", 3, calls^));
+};
+
 let runtime_receipts = () => {
   let calls = ref(0);
   let make = () => F.make_runtime(
@@ -330,6 +353,7 @@ let suite = (
     Alcotest.test_case("concurrent edge and socket rejection replay", `Quick, concurrent),
     Alcotest.test_case("concurrent retries do not repeat commit effects", `Quick, () => concurrent_commit(false)),
     Alcotest.test_case("cancelling the original preserves commit", `Quick, () => concurrent_commit(true)),
+    Alcotest.test_case("unscoped replay ends at configured capacity", `Quick, bounded_replay),
     Alcotest.test_case("runtime-local retries and exception replay", `Quick, runtime_receipts),
     Alcotest.test_case("NoAck, retry and one post-ack effect", `Quick, no_ack),
     Alcotest.test_case("first and last listener transitions", `Quick, membership),

@@ -25,6 +25,7 @@ let create ~adapter ~resolve_subscription ~load_snapshot ?snapshot_revision ?han
     ?handle_mutation_without_db ?dispatch_mutation ?validate_mutation
     ?handle_media ?handle_disconnect
     ?action_store ?authorize_action ?scoped_action_store
+    ?memory_receipt_capacity ?memory_receipt_ttl
     ?(use_db = Dream.sql) () =
   if Option.is_some action_store && Option.is_some authorize_action then
     invalid_arg "Use scoped_action_store with authorize_action, not action_store";
@@ -45,6 +46,7 @@ let create ~adapter ~resolve_subscription ~load_snapshot ?snapshot_revision ?han
   let broadcast = Membership.broadcast_fn membership in
   let execute =
     Actions.create ~broadcast ~action_store ~scoped_action_store ~authorize_action
+      ~memory_receipt_capacity ~memory_receipt_ttl
       ~use_db ~handle_mutation
       ~handle_mutation_without_db ~dispatch_mutation ~validate_mutation
   in
