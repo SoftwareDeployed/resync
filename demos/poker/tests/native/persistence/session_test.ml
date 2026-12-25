@@ -374,6 +374,8 @@ let solo store mode =
       let* () = R.play s 40 1 view {|{"version":1,"type":"restart"}|} in
       let* reset = R.snapshot s 40 1 in
       check "explicit clear" (List.assoc "credential" (to_assoc reset) = `Null);
+      let revision frame = member "revision" (R.payload frame) |> to_int in
+      check "closing journal revision" (revision reset = revision view + 1);
       let* () = R.ended s 40 "left" in
       R.close s in
   Printf.printf "Solo: %s path and cold resume OK\n%!" mode;
@@ -405,8 +407,12 @@ let () =
       else let* () = BridgeBytes.run store in
       let* () = CommandCases.run ~store () in
       let* () = RealtimeCases.persisted store in
+      let* () = RealtimeCases.mixed_commit store in
+      let* () = RealtimeCases.lifetimes store in
       let* () = RealtimeCases.late_bet store in
       let* () = RealtimeCases.failed_commit store ~lost:false in
       let* () = RealtimeCases.failed_commit store ~lost:true in
-      Lwt.join [CommandCases.lobby_grace store; idle_close store; heartbeat_restore store; heartbeat_fold store; private_game store; reopen_lobby store;
-                solo store "local"; solo store "jev"; solo store "fallback"]))
+      let* () = Lwt.join [RealtimeCases.guest_grace store; CommandCases.lobby_grace store; idle_close store; heartbeat_restore store; heartbeat_fold store; private_game store; reopen_lobby store;
+                solo store "local"; solo store "jev"; solo store "fallback"] in
+      print_endline "Checking queued guest command during lobby replacement";
+      RealtimeCases.queued_restart store))

@@ -668,7 +668,9 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
     let authorized () = current () && scope () = identity in
     let authorize () =
       let+ ok = ready () in
-      if ok && authorized () then Ok identity else failwith "resync"
+      if not ok then failwith "resync"
+      else if authorized () then Ok identity
+      else Error "revoked"
     in
     let apply db action =
       match Lwt.get Journal.capture, decode action with

@@ -56,7 +56,9 @@ let publish t ~mode ~clock ~send ~game ~decision ~diagnostic notify =
   | Some _ when game.PokerTypes.handNumber = 0 ->
       (match t.log with
        | None -> Journal.defer notify
-       | Some log -> Journal.close log [send] (fun () -> release t; notify ()))
+       | Some log ->
+           (* Project the confirmed closing revision before discarding the journal. *)
+           Journal.close log [send] (fun () -> Fun.protect ~finally:(fun () -> release t) notify))
   | Some store ->
       let log = match t.log with
         | Some log -> log
