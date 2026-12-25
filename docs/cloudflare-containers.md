@@ -45,6 +45,26 @@ other root-relative resources, form actions, HTTP redirects and socket paths.
 Readiness probes target the sibling of the mounted `_events` endpoint.
 The mounted storefront expects the chat app under the sibling `llm-chat` path.
 
+## Poker WebSockets
+
+Deploy the generated matcher, `routes.json`, `transport.json` and Worker
+configuration at the same revision. Poker registers `GET /_events` as a
+WebSocket. Forward the **whole socket** (e.g. `/demos/poker/_events` →
+`/_events`) to the table's named Dream instance, just like the bridge.
+Never send it to the optional snapshot hub, even for a socket that also
+subscribes to public status. The stateless edge transport refuses private
+selections. `RealtimeHub` can answer pings itself; its pong proves nothing
+about Dream or the game session.
+
+The poker Chromium suite's paused-server scenarios exercise both transports
+locally: while Dream is stopped there are no more pongs and the client times
+out (a pending private command can hit its ack deadline first). This does
+not test a Worker. Before rollout, repeat through the real staging Worker
+with a connected, idle test seat on each transport. Keep the Worker running
+and pause only Dream. Require no further application pongs or snapshots and
+a heartbeat timeout. Resume Dream and verify reconnect and seat restore.
+Check the upstream path, Host, Origin and instance without recording frames.
+
 ## Persistence
 
 Keep the existing PostgreSQL schema, Caqti pool, triggers and independent

@@ -1,3 +1,16 @@
+; Exercise the production asset loader without building the browser bundle.
+(rule
+ (target Index.re.css)
+ (action (write-file %{target} "/* poker deployment probe */")))
+
+(test
+ (name deployment_test)
+ (modules deployment_test)
+ (modes native)
+ (libraries unix str universal_reason_react_router_native)
+ (deps Index.re.css)
+ (action (run %{test} %{exe:../../server/src/server.exe})))
+
 (executable
  (name poker_engine_test)
  (modules poker_engine_test EquityCases HistoryCases)
