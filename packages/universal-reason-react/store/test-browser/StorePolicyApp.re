@@ -21,8 +21,9 @@ let offlineName = "test.offline";
 let scope = "seat";
 let closes = ref(0);
 
-let make = (~name, ~policy=?, ~channel, ()) =>
+let make = (~name, ~policy=?, ~owner=?, ~hooks=?, ~channel, ()) =>
   StoreBuilder.buildSynced(
+    ~owner?,
     StoreBuilder.make()
     |> StoreBuilder.withSchema({
          emptyState: "empty",
@@ -36,7 +37,7 @@ let make = (~name, ~policy=?, ~channel, ()) =>
          ~action_to_json=string_to_json,
        )
     |> StoreBuilder.withSync(
-         ~policy?,
+         ~policy?, ~hooks?,
          ~storeName=name,
          ~scopeKeyOfState=_ => scope,
          ~timestampOfState=_ => 0.,
@@ -47,8 +48,8 @@ let make = (~name, ~policy=?, ~channel, ()) =>
            eventUrl: "/_events",
            baseUrl: "",
          },
-         ~decodePatch=_ => None,
-         ~updateOfPatch=(_, state) => state,
+         ~decodePatch=_ => Option.map(_ => (), owner),
+         ~updateOfPatch=(_, state) => state ++ ":patched",
          ~streams=(None: option(StoreRuntimeTypes.streamsConfig(unit, unit, unit))),
          ~emptyStreamingState=(),
          (),
@@ -182,12 +183,212 @@ let run = () => {
   resolve();
 };
 
+module Mixed = {
+  open StoreOwnerTest;
+  let query = cache => QueryCache.subscribe(~t=cache, ~key="history", ~channel="history", ());
+  let policy = (confirmed, ended) => StoreOffline.Synced.PrivateOnline({
+    onConfirmed: value => confirmed := value,
+    onDisconnect: _ => incr(ended),
+  });
+  let snapshot = {|{"type":"snapshot","channel":"private","payload":"confirmed"}|};
+  let history = {|{"type":"snapshot","channel":"history","payload":["row"]}|};
+  let batch = messages => {|{"type":"batch","messages":[|} ++ String.concat(",", messages) ++ "]}";
+  let reply = (channel, actionId, status) =>
+    {|{"type":"ack","channel":"|} ++ channel ++ {|","actionId":"|}
+    ++ String.uppercase_ascii(actionId) ++ {|","status":"|} ++ status ++ {|"}|};
+  let idOf = (stats, id, kind, n) =>
+    Option.get(field(frames(stats, id, kind)[n].frame, "actionId"));
+
+  let routing = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    let session = owner();
+    let confirmed = ref("");
+    let ended = ref(0);
+    let hooks = StoreBuilder.Sync.hooks(~onMultiplexedHandle=_ => (), ());
+    check(rejected(() => make(~owner=session, ~hooks, ~name="invalid", ~channel="bad", ()))
+      && rejected(() => make(~owner=owner(~eventUrl="/other", ()), ~name="invalid", ~channel="bad", ())),
+      "incompatible owner accepted");
+    UseQuery.initCacheWithOwner(session);
+    let cache = UseQuery.getQueryCache();
+    let (_, release) = query(cache);
+    let (_, duplicate) = query(cache);
+    duplicate();
+    duplicate();
+    let* _ = wait("query first", s => selects(s, id) == [|"history"|]);
+    module A = (val make(~owner=session, ~name="shared.offline", ~channel="todos", ()));
+    module P = (val make(~owner=session, ~name="shared.private", ~channel="private",
+      ~policy=policy(confirmed, ended), ()));
+    let view = A.hydrateStore();
+    let _ = P.hydrateStore();
+    let* initial = wait("hot stores", s => Array.length(selects(s, id)) == 3);
+    check(initial.upgrades == id && initial.active == 1, "extra store upgrade");
+    let* () = send(~frame=batch([snapshot, history,
+      {|{"type":"patch","channel":"private","payload":{}}|},
+      {|{"type":"patch","channel":"todos","payload":{}}|},
+      {|{"type":"patch","channel":"history","payload":{}}|},
+    ]), id);
+    let* _ = wait("independent patches", s =>
+      view.value == "empty:patched" && confirmed^ == "confirmed:patched"
+      && QueryCache.getResult(~t=cache, ~key="history") == Some(Loaded([|string_to_json("row")|]))
+      && Array.length(selects(s, id)) == 4 && selects(s, id)[3] == "history"
+    );
+    let offline = A.dispatchForMutation("first");
+    let command = P.dispatchForMutation("first");
+    let* sent = wait("both writes", s =>
+      Array.length(frames(s, id, "mutation")) == 1 && Array.length(frames(s, id, "command")) == 1);
+    let a = idOf(sent, id, "mutation", 0);
+    let p = idOf(sent, id, "command", 0);
+    let* () = send(~frame=batch([reply("private", a, "error"), reply("todos", p, "error"),
+      reply("private", p, "ok"), reply("private", p, "error")]), id);
+    let* () = command;
+    check(A.status().pendingActions == 1, "crossed ack");
+    let* () = send(~frame=batch([reply("todos", a, "ok"), reply("todos", a, "error")]), id);
+    let* () = offline;
+    let replay = A.dispatchForMutation("lost");
+    let lost = expectRejection(P.dispatchForMutation("lost"));
+    let* committed = wait("commit", s =>
+      s.commits == sent.commits + 1 && Array.length(frames(s, id, "command")) == 2);
+    let original = idOf(committed, id, "mutation", 1);
+    let* () = send(id);
+    let* unknown = lost;
+    let next = id + 1;
+    let* resumed = wait("replay", s => Array.length(frames(s, next, "mutation")) > 0);
+    check(unknown && ended^ == 1 && resumed.upgrades == next && resumed.commits == committed.commits
+      && idOf(resumed, next, "mutation", 0) == original && selects(resumed, next) == [|"history", "todos"|]
+      && Array.length(frames(resumed, next, "command")) == 0, "mixed recovery");
+    let* () = send(~frame=reply("todos", original, "ok"), next);
+    let* () = replay;
+    let* stopped = expectRejection(P.dispatchForMutation("suspended"));
+    check(stopped && ended^ == 1, "manual origin woke");
+    P.dispose();
+    confirmed := "";
+    module Fresh = (val make(~owner=session, ~name="fresh", ~channel="private",
+      ~policy=policy(confirmed, ended), ()));
+    let _ = Fresh.hydrateStore();
+    let* _ = wait("manual rejoin", s => Array.length(selects(s, next)) == 3);
+    let* () = send(~frame=snapshot, next);
+    let* _ = wait("fresh confirmation", _ => confirmed^ == "confirmed");
+    let timeout = expectRejection(Fresh.dispatchForMutation("expire"));
+    let* () = send(~frame={|{"type":"pong"}|}, next);
+    let* timedOut = timeout;
+    let* after = wait("logical unsubscribe", s => Array.length(frames(s, next, "unsubscribe")) == 1);
+    check(timedOut && ended^ == 2 && after.active == 1 && after.upgrades == next
+      && Array.length(frames(after, next, "mutation")) == 1
+      && Array.length(frames(after, next, "command")) == 1, "ack timeout harmed peer");
+    let surviving = A.dispatchForMutation("alive");
+    let* s = wait("peer write", s => Array.length(frames(s, next, "mutation")) == 2);
+    let* () = send(~frame=reply("todos", idOf(s, next, "mutation", 1), "ok"), next);
+    let* () = surviving;
+    Fresh.dispose();
+    A.dispose();
+    release();
+    UseQuery.disposeCache();
+    Owner.retire(session);
+    let* _ = wait("last observer", s => s.active == 0);
+    resolve();
+  };
+
+  let releaseOrder = (i, j, k) => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    let session = owner();
+    module A = (val make(~owner=session, ~name="orders", ~channel="todos", ()));
+    module P = (val make(~owner=session, ~name="private", ~channel="private",
+      ~policy=policy(ref(""), ref(0)), ()));
+    let _ = A.hydrateStore();
+    let _ = P.hydrateStore();
+    let cache = QueryCache.make();
+    QueryCache.initWithOwner(~owner=session, cache);
+    let (_, release) = query(cache);
+    let close = [|A.dispose, P.dispose, release|];
+    let* _ = wait("order mount", s => Array.length(selects(s, id)) == 3);
+    close[i]();
+    close[i]();
+    let* _ = wait("one released", s => Array.length(frames(s, id, "unsubscribe")) == 1);
+    close[j]();
+    let* last = wait("two released", s => Array.length(frames(s, id, "unsubscribe")) == 2);
+    check(last.active == 1 && last.upgrades == id, "early socket close");
+    close[k]();
+    let order = string_of_int(i) ++ string_of_int(j) ++ string_of_int(k);
+    check(idle(Owner.borrow(session)), "client lease retained " ++ order);
+    let* _ = wait("server last release " ++ order, s => s.active == 0);
+    QueryCache.dispose(cache);
+    Owner.retire(session);
+    resolve();
+  };
+
+  let retire = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    let session = owner();
+    let cache = QueryCache.make();
+    QueryCache.initWithOwner(~owner=session, cache);
+    let (_, release) = query(cache);
+    let ended = ref(0);
+    let confirmed = ref("");
+    module Old = (val make(~owner=session, ~name="old", ~channel="private",
+      ~policy=policy(confirmed, ended), ()));
+    module Queued = (val make(~owner=session, ~name="old.offline", ~channel="todos", ()));
+    let _ = Old.hydrateStore();
+    let _ = Queued.hydrateStore();
+    let* _ = wait("old mount", s => Array.length(selects(s, id)) == 3);
+    let* () = send(~frame=batch([snapshot, history]), id);
+    let* _ = wait("old confirmed", _ => confirmed^ != "");
+    let pending = expectRejection(Old.dispatchForMutation("old"));
+    let* sent = wait("old pending", s => Array.length(frames(s, id, "command")) == 1);
+    let ws = Option.get(Owner.borrow(session).owner.websocket);
+    let queued = expectRejection(Queued.dispatchForMutation("queued"));
+    Owner.retire(session);
+    Owner.retire(session);
+    let* unknown = pending;
+    let* canceled = queued;
+    check(unknown && canceled && ended^ == 1 && rejected(() => Owner.borrow(session))
+      && rejected(() => query(cache)) && rejected(Old.hydrateStore)
+      && QueryCache.getResult(~t=cache, ~key="history") == None, "retire not terminal");
+    release();
+    let fresh = owner();
+    let received = ref("");
+    module New = (val make(~owner=fresh, ~name="new", ~channel="private",
+      ~policy=policy(received, ref(0)), ()));
+    let _ = New.hydrateStore();
+    let* _ = wait("new owner", s => selects(s, id + 1) == [|"private"|]);
+    emit(ws, message("message", {"data": batch([snapshot,
+      reply("private", idOf(sent, id, "command", 0), "ok")])}));
+    let* () = sleep(1100);
+    let* final = stats();
+    check(received^ == "" && final.active == 1 && final.upgrades == id + 1
+      && Array.length(frames(final, id + 1, "mutation")) == 0, "identity crossover");
+    Owner.retire(fresh);
+    module One = (val make(~name="isolated.one", ~channel="one", ()));
+    module Two = (val make(~name="isolated.two", ~channel="two", ()));
+    let _ = One.hydrateStore();
+    let _ = Two.hydrateStore();
+    let* _ = wait("isolated stores", s => s.active == 2 && s.upgrades == id + 3);
+    One.dispose();
+    Two.dispose();
+    let* _ = wait("isolated cleanup", s => s.active == 0);
+    resolve();
+  };
+
+  let run = () => {
+    let* () = routing();
+    let* () = releaseOrder(0, 1, 2);
+    let* () = releaseOrder(0, 2, 1);
+    let* () = releaseOrder(1, 0, 2);
+    let* () = releaseOrder(1, 2, 0);
+    let* () = releaseOrder(2, 0, 1);
+    let* () = releaseOrder(2, 1, 0);
+    retire();
+  };
+};
+
 switch (mode) {
-| "#owner" =>
-  StoreOwnerTest.transport()
+| "#owner" | "#mixed" =>
+  (mode == "#owner" ? StoreOwnerTest.transport() : Mixed.run())
   |> then_(() => {report(body, "Owner checks passed"); resolve()})
   |> catch(error => {
-       report(body, "Owner failure: " ++ Js.String.make(error));
+       report(body, "Owner failure: " ++ Printexc.to_string(Js.Exn.anyToExnInternal(error)));
        resolve();
      })
 | "#sender" => handoff(~sender=true, ())

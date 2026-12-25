@@ -7,7 +7,7 @@ module Socket = RealtimeClient.Socket;
 let (let*) = (promise, f) => then_(f, promise);
 
 type frame = {id: int, frame: StoreJson.json};
-type stats = {upgrades: int, active: int, probes: int, openings: int, frames: array(frame)};
+type stats = {commits: int, upgrades: int, active: int, probes: int, openings: int, frames: array(frame)};
 type response;
 external fetch: string => Js.Promise.t(response) = "fetch";
 external post: (string, {. "method": string, "body": string}) => Js.Promise.t(response) = "fetch";
@@ -27,7 +27,12 @@ let wait = (~ms=4000., label, predicate) => {
   let rec poll = () => {
     let* snapshot = stats();
     if (predicate(snapshot)) {resolve(snapshot)}
-    else if (Js.Date.now() > deadline) {reject(Failure(label))}
+    else if (Js.Date.now() > deadline) {
+      let recent = snapshot.frames->Js.Array.filter(~f=f => f.id == snapshot.upgrades)
+        ->Js.Array.map(~f=f => StoreJson.requiredField(~json=f.frame, ~fieldName="type", ~decode=string_of_json));
+      reject(Failure(label ++ ": upgrades=" ++ string_of_int(snapshot.upgrades)
+        ++ " active=" ++ string_of_int(snapshot.active) ++ " frames=" ++ String.concat(",", Array.to_list(recent))));
+    }
     else {let* () = sleep(25); poll()};
   };
   poll();
@@ -58,6 +63,9 @@ let subscribe = (~channel, ~recovery=RealtimeClient.Automatic, ~onOpen=?, ~onClo
   Mux.subscribeChecked(~channel, ~recovery, ~onOpen?, ~onClose?, ~onRegistered?,
     ~onPatch=(~payload, ~timestamp as _) => {patch(payload); true;},
     ~onSnapshot=_ => true, ~onAck=ack, mux);
+
+let rejected = f =>
+  try {f()->ignore; false} { | Invalid_argument(_) => true };
 
 let transport = () => {
   let first = owner();
@@ -122,7 +130,7 @@ let transport = () => {
   Owner.retire(second);
   let retry = Owner.borrow(owner(~eventUrl="/retry/_events", ()));
   let e = subscribe(~channel="retry", retry);
-  let* before = wait("readiness", _ => retry.owner.probe.timer != None);
+  let* before = wait("readiness", s => s.probes > 0 && retry.owner.probe.timer != None);
   Mux.unsubscribe(retry, e);
   let stalled = Owner.borrow(owner(~eventUrl="/stall/_events", ()));
   let f = subscribe(~channel="opening", stalled);
@@ -133,6 +141,9 @@ let transport = () => {
   let _ = subscribe(~channel="manual", ~recovery=Manual, ~onClose=() => incr(expired), stalled);
   let* final = wait(~ms=18000., "stalled handshake", _ => expired^ == 1);
   check(final.probes == before.probes && final.openings == 2 && final.upgrades == 4
-    && final.active == 0 && idle(stalled), "late retry or manual reopening");
+    && final.active == 0 && idle(stalled), "late retry or manual reopening: probes "
+    ++ string_of_int(before.probes) ++ "/" ++ string_of_int(final.probes)
+    ++ ", openings " ++ string_of_int(final.openings) ++ ", upgrades " ++ string_of_int(final.upgrades)
+    ++ ", active " ++ string_of_int(final.active) ++ ", idle " ++ string_of_bool(idle(stalled)));
   resolve();
 };

@@ -245,26 +245,23 @@ module PolicyTest = {
 
   let owner = browser => {
     let baseUrl = "http://127.0.0.1:8096";
-    let target = "packages/universal-reason-react/store/test-browser/owner_wire.exe";
-    let* server = TestServer.buildAndStart(
-      ~buildArgs=[|"build", "-j", "2", target|], ~spawnArgs=[|"_build/default/" ++ target|],
-      ~baseUrl, ~timeoutLabel="owner wire", (),
-    );
-    let test = () => {
+    let* cleanup = Owner_wire.start();
+    let test = (mode, label) => {
       let* page = Playwright.newPage(browser);
-      let* _ = Playwright.goto(page, baseUrl ++ "/#owner");
+      let* _ = Playwright.goto(page, baseUrl ++ "/#" ++ mode);
       let* () = addScript(page, {"path": Playwright.cwd()
         ++ "/packages/universal-reason-react/store/test-browser/generated/StorePolicyApp.bundle.js"});
       let* _ = Playwright.waitForSelector(page, "body[data-policy-result]");
       let* result = BrowserTestUtils.bodyText(page);
       BrowserTestUtils.assertTrue(
-        ~label="Shared transport: real upgrades, recovery, wake, stalled handshake and release",
+        ~label,
         result == "Owner checks passed", ~details=result,
       );
     };
-    test()
-    |> catch(error => TestServer.stop(server) |> then_(() => BrowserTestUtils.rejectPromiseError(error)))
-    |> then_(() => TestServer.stop(server));
+    test("owner", "Shared transport: real upgrades, recovery, wake, stalled handshake and release")
+    |> then_(() => test("mixed", "Two mounted stores and queries: routing, replay, release orders and retirement"))
+    |> catch(error => {cleanup(); BrowserTestUtils.rejectPromiseError(error)})
+    |> then_(() => {cleanup(); resolve()});
   };
 
   let handoff = (browser, suffix) => {

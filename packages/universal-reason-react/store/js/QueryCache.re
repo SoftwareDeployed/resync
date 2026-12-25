@@ -51,32 +51,39 @@ type cache_entry = {
   mutable refCount: int,
 };
 
+module Owner = RealtimeClientMultiplexed.Owner;
+
 // Cache type with configurable WebSocket URLs
 type t = {
-  entries: Js.Dict.t(cache_entry),
+  mutable entries: Js.Dict.t(cache_entry),
+  mutable owner: option(Owner.t),
+  mutable disposed: bool,
+  mutable unwatch: unit => unit,
   mutable eventUrl: string,
   mutable baseUrl: string,
   mutable sharedConnection: option(RealtimeClientMultiplexed.Multiplexed.t),
   loadedResultListenersRef: StoreEvents.callback_registry(loaded_result),
 };
 
-// Platform-specific implementations
-[@melange_only]
 let make = () => {
   entries: Js.Dict.empty(),
   eventUrl: "",
   baseUrl: "",
   sharedConnection: None,
+  owner: None,
+  disposed: false,
+  unwatch: () => (),
   loadedResultListenersRef: ref([||]),
 };
 
-[@native_only]
-let make = () => {
-  entries: Js.Dict.empty(),
-  eventUrl: "",
-  baseUrl: "",
-  sharedConnection: None,
-  loadedResultListenersRef: ref([||]),
+let ensureLive = t =>
+  if (t.disposed) {invalid_arg("Query cache is disposed")};
+
+let ensureIsolated = t => {
+  ensureLive(t);
+  if (Option.is_some(t.owner)) {
+    invalid_arg("Cannot replace the transport of an owner-bound query cache");
+  };
 };
 
 let listenLoadedResults = (~t: t, listener: loaded_result_listener): loaded_result_listener_id =>
@@ -201,6 +208,7 @@ let uninitializedTransportMessage =
 // Configure WebSocket URLs at initialization
 [@melange_only]
 let init = (~eventUrl: string, ~baseUrl: string, t: t) => {
+  ensureIsolated(t);
   t.eventUrl = eventUrl;
   t.baseUrl = baseUrl;
 };
@@ -233,6 +241,50 @@ let disposeSubscription = (handle: subscription_handle) =>
       subscriptionHandle,
     )
   };
+
+[@melange_only]
+let releaseEntry = entry => {
+  clearPendingResync(entry);
+  let handle = entry.subscriptionHandle;
+  entry.subscriptionHandle = None;
+  entry.subscriptionChannel = None;
+  Option.iter(disposeSubscription, handle);
+};
+
+[@melange_only]
+let dispose = t =>
+  if (!t.disposed) {
+    t.disposed = true;
+    t.unwatch();
+    t.unwatch = () => ();
+    t.loadedResultListenersRef := [||];
+    t.owner = None;
+    t.sharedConnection = None;
+    let entries = t.entries;
+    t.entries = Js.Dict.empty();
+    Js.Dict.entries(entries)->Js.Array.forEach(~f=((_, entry)) => {
+      releaseEntry(entry);
+      entry.data = Loading;
+      entry.setSignal(Loading);
+    });
+  };
+
+[@native_only]
+let dispose = (_t: t) => ();
+
+[@melange_only]
+let initWithOwner = (~owner, t) => {
+  ensureIsolated(t);
+  if (t.eventUrl != "" || Option.is_some(t.sharedConnection)
+      || Js.Dict.entries(t.entries)->Js.Array.some(~f=((_, entry)) => entry.refCount > 0)) {
+    invalid_arg("Initialize a fresh query cache with its owner before subscribing");
+  };
+  t.unwatch = Owner.onRetire(owner, () => dispose(t));
+  t.owner = Some(owner);
+};
+
+[@native_only]
+let initWithOwner = (~owner as _: Owner.t, _t: t) => ();
 
 [@melange_only]
 let subscribeTransport =
@@ -282,7 +334,11 @@ let subscribeTransport =
     };
   };
 
-  switch (t.sharedConnection) {
+  let shared = switch (t.owner) {
+  | Some(owner) => Some(Owner.borrow(owner))
+  | None => t.sharedConnection
+  };
+  switch (shared) {
   | Some(multiplexed) =>
     let handle =
       RealtimeClientMultiplexed.Multiplexed.subscribeChecked(
@@ -335,6 +391,7 @@ let setConnectionHandle =
       ~t: t,
       handle: option(RealtimeClientMultiplexed.Multiplexed.t),
     ) => {
+  ensureIsolated(t);
   t.sharedConnection = handle;
   switch (handle) {
   | Some(_) =>
@@ -377,9 +434,8 @@ let subscribe =
       (),
     )
     : (Tilia.Core.signal(query_result(StoreJson.json)), unit => unit) => {
+  ensureLive(t);
   let entry = getOrCreateEntry(~t, ~key, ~updatedAt, ());
-  entry.refCount = entry.refCount + 1;
-  entry.subscriptionChannel = Some(channel);
 
   // Subscribe through the store-owned multiplexed connection when available.
   let handle =
@@ -388,7 +444,9 @@ let subscribe =
     | None => subscribeTransport(~t, ~entry, ~channel)
     };
 
-  // Update entry with subscription handle
+  // Count an observer only after its lease has been acquired.
+  entry.refCount = entry.refCount + 1;
+  entry.subscriptionChannel = Some(channel);
   entry.subscriptionHandle = handle;
 
   // Return signal and unsubscribe function
@@ -398,13 +456,7 @@ let subscribe =
       active := false;
       entry.refCount = max(0, entry.refCount - 1);
       if (entry.refCount == 0) {
-        clearPendingResync(entry);
-        switch (entry.subscriptionHandle) {
-        | Some(h) => disposeSubscription(h)
-        | None => ()
-        };
-        entry.subscriptionHandle = None;
-        entry.subscriptionChannel = None;
+        releaseEntry(entry);
       };
     };
   };

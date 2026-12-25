@@ -1,55 +1,107 @@
-/* A real loopback upgrade, not a Playwright WebSocket route. The test can
-   inspect the traffic or inject delayed/malformed responses over HTTP. */
-open Lwt.Syntax;
+/* Real loopback upgrades using the WebSocket server bundled with Playwright.
+   Separate the test peer from Dream's receive loop: bursts of adjacent frames
+   must be observable even when the last frame is immediately followed by close. */
+open Melange_json.Primitives;
+type server;
+type request;
+type response;
+type tcp;
+type buffer;
+type peer;
+type wsServer;
+[@mel.module "node:http"] external createServer: ((request, response) => unit) => server = "createServer";
+[@mel.module "playwright-core/lib/utilsBundle"] [@mel.new]
+external wsServer: {. "noServer": bool} => wsServer = "wsServer";
+[@mel.send] external upgrade: (wsServer, request, tcp, buffer, peer => unit) => unit = "handleUpgrade";
+[@mel.get] external url: request => string = "url";
+[@mel.send] external onData: (request, string, buffer => unit) => unit = "on";
+[@mel.send] external onEnd: (request, string, unit => unit) => unit = "on";
+[@mel.send] external onMessage: (peer, string, buffer => unit) => unit = "on";
+[@mel.send] external onClose: (peer, string, unit => unit) => unit = "on";
+[@mel.send] external toString: buffer => string = "toString";
+[@mel.send] external writeHead: (response, int, {. "Content-Type": string}) => unit = "writeHead";
+[@mel.send] external finish: (response, string) => unit = "end";
+[@mel.send] external onUpgrade: (server, string, (request, tcp, buffer) => unit) => unit = "on";
+[@mel.send] external listen: (server, int, string, unit => unit) => unit = "listen";
+[@mel.send] external stop: server => unit = "close";
+[@mel.send] external send: (peer, string) => unit = "send";
+[@mel.send] external close: peer => unit = "close";
+[@mel.send] external destroy: tcp => unit = "destroy";
 
-let upgrades = ref(0);
-let probes = ref(0);
-let openings = ref(0);
-let frames = ref([]);
-let sockets = Hashtbl.create(4);
-
-let accept = socket => {
-  incr(upgrades);
-  let id = upgrades^;
-  Hashtbl.add(sockets, id, socket);
-  let rec read = () => {
-    let* message = Dream.receive(socket);
-    switch (message) {
-    | None => Lwt.return_unit
-    | Some(frame) =>
-      frames := [`Assoc([("id", `Int(id)), ("frame", Yojson.Safe.from_string(frame))]), ...frames^];
-      read();
-    };
+let start = () => {
+  let upgrades = ref(0);
+  let probes = ref(0);
+  let openings = ref(0);
+  let frames = ref([||]);
+  let sockets = Hashtbl.create(4);
+  let committed = Hashtbl.create(4);
+  let stalled = ref([||]);
+  let accept = peer => {
+    incr(upgrades);
+    let id = upgrades^;
+    Hashtbl.add(sockets, id, peer);
+    onClose(peer, "close", () => Hashtbl.remove(sockets, id));
+    onMessage(peer, "message", data => {
+      let frame = StoreJson.parse(toString(data));
+      let field = name => StoreJson.field(frame, name);
+      if (field("type") == Some(string_to_json("mutation"))) {
+        /* Simulate committing once before losing a reply. */
+        Hashtbl.replace(committed, (field("channel"), field("actionId")), field("action"));
+      };
+      let record = StoreJson.Object.make(dict => {
+        StoreJson.Object.setInt(dict, "id", id);
+        StoreJson.Object.setJson(dict, "frame", frame);
+      });
+      frames := (frames^)->Js.Array.concat(~other=[|record|]);
+    });
   };
-  Lwt.finalize(read, () => {
-    Hashtbl.remove(sockets, id);
-    Lwt.return_unit;
+  let server = createServer((req, res) => switch (url(req)) {
+  | "/retry/readyz" =>
+    incr(probes);
+    writeHead(res, 503, {"Content-Type": "text/plain"});
+    finish(res, "retry");
+  | "/stats" =>
+    let stats = StoreJson.Object.make(dict => {
+      StoreJson.Object.setInt(dict, "upgrades", upgrades^);
+      StoreJson.Object.setInt(dict, "active", Hashtbl.length(sockets));
+      StoreJson.Object.setInt(dict, "commits", Hashtbl.length(committed));
+      StoreJson.Object.setInt(dict, "openings", openings^);
+      StoreJson.Object.setInt(dict, "probes", probes^);
+      StoreJson.Object.setJson(dict, "frames", array_to_json(x => x, frames^));
+    });
+    finish(res, StoreJson.stringify(x => x, stats));
+  | "/send" =>
+    let body = ref("");
+    onData(req, "data", chunk => body := body^ ++ toString(chunk));
+    onEnd(req, "end", () => {
+      let json = StoreJson.parse(body^);
+      let id = StoreJson.requiredField(~json, ~fieldName="id", ~decode=int_of_json);
+      switch (Hashtbl.find_opt(sockets, id), StoreJson.field(json, "frame")) {
+      | (Some(peer), Some(frame)) => send(peer, string_of_json(frame))
+      | (Some(peer), None) => close(peer)
+      | (None, _) => ()
+      };
+      finish(res, "ok");
+    });
+  | _ =>
+    writeHead(res, 200, {"Content-Type": "text/html"});
+    finish(res, "<!doctype html><body></body>");
   });
+  let ws = wsServer({"noServer": true});
+  onUpgrade(server, "upgrade", (request, socket, head) =>
+    if (url(request) == "/stall/_events") {
+      incr(openings);
+      stalled := (stalled^)->Js.Array.concat(~other=[|socket|]);
+    } else {
+      upgrade(ws, request, socket, head, accept);
+    }
+  );
+  let cleanup = () => {
+    Hashtbl.iter((_, peer) => close(peer), sockets);
+    (stalled^)->Js.Array.forEach(~f=destroy);
+    stop(server);
+  };
+  Js.Promise.make((~resolve, ~reject as _) =>
+    listen(server, 8096, "127.0.0.1", () => resolve(. cleanup))
+  );
 };
-
-let () = Dream.run(~interface="127.0.0.1", ~port=8096, ~greeting=false, req =>
-  switch (Dream.target(req)) {
-  | "/_events" => Dream.websocket(accept)
-  | "/stall/_events" =>
-    incr(openings);
-    let* () = Lwt_unix.sleep(30.);
-    Dream.respond(~code=503, "")
-  | "/retry/readyz" => incr(probes); Dream.respond(~code=503, "")
-  | "/readyz" | "/stall/readyz" => Dream.respond("ok")
-  | "/stats" => Dream.json(Yojson.Safe.to_string(`Assoc([
-      ("upgrades", `Int(upgrades^)), ("active", `Int(Hashtbl.length(sockets))),
-      ("probes", `Int(probes^)), ("openings", `Int(openings^)),
-      ("frames", `List(List.rev(frames^))),
-    ])))
-  | "/send" when Dream.method(req) == `POST =>
-    let* data = Dream.body(req);
-    let json = Yojson.Safe.from_string(data);
-    let socket = Hashtbl.find(sockets, Yojson.Safe.Util.(json |> member("id") |> to_int));
-    let* () = switch (Yojson.Safe.Util.member("frame", json)) {
-    | `String(frame) => Dream.send(socket, frame)
-    | _ => Dream.close_websocket(socket)
-    };
-    Dream.respond("ok")
-  | _ => Dream.html("<!doctype html><body></body>")
-  }
-);
