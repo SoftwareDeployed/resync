@@ -370,16 +370,21 @@ module Mixed = {
     let shared = owner();
     let ends = ref([||]);
     let cleared = ref(0);
+    let credential = ref(None);
     let onEnd = ref(() => ());
     let session: StoreBuilder.session = {
       attach: () => string_to_json("admit"),
-      onCredential: value => if (value == None) {incr(cleared)},
+      onCredential: value => {
+        credential := Option.map(string_of_json, value);
+        if (value == None) {incr(cleared)};
+      },
       onEnded: reason => {
         ends := (ends^)->Js.Array.concat(~other=[|reason|]);
         (onEnd^)();
       },
     };
     let binding = (~hooks=?, channel) => make(~owner=shared, ~channel, ~name=channel,
+      ~scopeOf=value => value == "foreign" ? "other" : scope,
       ~hooks?, ~session, ~policy=policy(ref(""), ref(0)), ());
     let view = (channel, position) =>
       {|{"type":"snapshot","channel":"|} ++ channel ++ {|","payload":"ready"|} ++ position ++ "}";
@@ -417,6 +422,11 @@ module Mixed = {
     let hooks = StoreBuilder.Sync.hooks(~onOpen=(~dispatch as _) => failwith("open hook"), ());
     module Hot = (val binding(~hooks, "hot"));
     let hot = Hot.hydrateStore();
+    let* () = Hot.whenReady();
+    check(Hot.status().ready, "throwing hot open left boot pending");
+    let* () = send(~frame={|{"type":"snapshot","channel":"hot","lastProcessed":0,"credential":"scope-secret","payload":"foreign"}|}, id);
+    let* _ = wait("credential on store-rejected scope", _ => credential^ == Some("scope-secret"));
+    check(hot.value == "empty", "foreign scope view accepted");
     let* () = send(~frame=ready("hot"), id);
     let* _ = wait("throwing hot open retained binding", _ => hot.value == "ready");
     let a = expectUnknown(Hot.dispatchForMutation("first"));
@@ -474,7 +484,8 @@ module Mixed = {
     let* () = send(~frame=terminal("last", "idle"), id);
     let* () = send(id);
     let* dropped = dropped;
-    let* _ = wait("terminal then socket close", s => selects(s, id + 1) == [|"history"|]);
+    let* resumed = wait("terminal then socket close", s => selects(s, id + 1) == [|"history"|]);
+    check(Array.length(frames(resumed, id + 1, "command")) == 0, "lost command replayed");
     Last.dispose();
     Loss.dispose();
     check(dropped && Array.length(ends^) == 9 && (ends^)[7] == "idle" && (ends^)[8] == "transport",
@@ -616,7 +627,7 @@ module Mixed = {
     let _ = Lost.hydrateStore();
     let* () = send(~frame=snapshot("lost", "0", "", "1", "ready"), id);
     let* _ = wait("ack deadline ready", _ => Array.length(trace^) == 9);
-    let timeout = expectRejection(Lost.dispatchForMutation("expire"));
+    let timeout = expectUnknown(Lost.dispatchForMutation("expire"));
     let* _ = command(3, 1.);
     let pong = () => send(~frame={|{"type":"pong"}|}, id);
     let* () = sleep(4000);

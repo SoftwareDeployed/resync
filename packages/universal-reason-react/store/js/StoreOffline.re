@@ -1695,7 +1695,9 @@ module Synced = {
                 },
               ~channel=Schema.encodeSubscription(subscription),
               ~updatedAt=hasSession ? 0. : Schema.timestampOfState(state),
-              ~onOpen=() => {
+              /* Open callbacks can throw after admission. Boot must still
+                 settle for a live subscription. */
+              ~onOpen=() => Fun.protect(~finally=resolveScopeReady, () => {
                 if (isCurrentScopeGeneration(scopeGeneration)) {
                   StoreRuntimeLifecycle.markConnectionOpen(lifecycle);
                   let lifecycleEvent =
@@ -1714,8 +1716,7 @@ module Synced = {
                   };
                   if (!privateOnline) {resumePendingActions(scopeGeneration)};
                 };
-                resolveScopeReady();
-              },
+              }),
               ~onCloseCode=code =>
                 if (isCurrentScopeGeneration(scopeGeneration)) {
                   if (privateOnline) {
