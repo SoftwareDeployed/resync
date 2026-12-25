@@ -41,13 +41,11 @@ let make store id revision members snapshot =
 
 let create store = make store (random_id ()) 0 [] None
 
-let message kind fields = Protocol.message (Protocol.envelope kind fields)
-let session token =
-  message "session" [ "token", (match token with None -> `Null | Some s -> `String s) ]
+let session token = Protocol.Credential token
 
 let archive store hash =
   let+ hands = PokerStore.summaries store hash in
-  message "archive" [ "hands", hands ]
+  Protocol.Archive (Protocol.envelope "archive" [ "hands", hands ])
 
 let rec ready journal =
   let pending = journal.pending in
@@ -99,7 +97,7 @@ let enqueue journal ~members ~checkpoint ~events ~diagnostic ~sends publish =
         end)
       (fun _ ->
          journal.failed <- true;
-         let error = Protocol.error_message "Could not save this table. Reload to reconnect." in
+         let error = Protocol.Notice "Could not save this table. Reload to reconnect." in
          List.iter (fun send -> deliver send error) sends;
          Lwt.return_unit)
   in
@@ -188,7 +186,7 @@ let load store ~token =
 let authorized journal seat hash =
   not journal.failed && not journal.closed && List.assoc_opt seat journal.members = Some hash
 
-let attach journal ~seat ~token ~(send : string -> unit) =
+let attach journal ~seat ~token ~send =
   let hash = digest token in
   let* ok = ready journal in
   if not ok || not (authorized journal seat hash) then Lwt.fail_with "Invalid poker session"
@@ -209,5 +207,5 @@ let replay journal ~seat ~number ~request_id ~send =
   | Some hash when ok && authorized journal seat hash ->
       let+ events = PokerStore.replay journal.store hash number in
       if authorized journal seat hash then
-        send (message "replay" [ "number", `Int number; "requestId", `Int request_id; "events", events ])
+        send (Protocol.Replay_result (Protocol.envelope "replay" [ "number", `Int number; "requestId", `Int request_id; "events", events ]))
   | _ -> Lwt.fail_with "Invalid poker session"
