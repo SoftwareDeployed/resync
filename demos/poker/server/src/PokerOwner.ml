@@ -150,20 +150,26 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
   (* Room.sit and restore can synchronously broadcast before returning
      the new seat. Bind the projection to that seat before delivery. *)
   let buffering = ref false and buffered = Queue.create () in
-  let replacing = ref false and final_view = ref None in
+  let replacing = ref false and last_view = ref None in
+  (* Retire on the last confirmed baseline. Only a fresh attachment sees
+     revision one of the new journal, never a clear on this binding. *)
+  let replace token =
+    emit (Credential (Some token));
+    finish Replaced
+  in
   let deliver = function
     | P.Quarantine -> finish Resync
     | P.State state ->
         let next = view state in
-        emit (View (next, `State));
-        if !replacing && not bridge then begin
-          final_view := Some next;
-          finish Replaced
-        end
-    | P.Clock json -> emit (Clock json); emit (View (project (), `Refresh))
-    | P.Credential token ->
-        if token = None && Option.is_some !membership then replacing := true;
-        emit (Credential token)
+        if not !ended then last_view := Some next;
+        emit (View (next, `State))
+    | P.Clock json ->
+        let next = project () in
+        last_view := Some next;
+        emit (Clock json); emit (View (next, `Refresh))
+    | P.Credential None when not bridge && Option.is_some !membership -> replacing := true
+    | P.Credential (Some token) when !replacing -> replace token
+    | P.Credential token -> emit (Credential token)
     | P.Archive json -> emit (Archive json)
     | P.Replay_result json -> emit (Replay json)
     | P.Notice message -> send_error message
@@ -569,67 +575,68 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
     | Some p when p.turn <> actual.turn -> Error "stale_turn"
     | _ -> Ok ()
   in
-  let apply_now ?expected intent =
-    match check expected with
-    | Error code -> Lwt.return (Rejected code)
-    | Ok () ->
-        match (intent : P.intent) with
-        | Host | Join _ | Restore _ -> Lwt.return (Rejected "invalid_command")
-        | Replay (number, request_id) ->
-            (match journal () with
-             | None -> if bridge then send_error "No saved hands."; Lwt.return (Rejected "no_archive")
-             | Some log ->
-                 let seat = match !membership with None -> 0 | Some m -> m.seat in
-                 pending := Some (log, seat, number, request_id);
-                 Journal.defer (fun () ->
-                     if not !reading then begin reading := true; Lwt.async read_replay end);
-                 Lwt.return Applied)
-        | Leave when Option.is_some !membership ->
-            if bridge then (let+ () = leave (Option.get !membership) in Applied)
-            else begin
-              PokerRoom.leave (Option.get !membership);
-              Journal.defer (fun () -> finish Left);
-              Lwt.return Applied
-            end
-        | _ ->
-            match handle_intent intent with
-            | Error message ->
-                if bridge then send_error message;
-                let code = match intent with
-                  | Act _ | Time _ when clock.turn = None -> "out_of_turn"
-                  | Time id when (position ()).turn <> Some id -> "stale_turn"
-                  | _ -> "illegal_move" in
-                Lwt.return (Rejected code)
-            | Ok () ->
-                (match intent with Set_mode _ -> () | _ -> PokerClock.activity clock);
-                if not bridge && intent = P.Restart && !membership = None
-                   && Option.is_some solo.log then Journal.defer (fun () -> finish Left);
-                Lwt.return Applied
+  let apply_now intent =
+    match (intent : P.intent) with
+    | Host | Join _ | Restore _ -> Lwt.return (Rejected "invalid_command")
+    | Replay (number, request_id) ->
+        (match journal () with
+         | None -> if bridge then send_error "No saved hands."; Lwt.return (Rejected "no_archive")
+         | Some log ->
+             let seat = match !membership with None -> 0 | Some m -> m.seat in
+             pending := Some (log, seat, number, request_id);
+             Journal.defer (fun () ->
+                 if not !reading then begin reading := true; Lwt.async read_replay end);
+             Lwt.return Applied)
+    | Leave when Option.is_some !membership ->
+        if bridge then (let+ () = leave (Option.get !membership) in Applied)
+        else begin
+          PokerRoom.leave (Option.get !membership);
+          Journal.defer (fun () -> finish Left);
+          Lwt.return Applied
+        end
+    | _ ->
+        match handle_intent intent with
+        | Error message ->
+            if bridge then send_error message;
+            let code = match intent with
+              | Act _ | Time _ when clock.turn = None -> "out_of_turn"
+              | Time id when (position ()).turn <> Some id -> "stale_turn"
+              | _ -> "illegal_move" in
+            Lwt.return (Rejected code)
+        | Ok () ->
+            (match intent with Set_mode _ -> () | _ -> PokerClock.activity clock);
+            if not bridge && intent = P.Restart && !membership = None
+               && Option.is_some solo.log then Journal.defer (fun () -> finish Left);
+            Lwt.return Applied
   in
-  let receive f =
+  let receive ?expected f =
     let* ok = ready () in
     if not ok || !admitting || not !admitted || not (current ()) then Lwt.return Unknown else
-    match PokerClock.due clock with
-    | `Disconnect -> finish Idle; Lwt.return Unknown
-    | `Fold ->
+    match check expected, PokerClock.due clock with
+    | Error code, _ -> Lwt.return (Rejected code)
+    | Ok (), `Fold when Option.is_some expected -> Lwt.return (Rejected "stale_turn")
+    | Ok (), `Disconnect -> finish Idle; Lwt.return Unknown
+    | Ok (), `Fold ->
         (match expire_turn () with
          | Ok () -> Lwt.return (Rejected "stale_turn")
          | Error _ -> finish Resync; Lwt.return Unknown)
-    | `Wait _ -> f ()
+    | Ok (), `Wait _ -> f ()
   in
   let apply ?expected (intent : P.intent) =
-    receive (fun () -> match intent with
+    if not bridge && Option.is_some store then Lwt.return (Rejected "guard_required")
+    else receive ?expected (fun () -> match intent with
       | (P.Host | Join _ | Restore _) when bridge ->
           let+ result = admit (match intent with Join s -> Join s | Restore s -> Restore s | _ -> Host) in
           if Result.is_ok result then Applied else Rejected "denied"
-      | _ -> apply_now ?expected intent)
+      | _ -> apply_now intent)
   in
   let invalid message =
     let+ _ = receive (fun () -> send_error message; Lwt.return (Rejected "invalid_command")) in ()
   in
   let projection () =
     let+ ok = ready () in
-    if ok && !admitted && current () then Some (project ()) else !final_view
+    if !replacing then !last_view
+    else if ok && !admitted && current () then Some (project ()) else None
   in
   let occupant = Journal.random_id () and solo_id = Journal.random_id () in
   let scope () =
@@ -670,9 +677,12 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
       | Some batch, Ok (expected, intent) ->
           let* outcome =
             if not (authorized ()) then Lwt.return Unknown
-            else match PokerClock.due clock with
-              | `Disconnect | `Fold -> Lwt.return (Rejected "stale_turn")
-              | `Wait _ -> apply_now ~expected intent in
+            else match check (Some expected), PokerClock.due clock with
+              | Error code, _ -> Lwt.return (Rejected code)
+              | Ok (), (`Disconnect | `Fold) -> Lwt.return (Rejected "stale_turn")
+              | Ok (), `Wait _ ->
+                  batch.entered <- true;
+                  apply_now intent in
           match outcome with
           | Rejected code -> Lwt.return (Ack (Error code))
           | Unknown -> Lwt.return NoAck
@@ -699,6 +709,11 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
         Journal.finish batch ~failed;
         wake () in
       match result with
+      | NoAck when not batch.entered && not (current ()) ->
+          (* A detach during acquisition aborted the claim before play.
+             No speculative engine state exists to quarantine. *)
+          finish_batch false;
+          Lwt.return NoAck
       | NoAck ->
           Fun.protect ~finally:(fun () -> finish_batch true) (fun () -> quarantine member);
           Lwt.return NoAck

@@ -97,6 +97,7 @@ type batch = {
   barrier : unit Lwt.t;
   release : unit Lwt.u;
   mutable logs : t list;
+  mutable entered : bool;
   writes : write Queue.t;
   notifications : (unit -> unit) Queue.t;
 }
@@ -117,7 +118,7 @@ let fence batch journal =
 
 let begin_command log =
   let barrier, release = Lwt.wait () in
-  let batch = { barrier; release; logs = []; writes = Queue.create (); notifications = Queue.create () } in
+  let batch = { barrier; release; logs = []; entered = false; writes = Queue.create (); notifications = Queue.create () } in
   Option.iter (fence batch) log;
   batch
 

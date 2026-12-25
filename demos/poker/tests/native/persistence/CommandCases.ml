@@ -147,10 +147,209 @@ let uncertain_memory () =
   release guest; release host;
   Lwt.return_unit
 
+let pause_start () =
+  let started, signal = Lwt.wait () and gate, proceed = Lwt.wait () in
+  let wrap (module Db : Caqti_lwt.CONNECTION) : db =
+    let module Paused = struct
+      include Db
+      let start () =
+        let* result = Db.start () in
+        if Lwt.is_sleeping started then Lwt.wakeup_later signal ();
+        let+ () = gate in result
+    end in
+    (module Paused) in
+  wrap, started, (fun () -> Lwt.wakeup_later proceed ())
+
+let release_before_apply store =
+  let wrap_connection, started, resume = pause_start () in
+  let* host = seat ~store ~wrap_connection Host in
+  let* guest = seat ~store (Join (code host)) in
+  let h = token host and revision = (view host).revision in
+  let pending = command host 1 1 (request host deal) in
+  let* () = started in
+  release host;
+  resume ();
+  let* result = pending in
+  let* () = Lwt.pause () in
+  check "cancel before apply" (result = NoAck && not (List.mem (End Resync) (events guest))
+      && Hashtbl.mem PokerRoom.tables (code guest));
+  let* restored = seat ~store (Restore h) in
+  check "cancel rolled back" (cursor restored = 0 && (view restored).revision = revision);
+  release restored; release guest;
+  Lwt.return_unit
+
+let direct_leave store =
+  let* ((viewer, _, _) as host) = seat ~store Host in
+  let* result = viewer.apply Leave in
+  check "requires claim" (result = Rejected "guard_required" && not (List.mem (End Left) (events host)));
+  let* result = command host 1 1 (request host leave) in
+  check "confirmed leave" (result = success && List.mem (End Left) (events host));
+  release host;
+  Lwt.return_unit
+
+let replacement_order store =
+  let* host = seat ~store Host in
+  let* guest = seat ~store (Join (code host)) in
+  let* _ = command host 1 1 (request host deal) in
+  let* _ = command host 2 2 (request host fold) in
+  let old = token host and before = events host in
+  let* result = command host 3 3 (request host {|{"version":1,"type":"restart"}|}) in
+  check "reopen" (result = success);
+  let added = List.take (List.length (events host) - List.length before) (events host) in
+  check "atomic replacement" (match added with
+    (* The previous fold's independent archive read may finish while the
+       restart waits for its claim, never between the two terminal events. *)
+    | [End Replaced; Credential (Some fresh)]
+    | [End Replaced; Credential (Some fresh); Archive _] -> fresh <> old
+    | _ -> false);
+  let viewer, _, _ = host in
+  let* final = viewer.projection () in
+  check "terminal baseline" ((Option.get final).revision >= (view host).revision);
+  let h = token host in
+  release host; release guest;
+  let* restored = seat ~store (Restore h) in
+  check "new binding starts at zero" (cursor restored = 0);
+  release restored;
+  Lwt.return_unit
+
+let attach_races store =
+  let* host = seat ~store Host in
+  let h = token host in
+  release host;
+  let attempt fail =
+    let gate, signal = Lwt.wait () in
+    let hash = Journal.digest h in
+    Hashtbl.replace Journal.writing hash gate;
+    let events = ref [] in
+    let viewer = open_viewer ~store ~configured_key:(fun () -> None)
+        ~configured_model:(fun () -> "offline") ~upstream_decision:(fun ~key:_ _ -> assert false)
+        ~sink:(fun e -> events := e :: !events) () in
+    let attaching = viewer.admit (Restore h) in
+    check "restore stalled" (Lwt.is_sleeping attaching);
+    Hashtbl.remove Journal.writing hash;
+    if fail then Lwt.wakeup_later_exn signal (Failure "temporary")
+    else begin viewer.release (); Lwt.wakeup_later signal () end;
+    let* result = attaching in
+    check "keep credential" (result = Error Busy && not (List.mem (Credential None) !events));
+    if not fail then check "no late admission" (!events = [End Released]);
+    viewer.release ();
+    Lwt.return_unit in
+  let* () = attempt true in
+  let* () = attempt false in
+  let* restored = seat ~store (Restore h) in
+  release restored;
+  Lwt.return_unit
+
+let verify_rejection store host revision =
+  let* actual = Journal.load store ~token:(token host) in
+  let* identity = scope host in
+  let+ cursor = PokerStore.with_connection store (fun db ->
+      Sql_action_store.load_cursor db ~scope:(Result.get_ok identity)) in
+  check "only position advanced in PostgreSQL"
+    ((Option.get actual).journal.revision = revision && Action_guard.last_processed cursor = 2)
+
+let privacy host guest =
+  let inspect viewer other =
+    let secrets = [token viewer; token other; Journal.digest (token viewer); Journal.digest (token other)] in
+    let scan text =
+      List.iter (fun secret ->
+          let rec loop i =
+            if i + String.length secret <= String.length text then begin
+              check "private data in event" (String.sub text i (String.length secret) <> secret);
+              loop (i + 1)
+            end in
+          loop 0) secrets in
+    let json event = scan (Yojson.Safe.to_string event) in
+    List.iter (function
+      | View (v, _) -> json v.status; json v.state
+      | Credential (Some s) -> check "only own credential" (s = token viewer)
+      | Clock j | Thinking j | Decision j | Archive j | Replay j -> json j
+      | Notice s -> scan s
+      | Credential None | End _ -> ()) (events viewer) in
+  inspect host guest; inspect guest host
+
+let memory_serial () =
+  let* ((viewer, _, _) as host) = seat Host in
+  let* guest = seat (Join (code host)) in
+  let gate, signal = Lwt.wait () in
+  let first = viewer.serial (fun () ->
+      let* () = gate in
+      let+ result = execute host 1 1 (request host deal) in
+      check "memory deal" (result = success)) in
+  let second = command guest 1 1 (request guest fold) in
+  check "other seat queued" (Lwt.is_sleeping second);
+  Lwt.wakeup_later signal ();
+  let* () = first in
+  let* result = second in
+  check "queued stale" (result = Ack (Error "stale_revision"));
+  release guest; release host;
+  Lwt.return_unit
+
+let guarded_alarm store ~offline =
+  let* host = seat ~store Host in
+  let* visitor = seat ~store (Join (code host)) in
+  let* _ = command host 1 1 (request host deal) in
+  let g = token visitor in
+  release visitor;
+  let wrap_connection, started, resume = pause_start () in
+  let* guest = seat ~store ~wrap_connection (Restore g) in
+  let h = token host in
+  release host;
+  let bridge = open_viewer ~store ~bridge:true ~configured_key:(fun () -> None)
+      ~configured_model:(fun () -> "offline") ~upstream_decision:(fun ~key:_ _ -> assert false)
+      ~sink:ignore () in
+  let* _ = bridge.admit (Restore h) in
+  let live = Hashtbl.find PokerSavedRoom.active (code guest) in
+  let clock = (Option.get live.room.seats.(0)).clock in
+  let turn = Option.get clock.turn in
+  let before = live.log.revision in
+  if offline then bridge.release ();
+  let pending = command guest 1 1 (request guest fold) in
+  let* () = started in
+  clock.turn <- Some {turn with regular_end = clock.now () - 1};
+  let action =
+    if offline then begin
+      PokerSavedRoom.arm live;
+      Lwt.return Unknown
+    end else begin
+      bridge.wake ();
+      let move = bridge.apply (Act Call) in
+      check "bridge waits" (Lwt.is_sleeping move);
+      move
+    end in
+  let* () = Lwt_unix.sleep 0.01 in
+  check "no premature fold" (not clock.sitting_out && live.log.revision = before);
+  resume ();
+  let* result = pending in
+  check "guard before alarm" (result = Ack (Error "out_of_turn"));
+  let* _ = action in
+  let* () = Lwt.pause () in
+  let* _ = Journal.ready live.log in
+  check "one timeout" (clock.sitting_out && live.room.game.handOver && live.log.revision = before + 1);
+  release guest; bridge.release ();
+  Lwt.return_unit
+
+let lobby_grace store =
+  let* host = seat ~store Host in
+  let* guest = seat ~store (Join (code host)) in
+  let g = token guest in
+  release guest;
+  let live = Hashtbl.find PokerSavedRoom.active (code host) in
+  let* () = Lwt.protected (Option.get live.alarm) in
+  let* () = Lwt.pause () in
+  let* _ = Journal.ready live.log in
+  let* loaded = Journal.load store ~token:g in
+  check "grace expired" (loaded = None && PokerRoom.count live.room = 1);
+  release host;
+  Lwt.return_unit
+
 let run ?store () =
   let* () = match store with
-    | None -> uncertain_memory ()
-    | Some db -> let* () = aborted_deal db in solo_scope db in
+    | None -> let* () = memory_serial () in uncertain_memory ()
+    | Some db ->
+        Lwt.join [release_before_apply db; direct_leave db; replacement_order db;
+                  aborted_deal db; solo_scope db; attach_races db;
+                  guarded_alarm db ~offline:false; guarded_alarm db ~offline:true] in
   let* host = seat ?store Host in
   let* original = seat ?store (Join (code host)) in
   let* identity = scope original in
@@ -175,6 +374,9 @@ let run ?store () =
   let invalid = request host {|{"version":1,"type":"action","action":{"kind":"check"}}|} in
   let* result = command host 2 2 invalid in
   check "rejected" (result = Ack (Error "illegal_move") && cursor host = 2 && view host == v);
+  let* () = match store with
+    | None -> Lwt.return_unit
+    | Some db -> verify_rejection db host v.revision in
   let action = request host raise_to and before = chips host in
   let* result = command ~before_publish:(fun () -> check "not published" (view host == v)) host 3 3 action in
   check "one raise" (result = success && chips host = before - 50 && (view host).revision = v.revision + 1);
@@ -187,6 +389,7 @@ let run ?store () =
   let* host, guest = match store with
     | None -> Lwt.return (host, guest)
     | Some store ->
+        privacy host guest;
         let h = token host and g = token guest in
         release host; release guest;
         let* () = restart h action (before - 50) in
@@ -197,12 +400,14 @@ let run ?store () =
         let* result = command guest 6 1 action in
         check "uncertain" (result = NoAck && view host == vh && view guest == vg);
         List.iter (fun s -> check "quarantined" (List.mem (End Resync) (events s))) [host; guest];
+        privacy host guest;
         let* new_host = seat ~store (Restore h) in
         let* new_guest = seat ~store (Restore g) in
         release host; release guest;
         check "reload" (cursor new_guest = 1 && chips new_guest = before - 50);
         let* result = command new_guest 6 1 action in
         check "confirmed retry" (result = success && chips new_guest = before - 50);
+        privacy new_host new_guest;
         Lwt.return (new_host, new_guest) in
   let* old_scope = scope guest in
   let old_action = request guest leave in

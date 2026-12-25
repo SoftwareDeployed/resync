@@ -22,7 +22,33 @@ let private_view events =
   check "no membership data" (member "token" v.state = `Null && member "members" v.state = `Null);
   cards 0
 
+let stale_deadline () =
+  let h = ref [] in
+  let host = viewer h and guest = viewer (ref []) in
+  let* _ = host.admit Host in
+  let code = member "room" (latest h).state |> member "code" |> to_string in
+  let* _ = guest.admit (Join code) in
+  let* _ = host.apply Deal in
+  let table = Hashtbl.find PokerRoom.tables code in
+  let clock = (Option.get table.seats.(0)).clock in
+  let turn = Option.get clock.turn in
+  clock.turn <- Some { turn with regular_end = clock.now () - 1 };
+  let before = table.game and revision = (latest h).revision in
+  let expected = { revision; hand = 1; turn = Some turn.id } in
+  let reject expected code =
+    let+ result = host.apply ~expected (Act Call) in
+    check code (result = Rejected code && table.game == before && not clock.sitting_out) in
+  let* () = reject { expected with revision = 0 } "stale_revision" in
+  let* () = reject { expected with hand = 0 } "stale_hand" in
+  let* () = reject expected "stale_turn" in
+  host.wake ();
+  let* () = Lwt.pause () in
+  check "watchdog folds" (clock.sitting_out && table.game.handOver);
+  guest.release (); host.release ();
+  Lwt.return_unit
+
 let run () =
+  let* () = stale_deadline () in
   let events = ref [] in
   let solo = viewer events in
   let* result = solo.admit Solo in
