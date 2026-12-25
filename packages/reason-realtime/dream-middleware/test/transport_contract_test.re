@@ -117,6 +117,14 @@ let mutation_routing = () => {
     let (closed, _) = write(63, target);
     Alcotest.(check(bool, "invalid channel is not a legacy write", true, closed));
   }, ["null", "42", {|""|}]);
+  let malformed = Printf.sprintf(
+    {|{"type":"mutation","channel":"other","actionId":"%s","action":{}}|}, F.action_id(63),
+  );
+  let error = Middleware.ack_message(
+    ~channel="other", ~action_id=F.action_id(63), ~status="error",
+    ~error="Invalid mutation frame: missing kind", (),
+  );
+  check("missing kind rejects on origin", (true, [error]), Lwt_main.run(socket(runtime, malformed, ())));
   let forwarded = channel => F.edge_request(runtime, Printf.sprintf(
     {|{"type":"mutation","actionId":"%s","subscription":"other","channel":"%s","action":{"kind":"save"}}|},
     F.action_id(64), channel,
