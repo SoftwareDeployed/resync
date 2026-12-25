@@ -506,6 +506,10 @@ module Socket = {
     };
   };
 
+  /* Edge selections canonicalize UUIDs; opaque channel names remain exact. */
+  let sameChannel = (a, b) =>
+    a == b || (UUID.hasValidFormat(a) && String.lowercase_ascii(a) == String.lowercase_ascii(b));
+
   let routeAck = (state, json) => {
     let text = name =>
       Option.bind(StoreJson.field(json, name), StoreJson.tryDecode(Melange_json.Primitives.string_of_json));
@@ -513,7 +517,7 @@ module Socket = {
     | (Some(id), Some(channel), Some(("ok" | "error") as status)) when UUID.isValidKey(id) =>
       let key = String.lowercase_ascii(id);
       switch (Hashtbl.find_opt(state.pendingAcks, key)) {
-      | Some({actionId, origin, expiry}) when !origin.disposed^ && origin.channel == channel =>
+      | Some({actionId, origin, expiry}) when !origin.disposed^ && sameChannel(origin.channel, channel) =>
         /* Consume before calling user code: a duplicate in this very batch
            must not reach either this caller or a sibling. */
         Hashtbl.remove(state.pendingAcks, key);

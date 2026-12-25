@@ -243,7 +243,7 @@ module PolicyTest = {
       ++ "," ++ reply("todos", "ok") ++ "," ++ reply("todos", "error") ++ "]}");
   };
 
-  let handoff = browser => {
+  let handoff = (browser, suffix) => {
     let* context = Playwright.newContext(browser);
     let* sender = Playwright.newPageInContext(context);
     let* peer = Playwright.newPageInContext(context);
@@ -269,9 +269,9 @@ module PolicyTest = {
       );
     let* () = route(sender, true);
     let* () = route(peer, false);
-    let* () = mount(sender, "#sender");
+    let* () = mount(sender, "#sender" ++ suffix);
     let* _ = Playwright.waitForSelector(sender, "body[data-write-sent]");
-    let* () = mount(peer, "#peer");
+    let* () = mount(peer, "#peer" ++ suffix);
     let* _ = Playwright.waitForSelector(peer, "body[data-policy-result]");
     let* peerId = BrowserTestUtils.bodyText(peer);
     let* () = drop(Option.get(original^));
@@ -279,7 +279,7 @@ module PolicyTest = {
     let* senderId = BrowserTestUtils.bodyText(sender);
     let* () = Playwright.closeContext(context);
     BrowserTestUtils.assertTrue(
-      ~label="A peer tab resumes one write; the origin settles on reconnect without another send",
+      ~label="A peer tab resumes one write; the origin settles on reconnect without another send" ++ suffix,
       UUID.isValidKey(senderId) && peerId == senderId && writes^ == [|senderId, senderId|],
       ~details="The tabs disagreed on the UUID or reopened a completed action",
     );
@@ -350,7 +350,8 @@ module PolicyTest = {
          },
       ~details="Unexpected private send, replay count or action identity",
     );
-    handoff(browser);
+    let* () = handoff(browser, "");
+    handoff(browser, "-pruned");
   };
 };
 
@@ -1127,6 +1128,7 @@ let testAckRouting = () => {
     ++ {|","status":"|} ++ status ++ {|"}|};
   let receive = Socket.receiveFrame(mux.owner);
   receive(reply(id, "history", "error"));
+  receive(reply(id, "TABLE", "error"));
   receive(reply(UUID.make(), "table", "ok"));
   receive(reply(id, "table", "later"));
   let ignored = Array.length(received^) == 0;
@@ -1136,12 +1138,17 @@ let testAckRouting = () => {
   let _ = Mux.sendMutation(~subscription=first, ~actionId=next, ~action, mux);
   Mux.unsubscribe(mux, first);
   receive(reply(next, "table", "ok"));
+  let uuidChannel = "store:" ++ String.uppercase_ascii(id);
+  let uuidOrigin = subscribe(uuidChannel);
+  let key = UUID.make();
+  let _ = Mux.sendMutation(~subscription=uuidOrigin, ~actionId=key, ~action, mux);
+  receive(reply(key, id, "ok"));
   let channel = StoreJson.field(StoreJson.parse((writes^)[0]), "channel");
   Mux.dispose(mux);
   BrowserTestUtils.assertTrue(
     ~label="Acks match the sending subscription and UUID exactly once",
     sent && ignored && channel == Some(ProbeSchema.action_to_json("table"))
-    && received^ == [|("store:table", id, "ok")|],
+    && received^ == [|("store:table", id, "ok"), (uuidChannel, key, "ok")|],
     ~details="Unknown, duplicate, wrong-channel or released writes reached a sibling",
   );
 };
