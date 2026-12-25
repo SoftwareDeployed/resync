@@ -22,6 +22,18 @@
  (url
   "git+https://github.com/futurGH/gluten.git#956e753dc0ee81dbe53f0979fe89d57d960e7856"))
 
+; Dream reads WebSocket frames through httpun-ws. Release 0.2.0 hands the
+; application only the first two frames of a socket read and then stays one
+; frame behind, so a message waits for the client's next ping. This commit is
+; upstream master plus the fix proposed in anmonteiro/httpun-ws#83. Remove the
+; pin once a release contains it.
+(pin
+ (package
+  (name httpun-ws)
+  (version 0.2.0))
+ (url
+  "git+https://github.com/TheCBaH/httpun-ws.git#68a6b506d7ffb50af46f44d7c244baaa41ab41f3"))
+
 (pin
  (url "git+https://github.com/ml-in-barcelona/server-reason-react.git")
  (package
