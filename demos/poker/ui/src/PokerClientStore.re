@@ -43,6 +43,7 @@ module Client = {
     };
   };
 
+  type store = {projection: option(view)};
   type command = {revision: float, hand: int, turn: int, intent: Js.Json.t};
   let encode = command => PokerIntent.jsonObject([|
     ("revision", Js.Json.number(command.revision)),
@@ -117,7 +118,7 @@ module Client = {
       |> StoreBuilder.withSchema({
            emptyState: None,
            reduce: (~state, ~action as _) => state,
-           makeStore: (~state, ~derive as _=?, ()) => state,
+           makeStore: (~state, ~derive as _=?, ()) => {projection: state},
          })
       |> StoreBuilder.withJson(
            ~state_of_json=decode, ~state_to_json=_ => Js.Json.null,

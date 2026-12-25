@@ -7,12 +7,6 @@ let inputValue = event => React.Event.Form.target(event)##value;
 let inputValue = _event => "";
 
 [@melange_only]
-[@mel.scope "location"] external reloadTable: unit => unit = "reload";
-
-[@native_only]
-let reloadTable = () => ();
-
-[@melange_only]
 let rangeStep = 1.0;
 
 [@native_only]
@@ -72,6 +66,7 @@ type jevLogEntry = {
 
 type connectionState =
   | Connecting
+  | Restoring
   | Connected
   | Disconnected(string);
 
@@ -79,6 +74,7 @@ let percent = value => string_of_int(int_of_float(value *. 100.0 +. 0.5));
 
 [@react.component]
 let make = () => {
+  let (confirmed, setConfirmed) = React.useState(() => false);
   let (game, setGame) = React.useState(() => PokerEngine.createGame());
   PokerCard.useMotion(game);
   let (room, setRoom) = React.useState(() => PokerStreamClient.solo);
@@ -182,12 +178,35 @@ let make = () => {
   React.useEffect0(() => {
     let persistent = ref(false);
     let stream =
-      PokerStreamClient.connect(
-        ~onOpen=() => {
-          setConnectionState(_ => Connected);
-          setMessage(_ => "");
+      PokerDriver.connect({
+        phase: phase => switch (phase) {
+        | Connecting => {
+            setConfirmed(_ => false);
+            setConnectionState(_ => Connecting);
+            setRemote(_ => None);
+            setHistory(_ => PokerHistory.empty);
+            pendingJev.current = None;
+            setJevLog(_ => [||]);
+            setMessage(_ => "");
+          }
+        | Restoring => setConnectionState(_ => Restoring)
+        | Playable => setConnectionState(_ => Connected)
+        | Disconnected(reason) | Expired(reason) =>
+          let message = switch (reason) {
+          | "idle" => "Disconnected after 10 minutes of inactivity. Reconnect to play again."
+          | "busy" => "This seat is active in another tab. Close it before reconnecting."
+          | "revoked" => "This seat is no longer available. Reconnect for a new table."
+          | "invalid_attach" | "denied" => "Invalid table link. Ask the host for a new invite."
+          | "timeout" | "transport" | "resync" | "replaced" => "Disconnected from the table. Reconnect to continue."
+          | reason => reason
+          };
+          setConnectionState(_ => Disconnected(message));
+          setClock(_ => None);
+          setThinkingSeat(_ => None);
+          setMessage(_ => message);
         },
-        ~onState=(next, nextRoom: PokerStreamClient.room) => {
+        state: (next, nextRoom: PokerStreamClient.room) => {
+          setConfirmed(_ => true);
           let current = gameRef.current;
           setRoom(_ => nextRoom);
           let jev = nextRoom.players == 0 ? pendingJev.current : None;
@@ -215,28 +234,22 @@ let make = () => {
             setBetTarget(_ => PokerEngine.bigBlindAmount);
           };
         },
-        ~onClock=value => setClock(_ => value),
-        ~onArchive=source => setRemote(_ => Some(source)),
-        ~onStatus=(status: PokerStreamClient.status) => {
+        clock: value => setClock(_ => value),
+        archive: source => setRemote(_ => Some(source)),
+        status: (status: PokerStreamClient.status) => {
           persistent := status.persistent;
           setJevStatus(_ => status.available ? Available(status.model, status.showJevDecisions) : Unavailable);
           setOpponentMode(_ => status.opponentMode == "jev" ? JevMode : LocalMode);
           setThinkingSeat(_ => None);
         },
-        ~onThinking=seat => setThinkingSeat(_ => Some(seat)),
-        ~onDecision=(event: PokerStreamClient.jevDecision) => {
+        thinking: seat => setThinkingSeat(_ => Some(seat)),
+        decision: (event: PokerStreamClient.jevDecision) => {
           if (!persistent^) {pendingJev.current = Some(PokerStreamClient.archiveDecision(event))};
           logJevDecision(event.seat, event.handNumber, event.street, event.actionLabel, event.decision);
           setMessage(_ => "");
         },
-        ~onServerError=error => setMessage(_ => error),
-        ~onDisconnected=reason => {
-          setConnectionState(_ => Disconnected(reason));
-          setClock(_ => None);
-          setMessage(_ => reason);
-          setThinkingSeat(_ => None);
-        },
-      );
+        notice: error => setMessage(_ => error),
+      });
     streamRef.current = Some(stream);
     Some(
       () => {
@@ -256,15 +269,18 @@ let make = () => {
     [|game|],
   );
 
-  let sendIntent = send =>
+  let withDriver = send =>
     switch (streamRef.current) {
     | Some(stream) => send(stream)
     | None => setMessage(_ => "Disconnected from the table. Reload to reconnect.")
     };
 
+  let sendIntent = intent => withDriver(driver => driver.send(intent));
+  let reconnect = () => withDriver(driver => driver.reconnect());
+
   let deal = () => {
     setMessage(_ => "");
-    sendIntent(PokerStreamClient.deal);
+    sendIntent(PokerIntent.deal());
   };
 
   let restart = () => {
@@ -272,23 +288,24 @@ let make = () => {
     setJevLog(_ => [||]);
     jevLogId.current = 0;
     setBetTarget(_ => PokerEngine.bigBlindAmount);
-    sendIntent(PokerStreamClient.restart);
+    sendIntent(PokerIntent.restart());
   };
 
   let act = action => {
     setMessage(_ => "");
-    sendIntent(stream => PokerStreamClient.act(stream, action));
+    sendIntent(PokerIntent.act(action));
   };
 
   let selectMode = mode => {
     setMessage(_ => "");
-    sendIntent(stream => PokerStreamClient.selectMode(stream, mode == JevMode ? "jev" : "local"));
+    sendIntent(PokerIntent.selectMode(mode == JevMode ? "jev" : "local"));
   };
 
   let status =
     switch (connectionState) {
     | Disconnected(reason) => reason
     | Connecting => "Connecting to the table stream..."
+    | Restoring => "Restoring the table..."
     | Connected =>
       if (owesBlinds) {
         if (waitingForBlind) {
@@ -341,7 +358,7 @@ let make = () => {
   let opponentState =
     switch (connectionState) {
     | Disconnected(_) => "Table disconnected"
-    | Connecting => "Connecting to table..."
+    | Connecting | Restoring => "Connecting to table..."
     | Connected =>
       switch (opponentMode, jevStatus) {
       | (_, Unavailable) => "Jev is not configured on this server. Opponents use local rules."
@@ -405,7 +422,21 @@ let make = () => {
       : game.players[0].busted ? "Out of chips. Watching the hand."
       : game.currentPlayer == Some(0) ? "Choose a legal action" : "Waiting for another player";
 
-  <div className="poker-app" onClick={_ => if (alerts) {PokerTimer.unlock()}}>
+  !confirmed ?
+    <main className="poker-app">
+      <section className="rail-card">
+        <h1> {React.string("River Room")} </h1>
+        <p className="next-hand-status" role="status"> {React.string(status)} </p>
+        {switch (connectionState) {
+         | Disconnected(_) =>
+           <button className="primary-action" type_="button" onClick={_ => reconnect()}>
+             {React.string("Reconnect")}
+           </button>
+         | _ => React.null
+         }}
+      </section>
+    </main> :
+  <div className="poker-app" onClick={_ => if (alerts && isConnected) {PokerTimer.unlock()}}>
     <header className="room-header">
       <div className="brand-lockup">
         <span className="brand-mark" ariaHidden={true}> {React.string("R")} </span>
@@ -422,6 +453,7 @@ let make = () => {
         <button
           className="sound-toggle"
           type_="button"
+          disabled={!isConnected}
           ariaPressed={string_of_bool(soundEnabled)}
           onClick={_ => toggleSound()}>
           {React.string(soundEnabled ? "Cards on" : "Cards off")}
@@ -493,7 +525,7 @@ let make = () => {
                  clock
                  mine={game.currentPlayer == Some(PokerEngine.humanIndex)}
                  alerts
-                 requestTime={turn => sendIntent(stream => PokerStreamClient.requestTime(stream, turn))}
+                 requestTime={turn => sendIntent(PokerIntent.requestTime(turn))}
                />
              | _ => React.null
              }}
@@ -515,7 +547,7 @@ let make = () => {
               <span className="your-stack"> {React.string("Your stack " ++ string_of_int(game.players[0].chips))} </span>
             </div>
 
-            {shared && game.handNumber == 0 && room.host && room.players < PokerEngine.playerCount
+            {isConnected && shared && game.handNumber == 0 && room.host && room.players < PokerEngine.playerCount
                ? <div className="invite-row">
                    <input id="table-invite" ariaLabel="Private table invite link" readOnly=true value={room.invite} />
                    <button type_="button" onClick={_ => copyInvite(room.invite, text => setCopyStatus(_ => text))}>
@@ -527,9 +559,9 @@ let make = () => {
             {!isConnected
                ? <div className="hand-flow-actions">
                    <span className="next-hand-status" role="status"> {React.string(status)} </span>
-                   {connectionState == Connecting ? React.null :
+                   {connectionState == Connecting || connectionState == Restoring ? React.null :
                       /* Mount a new button: reusing Restart skips React's autoFocus. */
-                      <button key="reconnect" className="primary-action" type_="button" autoFocus={wasShowingBust.current} onClick={_ => reloadTable()}>
+                      <button key="reconnect" className="primary-action" type_="button" autoFocus={wasShowingBust.current} onClick={_ => reconnect()}>
                         {React.string("Reconnect")}
                       </button>}
                  </div>
@@ -538,22 +570,22 @@ let make = () => {
                    {owesBlinds
                       ? <>
                           <button className="primary-action" type_="button" disabled=waitingForBlind
-                            onClick={_ => sendIntent(stream => PokerStreamClient.returnToPlay(stream, ~post=false))}>
+                            onClick={_ => sendIntent(PokerIntent.returnToPlay(~post=false))}>
                             {React.string(waitingForBlind ? "Waiting for BB" : "Wait for big blind")}
                           </button>
                           <button type_="button" disabled=postingBlinds
-                            onClick={_ => sendIntent(stream => PokerStreamClient.returnToPlay(stream, ~post=true))}>
+                            onClick={_ => sendIntent(PokerIntent.returnToPlay(~post=true))}>
                             {React.string((postingBlinds ? "Posting " : "Post ") ++ string_of_int(postAmount))}
                           </button>
                         </>
                       : <button className="primary-action" type_="button" onClick={_ => {
                           setMessage(_ => "");
-                          sendIntent(PokerStreamClient.resume);
+                          sendIntent(PokerIntent.resume());
                         }}>
                           {React.string("I'm back")}
                         </button>}
                    {shared
-                      ? <button type_="button" onClick={_ => sendIntent(PokerStreamClient.leave)}>
+                      ? <button type_="button" onClick={_ => sendIntent(PokerIntent.leave())}>
                           {React.string("Leave table")}
                         </button>
                       : React.null}
@@ -571,7 +603,7 @@ let make = () => {
                               {React.string("Deal first hand")}
                             </button>
                           : <span className="next-hand-status"> {React.string("Waiting for the host to deal.")} </span>}
-                   <button type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerStreamClient.leave)}>
+                   <button type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerIntent.leave())}>
                      {React.string("Leave table")}
                    </button>
                  </div>
@@ -580,7 +612,7 @@ let make = () => {
                    <button className="primary-action" type_="button" onClick={_ => deal()} disabled={!canDealFirst}>
                      {React.string("Deal first hand")}
                    </button>
-                   <button className="secondary-action" type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerStreamClient.host)}>
+                   <button className="secondary-action" type_="button" disabled={!isConnected} onClick={_ => withDriver(driver => driver.host())}>
                      {React.string("Play with friends")}
                    </button>
                  </div>
@@ -658,7 +690,7 @@ let make = () => {
                 : "Reopening the lobby resets all play chips."))}
             </p>
             {game.handNumber > 0 && !game.handOver && !away
-               ? <button className="sound-toggle" type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerStreamClient.leave)}>
+               ? <button className="sound-toggle" type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerIntent.leave())}>
                    {React.string("Leave table")}
                  </button>
                : React.null}
@@ -694,6 +726,7 @@ let make = () => {
             <div className="rail-heading">
               <h2> {React.string("Turn clock")} </h2>
               <button className="sound-toggle" type_="button"
+                disabled={!isConnected}
                 ariaPressed={string_of_bool(alerts)}
                 onClick={_ => {
                   if (!alerts) {PokerTimer.unlock()};
@@ -704,12 +737,12 @@ let make = () => {
             </div>
             <p> {React.string("You have 30 seconds. In the last 10, tap +10s to use your bank. Only extra time used is charged. After a minute, you earn 1s every 15s of play, up to 30s. Alerts sound only on your turn, with 5s left.")} </p>
           </section>
-          <PokerReplay
+          {!isConnected ? React.null : <PokerReplay
             source=archive
             handNumber=game.handNumber
             actions=game.history
-            myTurn={isConnected && game.currentPlayer == Some(PokerEngine.humanIndex)}
-          />
+            myTurn={game.currentPlayer == Some(PokerEngine.humanIndex)}
+          />}
           {shared || !showJevDecisions ? React.null :
           <section className="rail-card jev-log-card" ariaLabelledby="jev-log-title">
             <div className="rail-heading">
