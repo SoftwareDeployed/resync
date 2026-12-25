@@ -61,6 +61,17 @@ let make = (~name, ~policy=?, ~owner=?, ~session=?, ~decode=string_of_json, ~hoo
        )
   );
 
+[@mel.scope "JSON"] external eventJson: StoreEvents.store_event(string) => string = "stringify";
+[@mel.send] external contains: (string, string) => bool = "includes";
+
+let expectUnknown = promise =>
+  promise |> then_(_ => resolve(false)) |> catch(error =>
+    resolve(switch (Js.Exn.anyToExnInternal(error)) {
+    | Failure(reason) => reason == "Session ended; command outcome unknown"
+    | _ => false
+    })
+  );
+
 let expectRejection = promise =>
   promise |> then_(_ => resolve(false)) |> catch(_ => resolve(true));
 
@@ -353,6 +364,128 @@ module Mixed = {
     resolve();
   };
 
+  let sessionReview = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    let shared = owner();
+    let ends = ref([||]);
+    let cleared = ref(0);
+    let onEnd = ref(() => ());
+    let session: StoreBuilder.session = {
+      attach: () => string_to_json("admit"),
+      onCredential: value => if (value == None) {incr(cleared)},
+      onEnded: reason => {
+        ends := (ends^)->Js.Array.concat(~other=[|reason|]);
+        (onEnd^)();
+      },
+    };
+    let binding = (~hooks=?, channel) => make(~owner=shared, ~channel, ~name=channel,
+      ~hooks?, ~session, ~policy=policy(ref(""), ref(0)), ());
+    let view = (channel, position) =>
+      {|{"type":"snapshot","channel":"|} ++ channel ++ {|","payload":"ready"|} ++ position ++ "}";
+    let ready = channel => view(channel, {|,"lastProcessed":0|});
+    let terminal = (channel, reason) =>
+      {|{"type":"error","channel":"|} ++ channel ++ {|","message":"|} ++ reason ++ {|"}|};
+    module Cold = (val binding("cold"));
+    let cold = Cold.hydrateStore();
+    let* opened = wait("cold attach", s => Array.length(frames(s, id, "attach")) == 1);
+    let writes = s => s.frames->Js.Array.filter(~f=f =>
+      f.id == id && field(f.frame, "type") != Some("ping"));
+    let first = writes(opened);
+    check(Array.length(first) == 2 && field(first[0].frame, "subscription") == Some("cold")
+      && field(first[1].frame, "channel") == Some("cold"), "cold select then attach");
+    let* () = send(~frame=ready("cold"), id);
+    let* _ = wait("cold view", _ => cold.value == "ready");
+    let cache = QueryCache.make();
+    QueryCache.initWithOwner(~owner=shared, cache);
+    let (_, release) = query(cache);
+    let pending = expectUnknown(Cold.dispatchForMutation("lost"));
+    let* sent = wait("cold write", s => Array.length(frames(s, id, "command")) == 1);
+    let _ = Cold.subscribeStatus(status =>
+      if (status.pendingActions == 0) {Cold.dispose()}
+    );
+    let* () = send(~frame=batch([terminal("cold", "revoked"), history]), id);
+    let* unknown = pending;
+    let* _ = wait("terminal barrier", _ => QueryCache.getResult(~t=cache, ~key="history")
+      == Some(Loaded([|string_to_json("row")|])));
+    let* () = sleep(100);
+    let* after = stats();
+    check(unknown && ends^ == [|"revoked"|] && cleared^ == 1
+      && Cold.status().connection == NotApplicable, "reentrant status disposal lost revocation");
+    check(sent.frames == after.frames, "frame after server terminal");
+
+    let hooks = StoreBuilder.Sync.hooks(~onOpen=(~dispatch as _) => failwith("open hook"), ());
+    module Hot = (val binding(~hooks, "hot"));
+    let hot = Hot.hydrateStore();
+    let* () = send(~frame=ready("hot"), id);
+    let* _ = wait("throwing hot open retained binding", _ => hot.value == "ready");
+    let a = expectUnknown(Hot.dispatchForMutation("first"));
+    let b = expectUnknown(Hot.dispatchForMutation("second"));
+    let* _ = wait("multiple pending", s => Array.length(frames(s, id, "command")) == 3);
+    let _ = Hot.subscribeStatus(_ => failwith("status listener"));
+    onEnd := Hot.dispose;
+    let* () = send(~frame=terminal("hot", "left"), id);
+    let* _ = wait("throwing status could not interrupt ending", _ => Array.length(ends^) == 2);
+    onEnd := () => ();
+    let* a = a;
+    let* b = b;
+    check(a && b && Hot.status().pendingActions == 0 && ends^ == [|"revoked", "left"|]
+      && cleared^ == 2, "incomplete terminal cleanup");
+
+    let invalid = (channel, position) => {
+      module Invalid = (val binding(channel));
+      let state = Invalid.hydrateStore();
+      let count = Array.length(ends^);
+      let* () = send(~frame=ready(channel), id);
+      let* _ = wait("valid initial position", _ => state.value == "ready");
+      let* () = send(~frame=view(channel, position), id);
+      let* _ = wait("invalid later position " ++ channel, _ => Array.length(ends^) > count);
+      let* refused = expectRejection(Invalid.dispatchForMutation("late"));
+      check(refused && (ends^)[count] == "transport", "invalid position accepted");
+      Invalid.dispose();
+      resolve();
+    };
+    let* () = invalid("missing", "");
+    let* () = invalid("negative", {|,"lastProcessed":-1|});
+    let* () = invalid("fraction", {|,"lastProcessed":0.5|});
+    let* () = invalid("overflow", {|,"lastProcessed":9007199254740992|});
+
+    module Local = (val binding("local"));
+    let local = Local.hydrateStore();
+    let* () = send(~frame=ready("local"), id);
+    let* _ = wait("local ready", _ => local.value == "ready");
+    let disposed = expectUnknown(Local.dispatchForMutation("pending"));
+    let _ = Local.subscribeStatus(_ => failwith("disposal listener"));
+    Local.dispose();
+    let* disposed = disposed;
+    let* _ = wait("local detach", s => frames(s, id, "unsubscribe")->Js.Array.some(~f=f =>
+      field(f.frame, "channel") == Some("local")));
+    check(disposed && Local.status().pendingActions == 0 && (ends^)[6] == "disposed",
+      "local disposal outcome");
+
+    module Loss = (val binding("loss"));
+    let loss = Loss.hydrateStore();
+    let* () = send(~frame=ready("loss"), id);
+    let* _ = wait("loss ready", _ => loss.value == "ready");
+    let dropped = expectUnknown(Loss.dispatchForMutation("pending"));
+    module Last = (val binding("last"));
+    let _ = Last.hydrateStore();
+    let* _ = wait("last attached", s => Array.length(frames(s, id, "attach")) == 9);
+    let* () = send(~frame=terminal("last", "idle"), id);
+    let* () = send(id);
+    let* dropped = dropped;
+    let* _ = wait("terminal then socket close", s => selects(s, id + 1) == [|"history"|]);
+    Last.dispose();
+    Loss.dispose();
+    check(dropped && Array.length(ends^) == 9 && (ends^)[7] == "idle" && (ends^)[8] == "transport",
+      "duplicate terminal or loss outcome");
+    release();
+    QueryCache.dispose(cache);
+    Owner.retire(shared);
+    let* _ = wait("review released", s => s.active == 0);
+    resolve();
+  };
+
   let sessions = () => {
     let* before = stats();
     let id = before.upgrades + 1;
@@ -386,9 +519,13 @@ module Mixed = {
       }), ());
     module Seat = (val makeBinding("seat"));
     let custom = ref([||]);
-    let _ = Seat.Events.listen(event => switch (event) {
-    | CustomEvent(data) => record(custom, string_of_json(data))
-    | _ => ()
+    let observed = ref([||]);
+    let _ = Seat.Events.listen(event => {
+      record(observed, eventJson(event));
+      switch (event) {
+      | CustomEvent(data) => record(custom, string_of_json(data))
+      | _ => ()
+      };
     });
     let view = Seat.hydrateStore();
     let* opened = wait("attach", s => Array.length(frames(s, id, "attach")) == 1);
@@ -438,7 +575,7 @@ module Mixed = {
       reply("seat", idOf(sent, id, "command", 1), "ok"),
     ]), id);
     let* () = success;
-    let pending = expectRejection(Seat.dispatchForMutation("unknown"));
+    let pending = expectUnknown(Seat.dispatchForMutation("unknown"));
     let* sent = command(2, 9007199254740991.);
     let* () = send(~frame=batch([
       snapshot("seat", "1", {|,"credential":"replacement"|}, "1", "stale"),
@@ -456,6 +593,9 @@ module Mixed = {
       && credentials^ == [|Some("secret"), None, Some("replacement")|]
       && trace^ == [|"credential", "first", "credential", "equal", "fresh", "latest", "credential"|],
       "terminal delivery or stale replacement");
+    check(Array.length(observed^) >= 5 && !(observed^)->Js.Array.some(~f=json =>
+      contains(json, "secret") || contains(json, "replacement") || contains(json, "credential")
+    ), "credential leaked into store events");
     Seat.dispose();
     module Bad = (val makeBinding("bad"));
     let _ = Bad.hydrateStore();
@@ -490,6 +630,16 @@ module Mixed = {
     let* alive = wait("attach deadline", _ => Array.length(reasons^) == 6);
     check(alive.active == 1 && alive.upgrades == id && Array.length(frames(alive, id, "command")) == 4,
       "deadline affected peer or replayed");
+    let* () = send(~frame=batch([
+      snapshot("slow", "1", {|,"credential":"late"|}, "1", "late"),
+      snapshot("lost", "1", {|,"credential":"late"|}, "2", "late"),
+      {|{"type":"patch","channel":"peer","payload":{}}|},
+    ]), id);
+    let* detached = wait("late snapshot barrier", _ => peer.value == "empty:patched:patched");
+    let detachedChannel = channel => frames(detached, id, "unsubscribe")->Js.Array.some(~f=f =>
+      field(f.frame, "channel") == Some(channel));
+    check(Array.length(trace^) == 9 && detachedChannel("slow") && detachedChannel("lost"),
+      "late snapshot delivered or missing deadline detach");
     Slow.dispose();
     Lost.dispose();
     module Drop = (val makeBinding("drop"));
@@ -765,11 +915,12 @@ module Mixed = {
 };
 
 switch (mode) {
-| "#owner" | "#sessions" | "#mixed" | "#review" | "#visibility" =>
+| "#owner" | "#session-review" | "#sessions" | "#mixed" | "#review" | "#visibility" =>
   (switch (mode) {
    | "#owner" => StoreOwnerTest.transport()
    | "#review" => Mixed.review()
    | "#sessions" => Mixed.sessions()
+   | "#session-review" => Mixed.sessionReview()
    | "#visibility" => Mixed.visibility()
    | _ => Mixed.run()
    })

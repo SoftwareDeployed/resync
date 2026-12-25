@@ -176,8 +176,9 @@ module Socket = {
     false;
   };
 
-  let subscribeSynced =
+  let subscribeChecked =
       (~subscription: string,
+       ~recovery as _: option(recovery)=?,
        ~onSnapshotConfirmed as _=?,
        ~session as _: option(sessionBinding)=?,
        ~updatedAt: float,
@@ -207,7 +208,14 @@ module Socket = {
     makeHandle();
   };
 
-  let subscribeChecked = subscribeSynced;
+  let subscribeSynced = (
+    ~subscription, ~updatedAt, ~onOpen=?, ~onClose=?, ~onPatch, ~onCustom=?,
+    ~onMedia=?, ~onError=?, ~onSnapshot, ~onAck, ~eventUrl, ~baseUrl, ~owner as _=?, (),
+  ) =>
+    subscribeChecked(
+      ~subscription, ~updatedAt, ~onOpen?, ~onClose?, ~onCustom?, ~onMedia?, ~onError?,
+      ~onPatch, ~onSnapshot, ~onAck, ~eventUrl, ~baseUrl, (),
+    );
 };
 
 [@melange_only]
@@ -305,6 +313,7 @@ module Socket = {
     recovery: recovery,
     mutable closeNotified: bool,
     mutable selectPending: bool,
+    mutable serverEnded: bool,
     session: option(sessionBinding),
     onOpen: unit => unit,
     onClose: unit => unit,
@@ -593,7 +602,7 @@ module Socket = {
       } {
       | _ => false
       };
-      if (sent) {callback.onOpen()}
+      if (sent) {safely(callback.onOpen)}
       else {Option.iter(handler => handler("transport"), callback.onError)};
     };
 
@@ -676,7 +685,12 @@ module Socket = {
       let message = StoreJson.requiredField(
         ~json, ~fieldName="message", ~decode=Melange_json.Primitives.string_of_json,
       );
-      each(callback => Option.iter(handler => handler(message), callback.onError));
+      each(callback => {
+        /* The server already released this binding. Only locally initiated
+           endings (including deadlines) need to send an unsubscribe. */
+        if (Option.is_some(callback.session)) {callback.serverEnded = true};
+        Option.iter(handler => handler(message), callback.onError);
+      });
     | _ => ()
     };
   };
@@ -991,6 +1005,7 @@ module Socket = {
       id: callbackId,
       closeNotified: false,
       selectPending: false,
+      serverEnded: false,
       session,
       recovery: Option.value(recovery, ~default=state.manual ? Manual : Automatic),
       onOpen,
@@ -1062,7 +1077,9 @@ module Socket = {
             };
           if (Array.length(remaining) == 0) {
             deleteState(state.subscriptions, channelId)->ignore;
-            sendFrame(state, unsubscribeFrameString(channelId))->ignore;
+            if (!callbacks.serverEnded) {
+              sendFrame(state, unsubscribeFrameString(channelId))->ignore;
+            };
           } else {
             Js.Dict.set(state.subscriptions, channelId, remaining);
           };

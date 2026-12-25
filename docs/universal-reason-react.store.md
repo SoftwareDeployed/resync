@@ -529,7 +529,10 @@ let view = Seat.hydrateStore();
   `"timeout"` for a missing ack or no accepted view within 15 seconds of
   attach (even with pongs), or `"disposed"` on explicit disposal. `revoked`
   and `left` clear the credential before notification. Outstanding commands
-  reject as unknown. Sibling subscriptions are unaffected by a logical end.
+  reject as unknown. Disposing during settlement cannot replace the original
+  reason. A server terminal releases the binding locally without a reply;
+  local disposal and deadlines send an unsubscribe. Sibling subscriptions
+  are unaffected by a logical end.
 
 ### `StoreBuilder.buildCrud`
 

@@ -265,11 +265,17 @@ module PolicyTest = {
     resolve(Array.length(result##listeners->Js.Array.filter(~f=l => eventName(l) == "visibilitychange")));
   };
 
+  [@mel.send] external contains: (string, string) => bool = "includes";
   let owner = browser => {
     let baseUrl = "http://127.0.0.1:8096";
     let* cleanup = Owner_wire.start();
     let test = (mode, label) => {
       let* page = Playwright.newPage(browser);
+      let leaked = ref(false);
+      Playwright.onConsole(page, "console", message => {
+        let line = Playwright.text(message);
+        if (contains(line, "secret") || contains(line, "replacement")) {leaked := true};
+      });
       let* _ = Playwright.goto(page, baseUrl ++ "/#" ++ mode);
       let* client = session(context(page), page);
       let* initial = visibilityListeners(client);
@@ -288,12 +294,17 @@ module PolicyTest = {
       let* _ = Playwright.waitForSelector(page, "body[data-policy-result]");
       let* result = BrowserTestUtils.bodyText(page);
       let* () = BrowserTestUtils.assertTrue(~label, result == "Owner checks passed", ~details=result);
+      let* () = if (mode == "sessions") {
+        BrowserTestUtils.assertTrue(~label="No snapshot credential in console output",
+          !leaked^, ~details="Credential logged");
+      } else {resolve()};
       let* remaining = visibilityListeners(client);
       BrowserTestUtils.assertTrue(~label=mode ++ ": visibility listener removed",
         remaining == initial, ~details="Visibility listener leaked");
     };
     test("owner", "Shared transport: real upgrades, recovery, wake, stalled handshake and release")
     |> then_(() => test("review", "Lease retirement, setManual, query isolation, late baselines and private endings"))
+    |> then_(() => test("session-review", "Cold attach, reentrant endings, throwing observers, invalid cursors and terminal silence"))
     |> then_(() => test("sessions", "Private attach, credentials, safe positions, deadlines and terminal isolation"))
     |> then_(() => test("mixed", "Two mounted stores and queries: routing, replay, release orders and retirement"))
     |> then_(() => test("visibility", "A visible document checks elapsed heartbeat time"))

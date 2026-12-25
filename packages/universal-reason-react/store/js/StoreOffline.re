@@ -946,18 +946,7 @@ module Synced = {
       Option.iter(clearTimeout, attachTimer^);
       attachTimer := None;
     };
-    let finishSession = reason =>
-      Option.iter((session: session) =>
-        if (!ended^) {
-          ended := true;
-          clearAttachTimer();
-          if (reason == "revoked" || reason == "left") {
-            try {session.onCredential(None)} { | _ => () };
-          };
-          try {session.onEnded(reason)} { | _ => () };
-        },
-        Schema.session,
-      );
+    let disposed = ref(false);
 
     /* JS integers wrap at 32 bits. Keep wire positions as safe doubles. */
     let commandSequence = ref(0.);
@@ -983,6 +972,22 @@ module Synced = {
         Hashtbl.copy(commands),
       );
     };
+
+    /* Settlement synchronously notifies status observers. Claim the reason
+       first so a nested dispose cannot replace it or settle a command twice. */
+    let endCommands = reason =>
+      switch (Schema.session) {
+      | None => stopCommands()
+      | Some(_) when ended^ => ()
+      | Some(session) =>
+        ended := true;
+        clearAttachTimer();
+        stopCommands();
+        if (reason == "revoked" || reason == "left") {
+          try {session.onCredential(None)} { | _ => () };
+        };
+        try {session.onEnded(reason)} { | _ => () };
+      };
 
     let endCommandSubscription = (~reason="transport", handle, subscription) => {
       endReason := reason;
@@ -1714,18 +1719,19 @@ module Synced = {
               ~onCloseCode=code =>
                 if (isCurrentScopeGeneration(scopeGeneration)) {
                   if (privateOnline) {
-                    stopCommands();
+                    endCommands(endReason^);
                     resolveScopeReady();
-                    finishSession(endReason^);
                   } else {
                     /* Reconnect, not the old socket's timers, resumes these. */
                     Hashtbl.iter((id, _) => Controller.clearAckTimeout(id), pendingActions);
                   };
-                  StoreRuntimeLifecycle.markConnectionWaiting(lifecycle);
-                  emitEvent(StoreEvents.Close);
-                  switch (Schema.policy) {
-                  | OfflineFirst => ()
-                  | PrivateOnline({onDisconnect, _}) => onDisconnect(code)
+                  if (isCurrentScopeGeneration(scopeGeneration)) {
+                    StoreRuntimeLifecycle.markConnectionWaiting(lifecycle);
+                    emitEvent(StoreEvents.Close);
+                    switch (Schema.policy) {
+                    | OfflineFirst => ()
+                    | PrivateOnline({onDisconnect, _}) => onDisconnect(code)
+                    };
                   };
                 },
               ~onPatch=(~payload, ~timestamp) =>
@@ -1827,13 +1833,13 @@ module Synced = {
       boot;
     };
 
-    let dispose = () => {
+    let dispose = () => if (!hasSession || !disposed^) {
+      disposed := true;
       unwatch^();
       unwatch := () => ();
       nextScopeGeneration()->ignore;
       Controller.disposeConnectionHandle();
-      stopCommands();
-      finishSession("disposed");
+      endCommands("disposed");
       Hashtbl.iter((id, _) => {
         Controller.clearAckTimeout(id);
         finishMutation(id, Error("Store disposed; mutation outcome unknown"));
@@ -2039,7 +2045,9 @@ module Synced = {
     type status = StoreRuntimeTypes.status;
     type status_listener_id = StoreEvents.listener_id;
     let subscribeStatus = callback =>
-      StoreRuntimeLifecycle.subscribeStatus(lifecycle, callback);
+      StoreRuntimeLifecycle.subscribeStatus(lifecycle,
+        hasSession ? (status => try {callback(status)} { | _ => () }) : callback,
+      );
     let unsubscribeStatus = id =>
       StoreRuntimeLifecycle.unsubscribeStatus(lifecycle, id);
   };
