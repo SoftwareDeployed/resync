@@ -730,7 +730,98 @@ let wire_close = () => {
   });
 };
 
+let rotated = last_processed => J.from_string(Frame.private_snapshot(~channel="p.a",
+  ~last_processed, ~credential=Replace(`String("new-token")), `String("p.a")));
+let replace = (target: M.target) => {
+  target.refresh(~credential=Replace(`String("new-token")), ());
+  target.finish(Replaced);
+  target.finish(Revoked);
+  target.emit(`String("late"));
+};
+
+let waiting_command = () => {
+  let serial = Lwt_mutex.with_lock(Lwt_mutex.create());
+  let (gate, release) = Lwt.wait();
+  let (guest, targets, detached, calls) = owner();
+  let occupancy = ref(None);
+  let attempts = ref(0);
+  let (s, take, _) = capture(bind(guest, b => {
+    let target = Hashtbl.find(targets, "p.a");
+    occupancy := Some(target.generation);
+    {...b, serial, execution: {...b.execution, authorize: () => {
+      incr(attempts);
+      if (occupancy^ != Some(target.generation)) {failwith("no longer seated")};
+      b.execution.authorize();
+    }}};
+  }));
+  ignore(take());
+  let guest_target = Hashtbl.find(targets, "p.a");
+  let (host, _, _, _) = owner(~scope={...Guard_contract.alice, principal: "host"},
+    ~effect=() => {
+      occupancy := None;
+      replace(guest_target);
+      Lwt.return_unit;
+    }, ());
+  let (h, host_frames, _) = capture(bind(host, b => {...b, serial,
+    execution: {...b.execution, apply: (db, action) => {
+      let* () = gate;
+      b.execution.apply(db, action);
+    }},
+  }));
+  ignore(host_frames());
+  let committing = P.command(h, cmd(1));
+  let waiting = P.command(s, cmd(1));
+  check("guest queued behind host", Lwt.is_sleeping(waiting));
+  Lwt.wakeup(release, ());
+  Lwt_main.run(Lwt.join([committing, waiting]));
+  Lwt_main.run(P.command(s, cmd(2)));
+  check("host committed", host_frames() == [ack(1)]);
+  check("rotation wins before guest authorization",
+    take() == [rotated(0), terminal("replaced")] && attempts^ == 0
+    && calls^ == 0 && detached^ == 1);
+  P.stop(h);
+  P.stop(s);
+};
+
+let executing_command = () => {
+  let (gate, release) = Lwt.wait();
+  let published = ref(0);
+  let (config, targets, detached, calls) = owner(~effect=() => {
+    incr(published); Lwt.return_unit;
+  }, ());
+  let (s, take, _) = capture(bind(config, b => {...b, execution: {
+    ...b.execution, apply: (db, action) => {
+      let* () = gate;
+      b.execution.apply(db, action);
+    },
+  }}));
+  ignore(take());
+  let committing = P.command(s, cmd(1));
+  replace(Hashtbl.find(targets, "p.a"));
+  let later = P.command(s, cmd(2));
+  Lwt.wakeup(release, ());
+  Lwt_main.run(Lwt.join([committing, later]));
+  check("commit, refresh, first terminal", take() == [ack(1), rotated(1), terminal("replaced")]
+    && published^ == 1 && calls^ == 1 && detached^ == 1);
+  P.stop(s);
+};
+
+let authorization_exception = () => {
+  let (config, _, detached, calls) = owner();
+  let (s, take, _) = capture(bind(config, b => {...b, execution: {
+    ...b.execution, authorize: () => failwith(secret),
+  }}));
+  ignore(take());
+  Lwt_main.run(P.command(s, cmd(1)));
+  check("authorization exception without terminal", take() == [terminal("resync")]
+    && calls^ == 0 && detached^ == 1);
+  P.stop(s);
+};
+
 let suite = ("participants", [
+  Alcotest.test_case("replacement beats waiting command", `Quick, waiting_command),
+  Alcotest.test_case("replacement follows executing command", `Quick, executing_command),
+  Alcotest.test_case("authorization exception resyncs", `Quick, authorization_exception),
   Alcotest.test_case("overlapping active endings", `Quick, overlap),
   Alcotest.test_case("Dream close codes", `Quick, wire_close),
   Alcotest.test_case("generation replacement and credential ordering", `Quick, replacement),

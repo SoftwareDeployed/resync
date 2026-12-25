@@ -44,6 +44,7 @@ module Private = {
     generation: generation,
     mutable state: state,
     mutable running: bool,
+    mutable finishing: bool,
     pending: Queue.t((work, int)),
   };
   type socket = {
@@ -99,10 +100,13 @@ module Private = {
       retire(s, channel, slot, None));
   };
   let unsubscribe = (s, channel) =>
-    Option.iter(slot => retire(s, channel, slot, None), Hashtbl.find_opt(s.slots, channel));
+    Option.iter(slot => {
+      if (!slot.finishing) {retire(s, channel, slot, None)};
+    }, Hashtbl.find_opt(s.slots, channel));
   let reject = (s, channel, reason) =>
     switch (Hashtbl.find_opt(s.slots, channel)) {
     | None => terminal(s, channel, reason)
+    | Some(slot) when slot.finishing => ()
     | Some(slot) => retire(s, channel, slot, Some(reason))
     };
 
@@ -132,7 +136,11 @@ module Private = {
       () => binding.serial(() =>
         if (current(s, slot)) {
           slot.running = true;
-          let* () = task();
+          /* A different binding may have finished this one while we
+             waited for the shared owner. Drain its output, not the task. */
+          let* () = if (slot.finishing) {Lwt.return_unit} else {
+            Lwt.catch(task, exn => slot.finishing ? Lwt.return_unit : Lwt.fail(exn));
+          };
           let* () = drain(s, channel, slot, binding);
           slot.running = false;
           Lwt.return_unit;
@@ -140,11 +148,15 @@ module Private = {
       _ => {retire(s, channel, slot, Some(Resync)); Lwt.return_unit},
     ));
   let enqueue = (s, channel, slot, work) =>
-    if (current(s, slot)) {
+    if (current(s, slot) && !slot.finishing) {
       let bytes = size(work);
       if (Queue.length(slot.pending) >= 50 || s.staged + bytes > Delivery.max_bytes) {
         s.close(1011);
       } else {
+        switch (work) {
+        | Finish(_) => slot.finishing = true
+        | _ => ()
+        };
         s.staged = s.staged + bytes;
         Queue.add((work, bytes), slot.pending);
         switch (slot.state) {
@@ -164,7 +176,7 @@ module Private = {
       | None =>
         incr(next_generation);
         Hashtbl.add(s.slots, channel, {
-          generation: next_generation^, state: Selected, running: false, pending: Queue.create(),
+          generation: next_generation^, state: Selected, running: false, finishing: false, pending: Queue.create(),
         });
         Delivery.set_strict(s.delivery, true);
         Lease.arm(s.lease);
@@ -211,6 +223,7 @@ module Private = {
   let command = (s, frame: Frame.command) => {
     let channel = frame.channel;
     switch (Hashtbl.find_opt(s.slots, channel)) {
+    | None | Some({finishing: true, _}) => Lwt.return_unit
     | Some({state: Active(binding), _} as slot) =>
       run(s, channel, slot, binding, () => {
         let owner = binding.execution;
@@ -222,20 +235,22 @@ module Private = {
             | Ok(scope) => Action_guard.matches_scope(owner.cursor, scope)
             | Error(_) => false
             };
-            if (!current(s, slot) || !authorized) {
+            if (slot.finishing) {
+              Lwt.fail(Exit);
+            } else if (!current(s, slot) || !authorized) {
               retire(s, channel, slot, Some(Revoked));
               Lwt.return(Error("revoked"));
             } else {Lwt.return(allowed)};
           },
           apply: (db, action) =>
-            current(s, slot) ? owner.apply(db, action) : Lwt.return(Mutation_result.NoAck),
+            current(s, slot) && !slot.finishing ? owner.apply(db, action) : Lwt.return(Mutation_result.NoAck),
         };
         let* result = Realtime_actions.command(execution, frame);
         let ack = (~error=?, status) =>
           if (current(s, slot)) {
             send(s, Frame.ack(~channel, ~action_id=frame.action_id, ~status, ~error?, ()));
           };
-        let resync = () => retire(s, channel, slot, Some(Resync));
+        let resync = () => if (!slot.finishing) {retire(s, channel, slot, Some(Resync))};
         switch (result) {
         | NoAck => resync(); Lwt.return_unit
         | Ack(Error(error)) =>

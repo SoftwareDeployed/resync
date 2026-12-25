@@ -452,6 +452,10 @@ let runtime = Middleware.create(~participants, ~adapter, ~resolve_subscription, 
   and `target.refresh(~credential, ())` request full views, never patches.
   `target.emit(data)` assigns a fresh eventId for one targeted custom event.
   Queue refresh before finish to rotate a credential before replacement.
+  On an active binding the first finish wins: earlier output drains before
+  its terminal, and waiting or later commands are ignored without an ack.
+  A command already applying can still settle, acknowledge and publish
+  before the queued refresh and terminal.
 * Serialize loads and commands with the resource owner via serial. Use
   synchronous target methods inside the owner. Check `target.current()`
   and compare generation before replacing or detaching. Unsubscribe, transport
