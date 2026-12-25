@@ -43,7 +43,7 @@ module Reader = {
           }, 15000);
           pending := Some({id, summary, timer, reply});
           try {
-            send(PokerIntent.replay(number, id));
+            send(PokerIntent.Replay(number, id));
           } {
           | _ => failPending()
           };

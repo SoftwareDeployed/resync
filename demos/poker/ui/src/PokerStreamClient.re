@@ -21,7 +21,7 @@ let rawConnect = (path, onOpen, onState, onClock, onStatus, onThinking, onDecisi
     | Some(stream) => stream.sendText(Js.Json.stringify(text))
     | None => ()
     };
-  let (archive, receive, reset, failPending) = PokerRemote.Reader.create(ready, send, onArchive, reconstruct);
+  let (archive, receive, reset, failPending) = PokerRemote.Reader.create(ready, intent => send(PokerIntent.encode(intent)), onArchive, reconstruct);
   let first = ref(true);
   let persistent = ref(false);
   let attached = ref(false);
@@ -85,7 +85,7 @@ let rawConnect = (path, onOpen, onState, onClock, onStatus, onThinking, onDecisi
         };
       | Archive(hands) => if (attached^) {archive(hands)}
       | Replay(id, number, events) => receive(id, number, events)
-      | Thinking(seat) => onThinking(seat)
+      | Thinking(seat, _, _) => onThinking(seat)
       | JevDecision(decision) => onDecision(decision)
       | ServerError(message) =>
         if (persistent^ && !enabled^) {

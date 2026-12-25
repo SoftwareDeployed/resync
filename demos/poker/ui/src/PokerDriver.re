@@ -1,7 +1,7 @@
 open PokerClientStore;
 
 type t = {
-  send: Js.Json.t => unit,
+  send: PokerIntent.command => unit,
   host: unit => unit,
   reconnect: unit => unit,
   close: unit => unit,
@@ -48,7 +48,7 @@ module Browser = {
       ~onThinking=ui.thinking, ~onDecision=ui.decision, ~onServerError=ui.notice,
       ~onDisconnected=reason => ui.phase(Disconnected(reason)),
     );
-    {send: stream.sendJson, host: () => PokerStreamClient.host(stream),
+    {send: intent => stream.sendJson(PokerIntent.encode(intent)), host: () => PokerStreamClient.host(stream),
      reconnect: reload, close: stream.close};
   };
 

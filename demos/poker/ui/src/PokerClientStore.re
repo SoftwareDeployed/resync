@@ -18,7 +18,7 @@ type observer = {
   notice: string => unit,
   archive: PokerArchive.source => unit,
 };
-type binding = {send: Js.Json.t => unit, dispose: unit => unit};
+type binding = {send: PokerIntent.command => unit, dispose: unit => unit};
 
 [@melange_only]
 module Client = {
@@ -44,12 +44,12 @@ module Client = {
   };
 
   type store = {projection: option(view)};
-  type command = {revision: float, hand: int, turn: int, intent: Js.Json.t};
+  type command = {revision: float, hand: int, turn: int, intent: PokerIntent.command};
   let encode = command => PokerIntent.jsonObject([|
     ("revision", Js.Json.number(command.revision)),
     ("hand", Js.Json.number(float_of_int(command.hand))),
     ("turn", command.turn > 0 ? Js.Json.number(float_of_int(command.turn)) : Js.Json.null),
-    ("intent", command.intent),
+    ("intent", PokerIntent.encode(command.intent)),
   |]);
 
   /* Snapshot identity, not revision, scopes transient overlays: a presence
@@ -66,7 +66,13 @@ module Client = {
       ready, intent => dispatch^(intent), observer.archive, reconstruct,
     );
     let session: StoreBuilder.session = {
-      attach: () => {observer.phase(Restoring); attach(admission)},
+      attach: () => {
+        switch (admission) {
+        | Restore(_) => observer.phase(Restoring)
+        | _ => ()
+        };
+        attach(admission);
+      },
       onCredential: value => {
         let token = switch (value) {
         | None => None
@@ -101,7 +107,11 @@ module Client = {
       | None => ()
       | Some(state) => switch (event: Decode.message) {
         | Clock(clock) => current := Some({...state, clock}); observer.tick(clock)
-        | Thinking(seat) => current := Some({...state, thinking: Some(seat)}); observer.thinking(seat)
+        | Thinking(seat, hand, street)
+            when state.baseline.game.handNumber == hand
+              && streetName(state.baseline.game.street) == street =>
+          current := Some({...state, thinking: Some(seat)});
+          observer.thinking(seat)
         | JevDecision(raw) when raw.handNumber == state.baseline.game.handNumber =>
           observer.decision(decisionOfRaw(raw))
         | Archive(hands) => archive(hands)
@@ -150,7 +160,10 @@ module Client = {
       |> Js.Promise.catch(_ => {
            pending := false;
            if (!ended^) {
-             failRead();
+             switch (intent) {
+             | PokerIntent.Replay(_, _) => failRead()
+             | _ => ()
+             };
              observer.notice("The table rejected that request. Check the current turn.");
            };
            Js.Promise.resolve();

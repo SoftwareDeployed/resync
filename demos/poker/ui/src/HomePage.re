@@ -280,7 +280,7 @@ let make = () => {
 
   let deal = () => {
     setMessage(_ => "");
-    sendIntent(PokerIntent.deal());
+    sendIntent(PokerIntent.Deal);
   };
 
   let restart = () => {
@@ -288,17 +288,17 @@ let make = () => {
     setJevLog(_ => [||]);
     jevLogId.current = 0;
     setBetTarget(_ => PokerEngine.bigBlindAmount);
-    sendIntent(PokerIntent.restart());
+    sendIntent(PokerIntent.Restart);
   };
 
   let act = action => {
     setMessage(_ => "");
-    sendIntent(PokerIntent.act(action));
+    sendIntent(PokerIntent.Action(action));
   };
 
   let selectMode = mode => {
     setMessage(_ => "");
-    sendIntent(PokerIntent.selectMode(mode == JevMode ? "jev" : "local"));
+    sendIntent(PokerIntent.Mode(mode == JevMode));
   };
 
   let status =
@@ -525,7 +525,7 @@ let make = () => {
                  clock
                  mine={game.currentPlayer == Some(PokerEngine.humanIndex)}
                  alerts
-                 requestTime={turn => sendIntent(PokerIntent.requestTime(turn))}
+                 requestTime={turn => sendIntent(PokerIntent.Time(turn))}
                />
              | _ => React.null
              }}
@@ -570,22 +570,22 @@ let make = () => {
                    {owesBlinds
                       ? <>
                           <button className="primary-action" type_="button" disabled=waitingForBlind
-                            onClick={_ => sendIntent(PokerIntent.returnToPlay(~post=false))}>
+                            onClick={_ => sendIntent(PokerIntent.Return(false))}>
                             {React.string(waitingForBlind ? "Waiting for BB" : "Wait for big blind")}
                           </button>
                           <button type_="button" disabled=postingBlinds
-                            onClick={_ => sendIntent(PokerIntent.returnToPlay(~post=true))}>
+                            onClick={_ => sendIntent(PokerIntent.Return(true))}>
                             {React.string((postingBlinds ? "Posting " : "Post ") ++ string_of_int(postAmount))}
                           </button>
                         </>
                       : <button className="primary-action" type_="button" onClick={_ => {
                           setMessage(_ => "");
-                          sendIntent(PokerIntent.resume());
+                          sendIntent(PokerIntent.Resume);
                         }}>
                           {React.string("I'm back")}
                         </button>}
                    {shared
-                      ? <button type_="button" onClick={_ => sendIntent(PokerIntent.leave())}>
+                      ? <button type_="button" onClick={_ => sendIntent(PokerIntent.Leave)}>
                           {React.string("Leave table")}
                         </button>
                       : React.null}
@@ -603,7 +603,7 @@ let make = () => {
                               {React.string("Deal first hand")}
                             </button>
                           : <span className="next-hand-status"> {React.string("Waiting for the host to deal.")} </span>}
-                   <button type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerIntent.leave())}>
+                   <button type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerIntent.Leave)}>
                      {React.string("Leave table")}
                    </button>
                  </div>
@@ -690,7 +690,7 @@ let make = () => {
                 : "Reopening the lobby resets all play chips."))}
             </p>
             {game.handNumber > 0 && !game.handOver && !away
-               ? <button className="sound-toggle" type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerIntent.leave())}>
+               ? <button className="sound-toggle" type_="button" disabled={!isConnected} onClick={_ => sendIntent(PokerIntent.Leave)}>
                    {React.string("Leave table")}
                  </button>
                : React.null}
