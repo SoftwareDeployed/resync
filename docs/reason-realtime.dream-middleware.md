@@ -455,7 +455,8 @@ let runtime = Middleware.create(~participants, ~adapter, ~resolve_subscription, 
   On an active binding the first finish wins: earlier output drains before
   its terminal, and waiting or later commands are ignored without an ack.
   A command already applying can still settle, acknowledge and publish
-  before the queued refresh and terminal.
+  before the queued refresh and terminal. Commands for a private channel
+  without a slot receive resync, except while its finish is still being delivered.
 * Serialize loads and commands with the resource owner via serial. Use
   synchronous target methods inside the owner. Check `target.current()`
   and compare generation before replacing or detaching. Unsubscribe, transport

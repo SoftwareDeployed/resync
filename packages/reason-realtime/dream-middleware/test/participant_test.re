@@ -818,7 +818,33 @@ let authorization_exception = () => {
   P.stop(s);
 };
 
+let missing_slot = () => without_secrets(() => {
+  let (config, targets, _, calls) = owner();
+  let (s, take, _) = capture(config);
+  ignore(take());
+  let dispatch = channel => {
+    let frame = Frame.Command(cmd(~channel, 1));
+    ignore(Lwt_main.run(Realtime_dispatch.handle(~participant=s,
+      ~resolve=(_, _) => Lwt.return_none, ~execute=(_, ~channel as _, _) => failwith("mutation"),
+      ~media=None, ~send=_ => failwith("unexpected direct send"), ~close=() => Lwt.return_unit,
+      ~subscribe=_ => Lwt.return_none, ~unsubscribe=_ => Lwt.return_unit,
+      F.request, [], frame)));
+  };
+  dispatch("p.unknown");
+  check("never selected", take() == [J.from_string(Frame.terminal(~channel="p.unknown", "resync"))]);
+  dispatch("ordinary");
+  Lwt_main.run(P.command(s, cmd(~channel="ordinary", 1)));
+  check("not an ordinary reply channel", take() == []);
+  replace(Hashtbl.find(targets, "p.a"));
+  dispatch("p.a");
+  check("finish pending", take() == [rotated(0), terminal("replaced")]);
+  dispatch("p.a");
+  check("fully retired", take() == [terminal("resync")] && !P.occupied(s) && calls^ == 0);
+  P.stop(s);
+});
+
 let suite = ("participants", [
+  Alcotest.test_case("commands before select and after finish", `Quick, missing_slot),
   Alcotest.test_case("replacement beats waiting command", `Quick, waiting_command),
   Alcotest.test_case("replacement follows executing command", `Quick, executing_command),
   Alcotest.test_case("authorization exception resyncs", `Quick, authorization_exception),

@@ -86,7 +86,14 @@ module Private = {
       slot.state = Retired;
       Hashtbl.remove(s.slots, channel);
       while (!Queue.is_empty(slot.pending)) {ignore(take(s, slot))};
-      if (live(s)) {Option.iter(terminal(s, channel), reason)};
+      if (live(s)) {
+        switch (reason) {
+        | Some(reason) when slot.finishing =>
+          Lwt.async(() => Delivery.enqueue_terminal(s.delivery, channel,
+            Frame.terminal(~channel, label(reason))));
+        | _ => Option.iter(terminal(s, channel), reason)
+        };
+      };
       if (!occupied(s)) {
         Lease.disarm(s.lease);
         Delivery.set_strict(s.delivery, false);
@@ -223,7 +230,12 @@ module Private = {
   let command = (s, frame: Frame.command) => {
     let channel = frame.channel;
     switch (Hashtbl.find_opt(s.slots, channel)) {
-    | None | Some({finishing: true, _}) => Lwt.return_unit
+    | None =>
+      if (live(s) && private_channel(s, channel) && !Delivery.terminal_pending(s.delivery, channel)) {
+        terminal(s, channel, Resync);
+      };
+      Lwt.return_unit;
+    | Some({finishing: true, _}) => Lwt.return_unit
     | Some({state: Active(binding), _} as slot) =>
       run(s, channel, slot, binding, () => {
         let owner = binding.execution;

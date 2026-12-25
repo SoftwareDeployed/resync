@@ -14,6 +14,8 @@ let create: (
 
 let set_strict: (t, bool) => unit;
 let enqueue: (t, string) => Lwt.t(unit);
+let enqueue_terminal: (t, string, string) => Lwt.t(unit);
+let terminal_pending: (t, string) => bool;
 let finish: t => Lwt.t(unit);
 let close: t => unit;
 let max_bytes: int;

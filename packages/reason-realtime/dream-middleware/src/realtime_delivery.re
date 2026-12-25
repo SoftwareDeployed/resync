@@ -17,7 +17,8 @@ let max_bytes = 16777216;
 let batch_size = 32;
 
 type t = {
-  pending: Queue.t(string),
+  pending: Queue.t((string, option(string))),
+  mutable writing: list(string),
   write: string => Lwt.t(outcome),
   schedule: (unit => Lwt.t(unit)) => unit,
   on_failure: unit => Lwt.t(unit),
@@ -37,6 +38,7 @@ let schedule_drain = drain =>
 
 let create = (~schedule=schedule_drain, ~strict=false, ~write, ~on_failure, ()) => {
   pending: Queue.create(),
+  writing: [],
   write,
   schedule,
   on_failure,
@@ -59,6 +61,7 @@ let close = queue => {
   queue.closed = true;
   queue.draining = false;
   Queue.clear(queue.pending);
+  queue.writing = [];
   Option.iter(((_, release)) => Lwt.wakeup_later(release, ()), queue.finishing);
   queue.finishing = None;
 };
@@ -84,7 +87,8 @@ let fail = queue =>
   };
 
 let take = queue => {
-  let frame = Queue.take(queue.pending);
+  let (frame, channel) = Queue.take(queue.pending);
+  Option.iter(id => queue.writing = [id, ...queue.writing], channel);
   queue.bytes = queue.bytes - String.length(frame);
   frame;
 };
@@ -103,6 +107,7 @@ let rec drain = queue =>
     Lwt.return_unit;
   | Some(payload) =>
     let* result = Lwt.catch(() => queue.write(payload), _ => Lwt.return(`Error));
+    queue.writing = [];
     switch (result) {
     | `Sent => drain(queue)
     | `Timeout | `Error =>
@@ -110,7 +115,13 @@ let rec drain = queue =>
     };
   };
 
-let enqueue = (queue, payload) => {
+/* Keep a finishing channel fenced only through its terminal write.
+   The bounded FIFO and current batch are the entire retention window. */
+let terminal_pending = (queue, channel) =>
+  List.mem(channel, queue.writing) ||
+  Queue.fold((found, (_, id)) => found || id == Some(channel), false, queue.pending);
+
+let push = (queue, channel, payload) => {
   let full = Queue.length(queue.pending) >= max_pending;
   if (queue.closed || Option.is_some(queue.finishing)) {
     Lwt.return_unit;
@@ -121,7 +132,7 @@ let enqueue = (queue, payload) => {
     if (full) {ignore(take(queue))};
     /* A terminal frame is still protected after the last slot retires. */
     if (queue.strict) {queue.protected_batch = true};
-    Queue.add(payload, queue.pending);
+    Queue.add((payload, channel), queue.pending);
     queue.bytes = queue.bytes + String.length(payload);
     try {
       if (!queue.draining) {
@@ -134,3 +145,5 @@ let enqueue = (queue, payload) => {
     };
   };
 };
+let enqueue = (queue, payload) => push(queue, None, payload);
+let enqueue_terminal = (queue, channel, payload) => push(queue, Some(channel), payload);
