@@ -109,10 +109,21 @@ let clock_json ~owner (clock : PokerClock.t) =
                "reservedMs", `Int (min v.extra (max 0 (PokerClock.deadline v - now)));
                "refillMs", `Int clock.refill_in ]
 
-let clock_message ~owner clock =
-  message (envelope "clock" [ "clock", clock_json ~owner clock ])
+type delivery =
+  | State of Yojson.Safe.t
+  | Clock of Yojson.Safe.t
+  | Credential of string option
+  | Archive of Yojson.Safe.t
+  | Replay_result of Yojson.Safe.t
+  | Notice of string
+  | Quarantine
 
-let state_message ?room ?clock ?(blind = `Null) ?(sitting_out = []) ?(cards_face_up = false) game =
+let clock_event ~owner clock = envelope "clock" [ "clock", clock_json ~owner clock ]
+
+let clock_message ~owner clock =
+  message (clock_event ~owner clock)
+
+let state_event ?room ?clock ?(blind = `Null) ?(sitting_out = []) ?(cards_face_up = false) game =
   let view = if cards_face_up && Option.is_none room then Solo_face_up else Normal in
   let fields = [ ("game", game_json ~view game);
                  ("sittingOut", `List (List.map (fun i -> `Int i) sitting_out)) ] in
@@ -120,7 +131,10 @@ let state_message ?room ?clock ?(blind = `Null) ?(sitting_out = []) ?(cards_face
   let fields = match clock with
     | None -> fields
     | Some c -> ("clock", clock_json ~owner:(game.currentPlayer = Some 0) c) :: fields in
-  message (envelope "state" (match room with None -> fields | Some data -> ("room", data) :: fields))
+  envelope "state" (match room with None -> fields | Some data -> ("room", data) :: fields)
+
+let state_message ?room ?clock ?blind ?sitting_out ?cards_face_up game =
+  message (state_event ?room ?clock ?blind ?sitting_out ?cards_face_up game)
 
 let observe_turn clock (game : game) seat =
   PokerClock.observe clock
@@ -129,22 +143,26 @@ let observe_turn clock (game : game) seat =
 
 let mode_name = function Jev -> "jev" | Local -> "local"
 
-let status_message ?(persistent = false) ~available ~model ~show_jev_decisions mode =
-  message
-    (envelope "status"
+let status_event ?(persistent = false) ~available ~model ~show_jev_decisions mode =
+  (envelope "status"
        [ ("persistent", `Bool persistent);
          ("available", `Bool available);
          ("showJevDecisions", `Bool (available && show_jev_decisions));
          ("model", `String model);
          ("opponentMode", `String (mode_name mode)) ])
 
-let thinking_message ~seat ~hand_number ~street ~model =
-  message
+let status_message ?persistent ~available ~model ~show_jev_decisions mode =
+  message (status_event ?persistent ~available ~model ~show_jev_decisions mode)
+
+let thinking_event ~seat ~hand_number ~street ~model =
     (envelope "thinking"
        [ ("seat", `Int seat);
          ("handNumber", `Int hand_number);
          ("street", `String (street_name street));
          ("model", `String model) ])
+
+let thinking_message ~seat ~hand_number ~street ~model =
+  message (thinking_event ~seat ~hand_number ~street ~model)
 
 let jev_decision_event ?timing ~seat ~hand_number ~street ~action_label decision =
   let fields =

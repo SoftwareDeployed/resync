@@ -15,7 +15,7 @@ Goal: a lost connection must stop play and offer recovery. The longer-term targe
 
 ## Current stack
 
-Merge in dependency order: [#13](https://github.com/SoftwareDeployed/resync/pull/13) → [#14](https://github.com/SoftwareDeployed/resync/pull/14) → [#16](https://github.com/SoftwareDeployed/resync/pull/16) → [#17](https://github.com/SoftwareDeployed/resync/pull/17) → [#18](https://github.com/SoftwareDeployed/resync/pull/18) → [#19](https://github.com/SoftwareDeployed/resync/pull/19) → [#20](https://github.com/SoftwareDeployed/resync/pull/20) → [#22](https://github.com/SoftwareDeployed/resync/pull/22) → [#25](https://github.com/SoftwareDeployed/resync/pull/25) → [#26](https://github.com/SoftwareDeployed/resync/pull/26) → [#27](https://github.com/SoftwareDeployed/resync/pull/27) → [#28](https://github.com/SoftwareDeployed/resync/pull/28) → [#29](https://github.com/SoftwareDeployed/resync/pull/29) → [#31](https://github.com/SoftwareDeployed/resync/pull/31) → [#32](https://github.com/SoftwareDeployed/resync/pull/32) → [#33](https://github.com/SoftwareDeployed/resync/pull/33) → [#34](https://github.com/SoftwareDeployed/resync/pull/34) → `resync/dream-participants`. #13 supplies the generated `RouteHandles.Stream.href()` and Dream binding for poker as part of the six-demo router stack. #14 adds the corresponding edge transport inventory. Review A–D against #14, not against `main`, to exclude the earlier stack from the poker diff.
+Merge in dependency order: [#13](https://github.com/SoftwareDeployed/resync/pull/13) → [#14](https://github.com/SoftwareDeployed/resync/pull/14) → [#16](https://github.com/SoftwareDeployed/resync/pull/16) → [#17](https://github.com/SoftwareDeployed/resync/pull/17) → [#18](https://github.com/SoftwareDeployed/resync/pull/18) → [#19](https://github.com/SoftwareDeployed/resync/pull/19) → [#20](https://github.com/SoftwareDeployed/resync/pull/20) → [#22](https://github.com/SoftwareDeployed/resync/pull/22) → [#25](https://github.com/SoftwareDeployed/resync/pull/25) → [#26](https://github.com/SoftwareDeployed/resync/pull/26) → [#27](https://github.com/SoftwareDeployed/resync/pull/27) → [#28](https://github.com/SoftwareDeployed/resync/pull/28) → [#29](https://github.com/SoftwareDeployed/resync/pull/29) → [#31](https://github.com/SoftwareDeployed/resync/pull/31) → [#32](https://github.com/SoftwareDeployed/resync/pull/32) → [#33](https://github.com/SoftwareDeployed/resync/pull/33) → [#34](https://github.com/SoftwareDeployed/resync/pull/34) → [#35](https://github.com/SoftwareDeployed/resync/pull/35) → `resync/poker-realtime`. #13 supplies the generated `RouteHandles.Stream.href()` and Dream binding for poker as part of the six-demo router stack. #14 adds the corresponding edge transport inventory. Review A–D against #14, not against `main`, to exclude the earlier stack from the poker diff.
 
 Do not replay [#7](https://github.com/SoftwareDeployed/resync/pull/7): its equity commit `82f8a2c` has the same stable patch ID as `800fcfb`, already merged through [#15](https://github.com/SoftwareDeployed/resync/pull/15). The older PR branch also carries unrelated pre-rebase history. No branch needs to be deleted or rewritten.
 
@@ -124,13 +124,15 @@ CodeRabbit reviewed each PR from #13 to #31 against its own base. The answers la
 
 The application opts in with `~participants` on `Middleware.create` or `Server_builder.with_middleware`; the API and its guarantees are in the [Dream guide](reason-realtime.dream-middleware.md#private-subscriptions). The PostgreSQL cases exercise the shared guard; participant delivery over a socket backed by PostgreSQL is covered with the poker server in H.
 
-### H — Adapt the poker server to `/_events` · after G
+### H — Adapt the poker server to `/_events` · stacked on [#35](https://github.com/SoftwareDeployed/resync/pull/35)
 
-- [ ] Extract transport-independent session operations from `PokerStream.handler`. Mount Dream realtime and readiness routes alongside the existing endpoint with the same origin and mount-path rules. Use a single game owner and journal across both entry points; no dual application of commands.
-- [ ] Authenticate restore/join before returning a playable snapshot. Bind commands to the server-resolved seat, hand and turn/revision; reject stale, duplicate and out-of-order actions. Validate legal moves even if controls are disabled. Acknowledge durable effects only after the journal confirms them.
-- [ ] Supply R2 with the game and authenticated seat occupancy (not just the seat number). Integrate the receipt into the same transaction as `river_room.save`; do not commit a separate middleware receipt before the journal write. Keep the journal operation ID for retries of one database write. Test a lost ack, reattach, restart and replacement occupant: one bet, one debit, no prior occupant's result.
-- [ ] Reuse `PokerRoom.broadcast` and `PokerProtocol` projections per viewer. Deliver clock, AI, archive and replay events only to eligible attachments. Never send the native checkpoint, hidden cards, deck, RNG or another participant's credentials. Keep solo mode and memory-only tables working.
-- [ ] Test two private seats, reconnect/host handoff, action races, timeout vs. bet, guest grace, failed commit, restart, explicit leave and seat replacement. Compare projected frames across both transports. Run persistence tests against disposable **local** PostgreSQL only.
+- [x] Extract transport-independent session operations from `PokerStream.handler`. Mount Dream realtime and readiness routes alongside the existing endpoint with the same origin and mount-path rules. Use a single game owner and journal across both entry points; no dual application of commands.
+- [x] Authenticate restore/join before returning a playable snapshot. Bind commands to the server-resolved seat, hand and turn/revision; reject stale, duplicate and out-of-order actions. Validate legal moves even if controls are disabled. Acknowledge durable effects only after the journal confirms them.
+- [x] Supply R2 with the game and authenticated seat occupancy (not just the seat number). Integrate the receipt into the same transaction as `river_room.save`; do not commit a separate middleware receipt before the journal write. Keep the journal operation ID for retries of one database write. Test a lost ack, reattach, restart and replacement occupant: one bet, one debit, no prior occupant's result.
+- [x] Reuse `PokerRoom.broadcast` and `PokerProtocol` projections per viewer. Deliver clock, AI, archive and replay events only to eligible attachments. Never send the native checkpoint, hidden cards, deck, RNG or another participant's credentials. Keep solo mode and memory-only tables working.
+- [x] Test two private seats, reconnect/host handoff, action races, timeout vs. bet, guest grace, failed commit, restart, explicit leave and seat replacement. Compare projected frames across both transports. Run persistence tests against disposable **local** PostgreSQL only.
+
+`PokerOwner` holds the session operations; `PokerStream` (bridge) and `PokerRealtime` (`/_events`) are adapters over it. The frames, reasons and provisioning are in the [poker README](../demos/poker/README.md#realtime-poker). The tests drive the real Dream handlers over in-process WebSocket pairs; a real network upgrade through the production server is exercised by the Chromium suite in I, and the mount prefix in J.
 
 ### I — Move the UI to the shared store · after H
 
@@ -169,8 +171,10 @@ bash "$testdir/postgres/run.sh" "_build/default/$testdir/scoped_postgres_test.ex
 # H–J: poker parity and cutover
 dune build @poker-app @poker-server
 dune runtest demos/poker/tests/native
-# Only with POKER_TEST_DB_URL pointing to an initialized disposable local DB:
+# Only with POKER_TEST_DB_URL pointing to an initialized disposable local DB
+# (poker.sql plus the scoped ledger; see demos/poker/README.md):
 dune exec demos/poker/tests/native/persistence/session_test.exe
+dune exec demos/poker/tests/native/persistence/owner_test.exe
 
 # C and I: poker in Chromium (fixed loopback port 9865, memory mode, local opponent)
 dune build --build-dir _build_browser_tests @poker-browser-tests

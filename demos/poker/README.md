@@ -2,6 +2,16 @@
 
 Texas Hold'em built with universal Reason React. Play solo against five computers or invite one to five friends to a human-only table. The native Dream server renders a deterministic lobby; the native engine shuffles and deals the first hand only after the player presses **Deal first hand**. In solo mode later hands deal automatically after a server-side 2.8-second result pause when the human and at least one opponent still have chips.
 
+## Realtime poker
+
+The bridge and `/_events` share a single Dream process, game owner and journal. Use just one transport per seat. Resolve `./_events` (WebSocket) and `./readyz` (HTTP) relative to the page directory, e.g. `/tables/_events` for `/tables/`. Set `RESYNC_BASE_PATH` to the mount prefix. Forward both to Dream with the mount prefix stripped and preserve Host and Origin. Both poker sockets reject foreign origins. Do not let a proxy answer pings.
+
+- Send `select` with `subscription` set to a fresh `poker.` plus 32 lowercase hex digits and `updatedAt:0`, then `attach` with that `channel` and a v1 `payload`: `solo`, `host`, `join` with `code`, or `restore` with `token`. Ping every five seconds. An active select refreshes the view; unsubscribe releases the viewer without leaving the seat.
+- First success is a full `snapshot`: `lastProcessed`, optional `credential` (absent: keep, null: clear, string: replace), and `payload:{revision,status,state}`. Send `command` with channel, UUID actionId, next sequence and `action:{revision,hand,turn,intent}` from that view (null turn for observers). Both ok and business-error acks consume the position. If the outcome is unknown, reattach on a fresh channel; never automatically retry.
+- Clock, thinking, Jev decisions, archive, replay and notices arrive as targeted v1 `custom` payloads. No private patches, v1 session messages, checkpoints, actual deck or RNG state, digests or other players’ credentials. Keep credentials tab-local, out of URLs, logs and store data.
+- A scoped `error` ends only that binding: `invalid_attach`, `denied`, `busy`, `revoked`, `idle`, `left`, `replaced` or `resync`. Forget the credential on revoked or left. A replacement snapshot carries the new credential **before** replaced; restore it on a new binding.
+- Ordinary read-only `poker-status` can share the socket. Its snapshot is an array containing just the HTTP status object (`available`, `model`), never a seat or game.
+
 ## Play with friends
 
 Choose **Play with friends**, copy the invite link, and open it in another browser on the same site. Each person needs their own connection, not an account. The host deals the first hand with two to six players. After each result, the table deals again automatically after 2.8 seconds as long as two funded players are available. The host can reopen the lobby between hands to cancel the pending deal, reset stacks and admit new players. Empty seats stay empty. A remaining player takes over when the host disconnects. Explicit departures fold on their turn unless already all-in. The last remaining player returns to the lobby. In memory-only mode a disconnect leaves the seat. PostgreSQL reserves the seat from the moment the host creates a table or a guest sits down. While another player is connected, a refreshing guest has a 15-second lobby grace period before their empty seat is released. Dealing waits until everyone is present. Closing the final socket evicts the room and timers from memory, not from PostgreSQL.
@@ -43,6 +53,21 @@ From the first deal, PostgreSQL stores the **current hand**, not just completed 
 Docker Compose sets `DB_URL` to local PostgreSQL automatically. A standalone native server without `DB_URL` runs memory-only tables. For development use only a local PostgreSQL database. Reserve PlanetScale for the deployed Cloudflare app; keep its runtime URL in the `POKER_DB_URL` Worker secret, not in local files. Use the direct primary on 5432 with TLS verification. The Worker passes it as `DB_URL` to the native container. A configured database must pass the startup probe; there is no silent fallback.
 
 In a dedicated database, apply [poker.sql](server/sql/poker.sql) as the permanent owner. Grant the separate runtime login only schema usage and the four functions listed in the migration header. Do not grant table access. Keep parameter logging disabled. The application never runs DDL. For the opt-in integration test set `POKER_TEST_DB_URL` to a disposable local database with these grants (explicit loopback address or absolute Unix socket directory; no service or host overrides), then run `dune exec demos/poker/tests/native/persistence/session_test.exe`. No real model calls are made.
+
+For guarded commands and the persistence suite, also install the [scoped ledger](../../packages/reason-realtime/dream-middleware/sql/README.md) offline as owner **in that same database**. For a fresh database, from the repository root:
+
+```sh
+psql -X -v ON_ERROR_STOP=1 "$OWNER_DB_URL" \
+  -c 'CREATE SCHEMA ledger; SET search_path TO ledger' \
+  -f packages/reason-realtime/dream-middleware/sql/scoped_actions.sql \
+  -c 'GRANT USAGE ON SCHEMA ledger TO poker_app;
+      GRANT SELECT, INSERT, UPDATE ON ledger._resync_actions, ledger._resync_command_cursors TO poker_app;
+      ALTER ROLE poker_app SET search_path TO ledger;'
+```
+
+Use a trusted schema where the runtime cannot create objects. Verify the new login's search path and access to `txid_current()` and `txid_status(bigint)`. These grants are for the two ledger tables only, **never** the private `river_room` tables. Keep command cursors until the corresponding occupancy is permanently retired, even if receipts expire. The server checks the ledger grants at startup when `DB_URL` is set.
+
+Persisted non-bridge commands must run through the viewer’s guarded execution, not direct `apply`. A disconnect before the engine starts rolls back the pending claim without retiring other seats. An uncertain write retires the game and requires a fresh restore. On a private lobby reopen, the retiring viewer receives the new credential followed immediately by `End Replaced`, without an intervening clear. Deliver the credential on a snapshot of the last confirmed view, then end that binding. Restore with the new credential to start the new journal’s revision and command cursor. The v1 bridge retains its session-clear, session-issue and lobby-state sequence.
 
 Dream owns the live table. The journal commits the private checkpoint, clocks, memberships and redacted per-seat frames in one revision-checked transaction before publishing the state over the existing WebSocket. Retry uses the same operation ID. No transaction stays open while waiting for a player or Jev. Native `NOTIFY river_room` contains only game ID and revision. Keep a single active instance for live private tables: notifications are not a distributed room coordinator.
 
@@ -179,4 +204,4 @@ demos/poker/
   tests/native/       Dune/Alcotest engine, Jev validation, and stream protocol regressions
 ```
 
-`PokerEngine` owns all state transitions on the native server and exposes `legalOptions`; human stream intents, Jev answers, and local computer decisions all go through the same `applyAction` validation. `server/src/protocol/PokerProtocol.ml` owns the versioned wire format, public privacy projection, exact native snapshots, and direct native-to-Jev adapter. `server/src/jev/JevDecision.ml` owns upstream question construction, answer validation, and chip sizing without duplicating betting or settlement rules. `server/src/PokerStream.ml` owns per-connection scheduling, cancellation, fallback, and next-hand timers.
+`PokerEngine` owns all state transitions on the native server and exposes `legalOptions`; human stream intents, Jev answers, and local computer decisions all go through the same `applyAction` validation. `server/src/protocol/PokerProtocol.ml` owns the versioned wire format, public privacy projection, exact native snapshots, and direct native-to-Jev adapter. `server/src/jev/JevDecision.ml` owns upstream question construction, answer validation, and chip sizing without duplicating betting or settlement rules. `server/src/PokerOwner.ml` owns admissions, viewer events, scheduling, cancellation, fallback, and next-hand timers. `server/src/PokerStream.ml` adapts the v1 socket and its transport lease. `server/src/PokerRealtime.ml` binds Dream participants to the same owner.

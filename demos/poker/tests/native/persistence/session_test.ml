@@ -104,6 +104,24 @@ let heartbeat_restore store =
   print_endline "Heartbeat: stale socket released and same lobby host restored OK";
   Lwt.return_unit
 
+let idle_close store =
+  let* host = connect store in
+  let* () = send host "host" in
+  let* _ = credential host in
+  let* lobby = read host "state" in
+  let code = member "code" (member "room" lobby) |> to_string in
+  let table = Hashtbl.find PokerRoom.tables code in
+  let clock = (Option.get table.seats.(0)).clock in
+  clock.idle_at <- clock.now () - 1;
+  let* () = send host "deal" in
+  let closed, signal = Lwt.wait () in
+  let unexpected _ _ _ = failwith "unexpected control frame" in
+  Dream_pure.Stream.read host ~data:(fun _ _ _ _ _ -> failwith "unexpected data")
+    ~flush:(fun () -> failwith "unexpected flush") ~ping:unexpected ~pong:unexpected
+    ~close:(Lwt.wakeup_later signal) ~exn:(Lwt.wakeup_later_exn signal);
+  let+ reason = closed in
+  check "idle closes with 4001" (reason = 4001)
+
 let heartbeat_fold store =
   let* host = connect store in
   let* guest = connect store in
@@ -337,15 +355,29 @@ let solo store mode =
   let* restored = restore ?fixture store token in
   let* _ = credential restored in
   let* _ = archive restored in
-  let* _ = read restored "status" in
+  let* status = read restored "status" in
   let* () = if mode <> "jev" then Lwt.return_unit else
       let+ event = read restored "jevDecision" in
       check "decision rail restored without diagnostics"
         (member "actionLabel" event = `String "Raise to 57" &&
          member "diagnostic" event = `Null && member "game" event = `Null) in
-  let* actual = game restored in
-  check "solo restored committed decision" (first = actual);
+  let* state = read restored "state" in
+  check "solo restored committed decision" (first = member "game" state);
   let* () = close restored in
+  let* () = if mode <> "local" then Lwt.return_unit else
+      let module R = RealtimeCases in
+      let* s = R.connect (Middleware.websocket (R.runtime ~store ())) in
+      let* () = R.attach s 40 (R.restore token) in
+      let* view = R.snapshot s 40 0 in
+      check "solo local parity" (R.state view = state && member "status" (R.payload view) = status);
+      let* _ = R.custom s 40 "archive" in
+      let* () = R.play s 40 1 view {|{"version":1,"type":"restart"}|} in
+      let* reset = R.snapshot s 40 1 in
+      check "explicit clear" (List.assoc "credential" (to_assoc reset) = `Null);
+      let revision frame = member "revision" (R.payload frame) |> to_int in
+      check "closing journal revision" (revision reset = revision view + 1);
+      let* () = R.ended s 40 "left" in
+      R.close s in
   Printf.printf "Solo: %s path and cold resume OK\n%!" mode;
   Lwt.return_unit
 
@@ -369,7 +401,18 @@ let () =
      || Sys.getenv_opt "PGSERVICE" <> None then
     failwith "POKER_TEST_DB_URL must target local PostgreSQL without host overrides";
   let store = PokerStore.create url in
-  Lwt_main.run (Lwt_unix.with_timeout 12. (fun () ->
+  Lwt_main.run (Lwt_unix.with_timeout 30. (fun () ->
       let* () = PokerStore.check store in
-      Lwt.join [heartbeat_restore store; heartbeat_fold store; private_game store; reopen_lobby store;
-                solo store "local"; solo store "jev"; solo store "fallback"]))
+      if Array.length Sys.argv = 2 && Sys.argv.(1) = "retry" then CommandCases.retry store
+      else let* () = BridgeBytes.run store in
+      let* () = CommandCases.run ~store () in
+      let* () = RealtimeCases.persisted store in
+      let* () = RealtimeCases.mixed_commit store in
+      let* () = RealtimeCases.lifetimes store in
+      let* () = RealtimeCases.late_bet store in
+      let* () = RealtimeCases.failed_commit store ~lost:false in
+      let* () = RealtimeCases.failed_commit store ~lost:true in
+      let* () = Lwt.join [RealtimeCases.guest_grace store; CommandCases.lobby_grace store; idle_close store; heartbeat_restore store; heartbeat_fold store; private_game store; reopen_lobby store;
+                solo store "local"; solo store "jev"; solo store "fallback"] in
+      print_endline "Checking queued guest command during lobby replacement";
+      RealtimeCases.queued_restart store))
