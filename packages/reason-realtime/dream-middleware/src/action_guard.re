@@ -37,13 +37,14 @@ let cursor = (~scope, ~last_processed) => {
   {scope, mutex: Lwt_mutex.create(), last: last_processed, uncertain: false};
 };
 let last_processed = cursor => cursor.last;
+let matches_scope = (cursor, scope) => cursor.scope == scope;
 
 let command = (cursor, ~authorize, ~action_id, ~sequence, ~action, run: run, callback) =>
   Lwt.no_cancel(Lwt_mutex.with_lock(cursor.mutex, () =>
     authorized(
       ~authorize, ~action_id, ~operation=Command(sequence), ~action,
       (scope, claim) =>
-        if (scope != cursor.scope) {
+        if (!matches_scope(cursor, scope)) {
           Lwt.return(Ack(Error("Not authorized for this session")));
         } else if (cursor.uncertain) {
           Lwt.return(Action_claim.unavailable);

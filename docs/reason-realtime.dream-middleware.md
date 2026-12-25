@@ -374,6 +374,7 @@ type execution = {
 type authorize = unit => Lwt.t(result(Action_claim.scope, string));
 let cursor: (~scope: Action_claim.scope, ~last_processed: int) => cursor;
 let last_processed: cursor => int;
+let matches_scope: (cursor, Action_claim.scope) => bool;
 
 /* Realtime_membership */
 type generation;
@@ -441,6 +442,10 @@ let runtime = Middleware.create(~participants, ~adapter, ~resolve_subscription, 
   cannot access a binding. Send one `attach {channel,payload}` after select.
   Authenticate before returning a binding and unwind partial reservations on
   failure. Never log payloads, tokens, actions or hook exceptions.
+  A socket can have at most 32 outstanding attach hooks, even after
+  unsubscribe. Before the initial snapshot is queued, finish revokes
+  immediately, discards staged output and detaches any late binding.
+  Early commands terminate that slot with resync.
 * The first frame is a full snapshot with channel, lastProcessed (0 initially),
   optional credential and the viewer's payload. Keep omits credential,
   Clear sends null, Replace sends a non-null value. Repeated active selects
@@ -454,7 +459,8 @@ let runtime = Middleware.create(~participants, ~adapter, ~resolve_subscription, 
   once per successful binding. Ordinary last-listener callbacks remain separate.
 * `command {channel,actionId,sequence,action}` requires a UUID and a positive
   safe integer. Authorize every attempt **before replay** using server-derived
-  principal and resource. Restore the cursor from authoritative storage.
+  principal and resource. A changed scope ends the binding with revoked
+  before receipt lookup, without an ack. Restore the cursor from authoritative storage.
   Apply only fresh requests; return safe business codes (not the reserved
   Action_claim conflict/unavailable codes). A rejection consumes a position.
   Identical retained duplicates replay the ack without effects. Conflict sends
@@ -467,7 +473,7 @@ let runtime = Middleware.create(~participants, ~adapter, ~resolve_subscription, 
   idle, resync, left or replaced. Siblings survive logical termination.
   Only ping renews the 15 s lease from first private select (override lease_ms);
   expiry closes with 4000. Strict FIFO overflow (50 pending frames or 16 MiB),
-  timeout or failed write closes with 1011. A physical close affects all
+  aggregate staged output above 16 MiB, timeout or failed write closes with 1011. A physical close affects all
   subscriptions, not an in-flight commit.
 
 ### Mutation Example

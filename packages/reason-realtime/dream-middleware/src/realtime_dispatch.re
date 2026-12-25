@@ -73,6 +73,7 @@ let handle = (
   | Select(selection) =>
     let* resolved = resolve(request, selection);
     switch (resolved) {
+    | _ when Option.fold(~none=false, ~some=s => !P.live(s), participant) => unchanged()
     | None => unchanged()
     | Some(channel) when private_channel(channel) => invalid()
     | Some(channel) =>

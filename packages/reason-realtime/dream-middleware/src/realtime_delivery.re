@@ -13,6 +13,7 @@ let send = (~sleep=Lwt_unix.sleep, write, message): Lwt.t(outcome) =>
   );
 
 let max_pending = 50;
+let max_bytes = 16777216;
 let batch_size = 32;
 
 type t = {
@@ -51,6 +52,7 @@ let set_strict = (queue, enabled) => {
   queue.strict = enabled;
   if (enabled && queue.draining) {queue.protected_batch = true};
 };
+let is_strict = queue => queue.strict || queue.protected_batch;
 let is_closed = queue => queue.closed;
 
 let close = queue => {
@@ -112,8 +114,8 @@ let enqueue = (queue, payload) => {
   let full = Queue.length(queue.pending) >= max_pending;
   if (queue.closed || Option.is_some(queue.finishing)) {
     Lwt.return_unit;
-  } else if ((queue.strict || queue.protected_batch)
-             && (full || queue.bytes + String.length(payload) > 16777216)) {
+  } else if (is_strict(queue)
+             && (full || queue.bytes + String.length(payload) > max_bytes)) {
     fail(queue);
   } else {
     if (full) {ignore(take(queue))};

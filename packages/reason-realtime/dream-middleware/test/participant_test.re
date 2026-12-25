@@ -260,7 +260,379 @@ let failures = () => without_secrets(() => {
       (3, `String(secret), ["error"]), (1, `Bool(false), ["error"])]);
 });
 
+module Frame = Realtime_frame;
+let record = frames => data => {
+  let frame = J.from_string(data);
+  let messages = switch (Frame.field("messages", frame)) {
+  | Some(`List(messages)) => messages
+  | _ => [frame]
+  };
+  frames := List.append(frames^, messages);
+  Lwt.return(`Sent);
+};
+
+let capture = config => {
+  let frames = ref([]);
+  let (s, drain, codes) = fixture(~write=record(frames), config);
+  let take = () => {
+    drain();
+    let result = frames^;
+    frames := [];
+    result;
+  };
+  (s, take, codes);
+};
+let terminal = reason => J.from_string(Frame.terminal(~channel="p.a", reason));
+let cmd = (~channel="p.a", ~action=`String(secret), sequence): Frame.command =>
+  {channel, action, sequence, action_id: F.action_id(sequence)};
+let ack = (~channel="p.a", ~error=?, sequence) => J.from_string(Frame.ack(
+  ~channel, ~action_id=F.action_id(sequence),
+  ~status=Option.is_some(error) ? "error" : "ok", ~error?, ()));
+let bind = (config: M.participants, update) =>
+  {...config, attach: (request, target, payload) => {
+    let* result = config.attach(request, target, payload);
+    Lwt.return(Result.map((binding: M.binding) => update(binding), result));
+  }};
+
+let revoke_pending = () => {
+  let (gate, wake) = Lwt.wait();
+  let (config, targets, count, _) = owner(~gate, ());
+  let loads = ref(0);
+  let (s, take, _) = capture(bind(config, b => {...b, load_snapshot: () => {
+    incr(loads); b.load_snapshot();
+  }}));
+  let t = Hashtbl.find(targets, "p.a");
+  t.emit(`String(secret));
+  t.finish(Revoked);
+  let fenced = !t.current();
+  Lwt.wakeup(wake, ());
+  check("revoked before baseline", fenced && loads^ == 0 && count^ == 1
+    && take() == [terminal("revoked")]);
+  P.stop(s);
+  let (s, take, _) = capture({...config, attach: (_, target, _) => {
+    target.emit(`String(secret));
+    Lwt.return(Error(M.Busy));
+  }});
+  check("explicit rejection drops staged output", !P.occupied(s) && take() == [terminal("busy")]);
+  P.stop(s);
+};
+
+let changed_scope = () => {
+  let (config, _, count, calls) = owner();
+  let scope = ref(Guard_contract.alice);
+  let claims = ref(0);
+  let (s, take, _) = capture(bind(config, b => {...b, execution: {
+    ...b.execution, authorize: () => Lwt.return(Ok(scope^)),
+    with_claim: (claim, run) => {incr(claims); b.execution.with_claim(claim, run)},
+  }}));
+  ignore(take());
+  Lwt_main.run(P.command(s, cmd(1)));
+  check("settled", take() == [ack(1)]);
+  scope := {...Guard_contract.alice, principal: "bob"};
+  Lwt_main.run(P.command(s, cmd(1)));
+  check("scope loss before replay", take() == [terminal("revoked")] && claims^ == 1
+    && count^ == 1 && calls^ == 1);
+  P.stop(s);
+};
+
+let initializing = () => {
+  let (config, _, count, calls) = owner();
+  let (view, wake) = Lwt.wait();
+  let (s, take, _) = capture(bind(config, b => {...b, load_snapshot: () => view}));
+  let pending = P.command(s, cmd(1));
+  Lwt.wakeup(wake, `String(secret));
+  Lwt_main.run(pending);
+  check("no command before baseline", calls^ == 0 && count^ == 1
+    && take() == [terminal("resync")]);
+  P.stop(s);
+  let (s, take, _) = capture(bind(config, b => {...b, load_snapshot: () => failwith(secret)}));
+  check("initial snapshot failed", count^ == 2 && take() == [terminal("resync")]);
+  P.stop(s);
+};
+
+let runtime = (~participants, ~resolve, ~load, ~disconnect, adapter) =>
+  Middleware.create(~participants, ~adapter=Adapter.pack((module F.Fake_adapter), adapter),
+    ~resolve_subscription=(_, channel) => resolve(channel),
+    ~load_snapshot=(_, channel) => load(channel),
+    ~handle_disconnect=(_, _) => {incr(disconnect); Lwt.return_unit}, ());
+let socket = runtime => {
+  let* response = Middleware.websocket(runtime, F.request);
+  Lwt.return(Option.get(W.get_websocket(response)));
+};
+let late_resolve = () => {
+  let (config, _, _, _) = owner(~lease_ms=40, ());
+  let (resolved, wake) = Lwt.wait();
+  let loads = ref(0);
+  let adapter = F.Fake_adapter.create();
+  let t = runtime(~participants=config, ~resolve=_ => resolved,
+    ~load=_ => {incr(loads); Lwt.return("null")}, ~disconnect=ref(0), adapter);
+  Lwt_main.run(Lwt_unix.with_timeout(2., () => {
+    let* ws = socket(t);
+    let* () = W.send(fst(ws), select("p.a"));
+    let* () = W.send(fst(ws), select("ordinary"));
+    let* eof = W.receive(fst(ws));
+    Lwt.wakeup(wake, Some("ordinary"));
+    let* () = Lwt.pause();
+    check("no late subscription", eof == None && loads^ == 0
+      && Hashtbl.length(adapter.subscriptions) == 0 && M.count(t.membership) == 0);
+    Lwt.return_unit;
+  }));
+};
+
+let ordinary_failure = () => {
+  let (config, _, _, _) = owner();
+  let disconnect = ref(0);
+  let adapter = F.Fake_adapter.create();
+  let t = runtime(~participants=config, ~resolve=Lwt.return_some,
+    ~load=_ => Lwt.return("null"), ~disconnect, adapter);
+  Lwt_main.run(Lwt_unix.with_timeout(4., () => {
+    let* ws = socket(t);
+    let* () = W.send(fst(ws), select("ordinary"));
+    /* Leave the Dream reader blocked until the actual writer times out. */
+    let* () = Lwt_unix.sleep(2.2);
+    check("ordinary writer evicted silently", M.count(t.membership) == 0
+      && disconnect^ == 0 && adapter.unsubscribed^ == []);
+    W.close_websocket(ws);
+  }));
+};
+
+let staged = () => {
+  let (gate, wake) = Lwt.wait();
+  let (config, targets, count, _) = owner(~gate, ());
+  let (s, _, codes) = fixture(config);
+  P.select(s, "p.b");
+  P.attach(s, F.request, "p.b", `String(secret));
+  let chunk = `String(String.make(1048576, 'x'));
+  for (_i in 1 to 8) {
+    Hashtbl.find(targets, "p.a").emit(chunk);
+    Hashtbl.find(targets, "p.b").emit(chunk);
+  };
+  let closed_before_release = codes^ == [1011];
+  Lwt.wakeup(wake, ());
+  check("aggregate staging overflow", closed_before_release && count^ == 2);
+  P.stop(s);
+};
+
+let admission_limit = () => {
+  let (gate, wake) = Lwt.wait();
+  let (config, targets, count, _) = owner(~gate, ());
+  let (s, _, _) = fixture(config);
+  P.unsubscribe(s, "p.a");
+  for (n in 1 to 32) {
+    let channel = "p." ++ string_of_int(n);
+    P.select(s, channel);
+    P.attach(s, F.request, channel, `String(secret));
+    P.unsubscribe(s, channel);
+  };
+  Lwt.wakeup(wake, ());
+  check("retired admissions count", Hashtbl.length(targets) == 32 && count^ == 32);
+  P.select(s, "p.new");
+  P.attach(s, F.request, "p.new", `String(secret));
+  check("capacity released", Hashtbl.mem(targets, "p.new"));
+  P.stop(s);
+};
+
+let send = (ws, body) => W.send(fst(ws), body);
+let read = ws => {
+  let* data = W.receive(fst(ws));
+  Lwt.return(J.from_string(Option.get(data)));
+};
+let join = (ws, channel) => {
+  let* () = send(ws, select(channel));
+  let* () = send(ws, attach(channel));
+  read(ws);
+};
+let wire = (channel, n) => Printf.sprintf(
+  {|{"type":"command","channel":"%s","actionId":"%s","sequence":%d,"action":true}|},
+  channel, F.action_id(n), n);
+let dream = run => Lwt_main.run(Lwt_unix.with_timeout(3., run));
+
+let replacement = () => {
+  let (config, targets, count, _) = owner();
+  let (gate, wake) = Lwt.wait();
+  let generation = ref(None);
+  let participants = {...config, M.attach: (request, target, payload) => {
+    generation := Some(target.generation);
+    let* result = config.attach(request, target, payload);
+    let binding = Result.get_ok(result);
+    let* () = target.channel == "p.old" ? gate : Lwt.return_unit;
+    Lwt.return(Ok({...binding, detach: () => {
+      if (generation^ == Some(target.generation)) {generation := None};
+      binding.detach();
+    }}));
+  }};
+  let t = runtime(~participants, ~resolve=Lwt.return_some, ~load=_ => Lwt.return("null"),
+    ~disconnect=ref(0), F.Fake_adapter.create());
+  dream(() => {
+    let* a = socket(t);
+    let* b = socket(t);
+    let* () = send(a, select("p.old"));
+    let* () = send(a, attach("p.old"));
+    let* () = F.wait_until(() => Hashtbl.mem(targets, "p.old"));
+    let old = Hashtbl.find(targets, "p.old");
+    old.finish(Revoked);
+    let* _ = join(b, "p.new");
+    let next = Hashtbl.find(targets, "p.new");
+    Lwt.wakeup(wake, ());
+    let* rejection = read(a);
+    check("late attach never published", Frame.text("message", rejection) == Some("revoked"));
+    let* () = W.close_websocket(a);
+    let* () = Lwt.pause();
+    check("new owner survives late cleanup", generation^ == Some(next.generation)
+      && next.current() && count^ == 1 && old.generation != next.generation);
+    next.refresh(~credential=Replace(`String("rotated")), ());
+    next.finish(Replaced);
+    let* batch = read(b);
+    check("replacement credential precedes terminal",
+      switch (Frame.field("messages", batch)) {
+      | Some(`List([view, ended])) =>
+        Frame.text("credential", view) == Some("rotated")
+        && Frame.text("message", ended) == Some("replaced")
+      | _ => false
+      });
+    W.close_websocket(b);
+  });
+};
+
+let routing = () => {
+  let (a, _, detached_a, calls_a) = owner();
+  let (b, _, detached_b, calls_b) = owner();
+  let scope = {...Guard_contract.alice, principal: "bob"};
+  let cursor = Action_guard.cursor(~scope, ~last_processed=0);
+  let b = bind(b, binding => {...binding, execution: {
+    ...binding.execution, cursor, authorize: () => Lwt.return(Ok(scope)),
+  }});
+  let participants = {...a, M.attach: (request, target, payload) =>
+    (target.channel == "p.b" ? b : a).attach(request, target, payload)};
+  let ordinary = ref(0);
+  let disconnect = ref(0);
+  let t = Middleware.create(~participants,
+    ~adapter=Adapter.pack((module F.Fake_adapter), F.Fake_adapter.create()),
+    ~resolve_subscription=(_, name) => Lwt.return_some(name == "alias" ? "p.a" : name),
+    ~load_snapshot=(_, _) => Lwt.return("null"),
+    ~handle_disconnect=(_, _) => {incr(disconnect); Lwt.return_unit},
+    ~handle_media=(_, _, _, _) => {incr(ordinary); Lwt.return(Ok(()))},
+    ~handle_mutation_without_db=(_, _, ~action_id as _, ~mutation_name as _, _) => {
+      incr(ordinary); Lwt.return(Mutation_result.Ack(Ok(())));
+    }, ());
+  List.iter(body => check("private edge forbidden",
+    Dream.status(F.edge_request(t, body)) == `Forbidden), [
+    select("alias"),
+    Printf.sprintf({|{"type":"mutation","subscription":"p.a","actionId":"%s","action":{"kind":"save"}}|}, F.action_id(2)),
+  ]);
+  dream(() => {
+    let* ws = socket(t);
+    let* _ = join(ws, "p.a");
+    let* _ = join(ws, "p.b");
+    let* () = send(ws, F.mutation(1));
+    let* () = send(ws, {|{"type":"media","payload":true}|});
+    let* () = send(ws, select("query"));
+    let* _ = read(ws);
+    let* () = send(ws, {|{"type":"media","channel":"p.a","payload":true}|});
+    let* () = send(ws, wire("p.a", 1));
+    let* result = read(ws);
+    check("explicit first channel", result == ack(1) && calls_a^ == 1 && calls_b^ == 0);
+    let* () = send(ws, wire("p.b", 1));
+    let* result = read(ws);
+    check("independent second channel", result == ack(~channel="p.b", 1) && calls_b^ == 1 && ordinary^ == 0);
+    let* () = send(ws, {|{"type":"unsubscribe","channel":"p.a"}|});
+    let* () = send(ws, {|{"type":"unsubscribe","channel":"query"}|});
+    let* () = F.wait_until(() => disconnect^ == 1);
+    check("mixed final callback", detached_a^ == 1 && detached_b^ == 0);
+    let* () = W.close_websocket(ws);
+    let* () = F.wait_until(() => detached_b^ == 1);
+    check("EOF once", detached_a^ == 1 && disconnect^ == 1);
+    Lwt.return_unit;
+  });
+};
+
+let lost_ack = () => {
+  let (config, _, count, calls) = owner();
+  let (s, drain, _) = fixture(config);
+  drain();
+  Lwt_main.run(P.command(s, cmd(1)));
+  P.stop(s);
+  drain();
+  let (s, take, _) = capture(config);
+  check("lost ack position", List.map(Frame.field("lastProcessed"), take()) == [Some(`Int(1))]);
+  Lwt_main.run(P.command(s, cmd(2)));
+  check("next position", take() == [ack(2)] && calls^ == 2);
+  Lwt_main.run(P.command(s, cmd(~action=`Null, 3)));
+  check("business rejection", take() == [ack(~error="illegal", 3)]);
+  Lwt_main.run(P.command(s, cmd(3)));
+  check("conflict then resync", take() == [
+    ack(~error="Action ID already used for another request", 3), terminal("resync"),
+  ] && count^ == 2);
+  P.stop(s);
+};
+
+let invalid = () => {
+  let (config, _, _, calls) = owner();
+  let hooks = ref(0);
+  let claims = ref(0);
+  let participants = bind(config, b => {...b, execution: {
+    ...b.execution,
+    authorize: () => {incr(hooks); b.execution.authorize()},
+    with_claim: (claim, run) => {incr(claims); b.execution.with_claim(claim, run)},
+  }});
+  let t = runtime(~participants, ~resolve=Lwt.return_some, ~load=_ => Lwt.return("null"),
+    ~disconnect=ref(0), F.Fake_adapter.create());
+  dream(() => {
+    let* ws = socket(t);
+    let* _ = join(ws, "p.a");
+    let* () = send(ws, {|{"type":"command","channel":"p.a","actionId":"bad","sequence":1,"action":true}|});
+    let* result = read(ws);
+    check("invalid ID before hooks", result == terminal("resync") && hooks^ == 0
+      && claims^ == 0 && calls^ == 0);
+    W.close_websocket(ws);
+  });
+};
+
+let expiry = () => {
+  let published = ref(0);
+  let (config, _, count, calls) = owner(~lease_ms=200,
+    ~effect=() => {incr(published); Lwt.return_unit}, ());
+  let (gate, wake) = Lwt.task();
+  let config = bind(config, b => {...b, execution: {...b.execution, apply: (db, action) => {
+    let* () = calls^ == 0 ? Lwt.return_unit : gate;
+    b.execution.apply(db, action);
+  }}});
+  let (s, drain, codes) = fixture(config);
+  let execute = n => Realtime_dispatch.handle(~participant=s,
+    ~resolve=(_, _) => Lwt.return_none, ~execute=(_, ~channel as _, _) => failwith("mutation"),
+    ~media=None, ~send=_ => Lwt.return_unit, ~close=() => Lwt.return_unit,
+    ~subscribe=_ => Lwt.return_none, ~unsubscribe=_ => Lwt.return_unit,
+    F.request, [], Frame.parse(wire("p.a", n)));
+  drain();
+  Lwt_main.run(Lwt_unix.sleep(0.12));
+  ignore(Lwt_main.run(execute(1)));
+  drain();
+  let pending = execute(2);
+  Lwt.cancel(pending);
+  Lwt_main.run(Lwt_unix.sleep(0.13));
+  check("commands never renew", codes^ == [4000] && count^ == 1 && published^ == 1);
+  Lwt.wakeup(wake, ());
+  ignore(Lwt_main.run(pending));
+  check("uncancelled commit publishes", published^ == 2 && count^ == 1);
+  let (s, drain, codes) = fixture(~write=_ => Lwt.return(`Timeout), config);
+  drain();
+  P.stop(s);
+  check("private timeout", codes^ == [1011] && count^ == 2);
+};
+
 let suite = ("participants", [
+  Alcotest.test_case("generation replacement and credential ordering", `Quick, replacement),
+  Alcotest.test_case("independent routing and active EOF", `Quick, routing),
+  Alcotest.test_case("lost ack and exact outcomes", `Quick, lost_ack),
+  Alcotest.test_case("invalid ID before hooks", `Quick, invalid),
+  Alcotest.test_case("expiry during commit", `Quick, expiry),
+  Alcotest.test_case("finish during admission", `Quick, revoke_pending),
+  Alcotest.test_case("changed scope replay", `Quick, changed_scope),
+  Alcotest.test_case("early command and failed baseline", `Quick, initializing),
+  Alcotest.test_case("late resolver after expiry", `Quick, late_resolve),
+  Alcotest.test_case("ordinary managed writer failure", `Quick, ordinary_failure),
+  Alcotest.test_case("aggregate staged bytes", `Quick, staged),
+  Alcotest.test_case("in-flight admission cap", `Quick, admission_limit),
   Alcotest.test_case("conflict, gap and uncertain outcome", `Quick, failures),
   Alcotest.test_case("commit survives physical loss", `Quick, committed),
   Alcotest.test_case("Dream sockets, privacy and lease", `Quick, integration),

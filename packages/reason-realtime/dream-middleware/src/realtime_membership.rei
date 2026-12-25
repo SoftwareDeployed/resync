@@ -63,12 +63,14 @@ let channels_for: (t, Dream.websocket) => list(string);
 let subscribe: (
   t,
   ~connection_id: int,
+  ~live: unit => bool=?,
   ~load_snapshot: string => Lwt.t(string),
   ~snapshot_revision: (~channel: string, Yojson.Basic.t) => option(int)=?,
   Dream.websocket,
   string,
 ) => Lwt.t(option(string));
 let remove: (t, string, Dream.websocket) => Lwt.t(unit);
+let failed: (t, Dream.websocket) => Lwt.t(unit);
 let detach: (t, Dream.websocket) => Lwt.t(unit);
 
 let send_to_channel: (t, string, string) => Lwt.t(unit);

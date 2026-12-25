@@ -135,18 +135,18 @@ let managed = (~setup, request) =>
   Dream.websocket(~close=false, socket => {
     let id = opened();
     let stopped = ref(false);
-    let cleanup = ref(() => Lwt.return_unit);
-    let stop = code =>
+    let cleanup = ref(_ => Lwt.return_unit);
+    let stop = (~writer=false, code) =>
       if (!stopped^) {
         stopped := true;
         detached(id);
-        Lwt.async(() => Lwt.catch(cleanup^, _ => Lwt.return_unit));
+        Lwt.async(() => Lwt.catch(() => cleanup^(writer), _ => Lwt.return_unit));
         Lwt.async(() => Lwt.catch(() => Dream.close_websocket(~code, socket), _ => Lwt.return_unit));
       };
     Lwt.catch(() => {
       let delivery = Delivery.create(~write=send(socket),
-        ~on_failure=() => {stop(1011); Lwt.return_unit}, ());
-      let (handle, detach) = setup(request, socket, id, delivery, stop);
+        ~on_failure=() => {stop(~writer=true, 1011); Lwt.return_unit}, ());
+      let (handle, detach) = setup(request, socket, id, delivery, code => stop(code));
       cleanup := detach;
       let rec loop = channels =>
         if (stopped^) {Lwt.return_unit} else {

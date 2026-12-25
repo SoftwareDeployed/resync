@@ -39,12 +39,12 @@ module Private = {
     | Revoked => "revoked" | Idle => "idle" | Resync => "resync"
     | Left => "left" | Replaced => "replaced";
   type work = Event(string) | Refresh(Frame.credential) | Finish(reason);
-  type state = Selected | Attaching | Active(binding) | Retired;
+  type state = Selected | Attaching | Initializing(binding) | Active(binding) | Retired;
   type slot = {
     generation: generation,
     mutable state: state,
     mutable running: bool,
-    pending: Queue.t(work),
+    pending: Queue.t((work, int)),
   };
   type socket = {
     config: participants,
@@ -53,9 +53,11 @@ module Private = {
     lease: Lease.t,
     close: int => unit,
     mutable closed: bool,
+    mutable admissions: int,
+    mutable staged: int,
   };
   let create = (~config, ~delivery, ~close) => {
-    config, delivery, close, closed: false, slots: Hashtbl.create(8),
+    config, delivery, close, closed: false, admissions: 0, staged: 0, slots: Hashtbl.create(8),
     lease: Lease.create(~lease_ms=config.lease_ms, () => close(4000)),
   };
   let live = s => !s.closed && Lease.live(s.lease);
@@ -68,18 +70,27 @@ module Private = {
     send(s, Frame.terminal(~channel, label(reason)));
   let detach = binding =>
     Lwt.async(() => Lwt.catch(binding.detach, _ => Lwt.return_unit));
+  let size = fun
+    | Event(frame) => String.length(frame)
+    | Refresh(Frame.Replace(value)) => String.length(Yojson.Basic.to_string(value))
+    | Refresh(_) | Finish(_) => 0;
+  let take = (s, slot) => {
+    let (work, bytes) = Queue.take(slot.pending);
+    s.staged = s.staged - bytes;
+    work;
+  };
   let retire = (s, channel, slot, reason) =>
     if (slot.state != Retired) {
       let state = slot.state;
       slot.state = Retired;
       Hashtbl.remove(s.slots, channel);
-      Queue.clear(slot.pending);
+      while (!Queue.is_empty(slot.pending)) {ignore(take(s, slot))};
       if (live(s)) {Option.iter(terminal(s, channel), reason)};
       if (!occupied(s)) {
         Lease.disarm(s.lease);
         Delivery.set_strict(s.delivery, false);
       };
-      switch (state) { | Active(binding) => detach(binding) | _ => () };
+      switch (state) { | Initializing(binding) | Active(binding) => detach(binding) | _ => () };
     };
   let stop = s => {
     s.closed = true;
@@ -109,7 +120,7 @@ module Private = {
     if (!current(s, slot) || Queue.is_empty(slot.pending)) {
       Lwt.return_unit;
     } else {
-      let* () = switch (Queue.take(slot.pending)) {
+      let* () = switch (take(s, slot)) {
       | Event(frame) => send(s, frame); Lwt.return_unit
       | Refresh(change) => snapshot(s, channel, slot, binding, change)
       | Finish(reason) => retire(s, channel, slot, Some(reason)); Lwt.return_unit
@@ -130,8 +141,12 @@ module Private = {
     ));
   let enqueue = (s, channel, slot, work) =>
     if (current(s, slot)) {
-      if (Queue.length(slot.pending) >= 50) {s.close(1011)} else {
-        Queue.add(work, slot.pending);
+      let bytes = size(work);
+      if (Queue.length(slot.pending) >= 50 || s.staged + bytes > Delivery.max_bytes) {
+        s.close(1011);
+      } else {
+        s.staged = s.staged + bytes;
+        Queue.add((work, bytes), slot.pending);
         switch (slot.state) {
         | Active(binding) when !slot.running =>
           slot.running = true;
@@ -157,24 +172,37 @@ module Private = {
     };
   let attach = (s, request, channel, payload) =>
     switch (Hashtbl.find_opt(s.slots, channel)) {
+    | Some({state: Selected, _}) when s.admissions >= 32 => reject(s, channel, Busy)
     | Some({state: Selected, _} as slot) =>
+      s.admissions = s.admissions + 1;
       slot.state = Attaching;
       let push = enqueue(s, channel, slot);
       let target = {
         channel, generation: slot.generation, current: () => current(s, slot),
         emit: data => push(Event(Frame.custom_event(data, ~channel, ""))),
         refresh: (~credential=Frame.Keep, ()) => push(Refresh(credential)),
-        finish: reason => push(Finish(reason)),
+        finish: reason => switch (slot.state) {
+        | Active(_) => push(Finish(reason))
+        | _ => retire(s, channel, slot, Some(reason))
+        },
       };
       Lwt.async(() => Lwt.catch(() => {
-        let* result = s.config.attach(request, target, payload);
+        /* Unsubscribing fences the slot, not the outstanding hook. */
+        let* result = Lwt.finalize(
+          () => s.config.attach(request, target, payload),
+          () => {s.admissions = s.admissions - 1; Lwt.return_unit},
+        );
         switch (result) {
         | Error(reason) => retire(s, channel, slot, Some(reason)); Lwt.return_unit
         | Ok(binding) when !current(s, slot) => detach(binding); Lwt.return_unit
         | Ok(binding) =>
-          slot.state = Active(binding);
+          slot.state = Initializing(binding);
           slot.running = true;
-          run(s, channel, slot, binding, () => snapshot(s, channel, slot, binding, binding.credential));
+          run(s, channel, slot, binding, () => {
+            let* () = snapshot(s, channel, slot, binding, binding.credential);
+            if (current(s, slot)) {slot.state = Active(binding)};
+            Lwt.return_unit;
+          });
         };
       }, _ => {retire(s, channel, slot, Some(Denied)); Lwt.return_unit}));
     | _ => reject(s, channel, Invalid_attach)
@@ -190,7 +218,11 @@ module Private = {
           ...owner,
           authorize: () => {
             let* allowed = owner.authorize();
-            if (!current(s, slot) || Result.is_error(allowed)) {
+            let authorized = switch (allowed) {
+            | Ok(scope) => Action_guard.matches_scope(owner.cursor, scope)
+            | Error(_) => false
+            };
+            if (!current(s, slot) || !authorized) {
               retire(s, channel, slot, Some(Revoked));
               Lwt.return(Error("revoked"));
             } else {Lwt.return(allowed)};
@@ -352,8 +384,10 @@ let failed = (t, websocket) =>
     Lwt.return_unit;
   });
 
-let register = (t, ~connection_id, websocket, channel) =>
+let register = (t, ~connection_id, ~live, websocket, channel) =>
   Lwt_mutex.with_lock(t.mutex, () => {
+    if (!live()) {raise(Exit)};
+
     let members = subscribers(t, channel);
     let peer = switch (find(t, websocket)) {
     | Some(peer) => peer
@@ -384,11 +418,12 @@ let register = (t, ~connection_id, websocket, channel) =>
     };
   });
 
-let subscribe = (t, ~connection_id, ~load_snapshot, ~snapshot_revision=?, websocket, channel) =>
+let subscribe = (t, ~connection_id, ~live=() => true, ~load_snapshot, ~snapshot_revision=?, websocket, channel) =>
   Lwt.catch(
     () => {
       /* LISTEN first: changes during snapshot loading must reach this peer. */
-      let* peer = register(t, ~connection_id, websocket, channel);
+      let* peer = register(t, ~connection_id, ~live, websocket, channel);
+      if (!live()) {raise(Exit)};
       let* sent = Lwt.catch(
         () => {
           let* data = load_snapshot(channel);
@@ -407,7 +442,9 @@ let subscribe = (t, ~connection_id, ~load_snapshot, ~snapshot_revision=?, websoc
         Lwt.return_none;
       };
     },
-    exn => {
+    fun
+    | Exit => Lwt.return_none
+    | exn => {
       Printf.eprintf("[resync] subscribe failed: %s\n%!", Printexc.to_string(exn));
       Lwt.return_none;
     },

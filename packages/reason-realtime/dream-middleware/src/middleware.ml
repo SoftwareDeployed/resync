@@ -77,9 +77,9 @@ let make_broadcast_fn t = Membership.broadcast_fn t.membership
 let send_to_channel t = Membership.send_to_channel t.membership
 let channels_for_websocket t = Membership.channels_for t.membership
 
-let subscribe_websocket ?(connection_id = 0) t request websocket channel =
+let subscribe_websocket ?(connection_id = 0) ?live t request websocket channel =
   if private_channel t channel then Lwt.return_none else
-  Membership.subscribe t.membership ~connection_id
+  Membership.subscribe t.membership ~connection_id ?live
     ~load_snapshot:(t.load_snapshot request) ?snapshot_revision:t.snapshot_revision websocket channel
 
 let remove_websocket_from_channel ?connection_id:(_ : int option) t channel websocket =
@@ -132,10 +132,12 @@ let setup t config request socket id delivery stop =
   let module P = Membership.Private in
   let participant = P.create ~config ~delivery ~close:stop in
   Membership.manage t.membership id delivery;
-  let detach () =
+  let detach writer =
+    let silent = writer && not (Delivery.is_strict delivery) in
     P.stop participant;
     Membership.release t.membership id;
-    Membership.detach t.membership socket
+    if silent then Membership.failed t.membership socket
+    else Membership.detach t.membership socket
   in
   let handle channels payload =
     Connection.received ~channels:(Membership.count t.membership);
@@ -144,7 +146,7 @@ let setup t config request socket id delivery stop =
       ~resolve:t.resolve_subscription ~execute:t.execute ~media:t.media
       ~send:(Delivery.enqueue delivery)
       ~close:(fun () -> Lwt.map (fun () -> stop 1000) (Delivery.finish delivery))
-      ~subscribe:(subscribe_websocket ~connection_id:id t request socket)
+      ~subscribe:(subscribe_websocket ~connection_id:id ~live:(fun () -> P.live participant) t request socket)
       ~unsubscribe:(fun channel -> remove_websocket_from_channel t channel socket)
       request channels frame
   in
