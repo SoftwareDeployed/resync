@@ -3,12 +3,47 @@ open Js.Promise;
 let baseUrl = "http://127.0.0.1:9865";
 let (let*) = (promise, f) => then_(f, promise);
 
-let signal = (server: TestServer.t, name) => ignore(TestServer.kill(server.process, name));
+type listener;
+[@mel.module "node:net"] external createServer: unit => listener = "createServer";
+[@mel.send] external listen: (listener, int, string, unit => unit) => unit = "listen";
+[@mel.send] external close: (listener, unit => unit) => unit = "close";
+[@mel.send] external once: ('a, string, unit => unit) => unit = "once";
+
+/* Bind first: an unrelated HTTP responder must not satisfy readiness. */
+let requireFreePort = () => make((~resolve, ~reject) => {
+  let probe = createServer();
+  once(probe, "error", () => reject(. Failure("Poker loopback port 9865 unavailable")));
+  let unitValue = ();
+  listen(probe, 9865, "127.0.0.1", () => close(probe, () => resolve(. unitValue)));
+});
+
+type child = {process: TestServer.childProcess, mutable exited: bool};
+let signal = (server, name) =>
+  if (server.exited || !TestServer.kill(server.process, name)) {
+    failwith("Poker server unavailable for " ++ name);
+  };
 let pause = server => signal(server, "SIGSTOP");
 let resume = server => signal(server, "SIGCONT");
 let stop = server => {
-  resume(server);
-  TestServer.stop(server);
+  let rec wait = (attempts, force) =>
+    if (server.exited) {
+      resolve();
+    } else if (attempts > 0) {
+      let* () = TestServer.sleep(50);
+      wait(attempts - 1, force);
+    } else if (!force) {
+      ignore(TestServer.kill(server.process, "SIGKILL"));
+      wait(40, true);
+    } else {
+      reject(Failure("Poker server failed to exit"));
+    };
+  if (server.exited) {
+    reject(Failure("Poker server exited early"));
+  } else {
+    ignore(TestServer.kill(server.process, "SIGCONT"));
+    ignore(TestServer.kill(server.process, "SIGTERM"));
+    wait(40, false);
+  };
 };
 
 /* Accept a single absolute Unix socket directory, never a network host,
@@ -38,17 +73,22 @@ let start = database => {
   | Some(url) => args->Js.Array.concat(~other=[|"DB_URL=" ++ url|])
   | None => args
   };
+  let* () = requireFreePort();
   let process = TestServer.spawn("env", args->Js.Array.concat(~other=[|root ++ "server/src/server.exe"|]), options);
-  let server: TestServer.t = {baseUrl, process};
+  let server = {process, exited: false};
+  once(process, "error", () => server.exited = true);
+  once(process, "exit", () => server.exited = true);
   let rec wait = attempts =>
-    if (attempts == 0) {
+    if (server.exited) {
+      reject(Failure("Poker server exited before readiness"));
+    } else if (attempts == 0) {
       let* () = stop(server);
       reject(Failure("Poker test server did not start"));
     } else {
       let* ok = TestServer.fetchUrl(baseUrl)
         |> then_(response => resolve(TestServer.responseOk(response)))
         |> catch(_ => resolve(false));
-      if (ok) {resolve(server)} else {
+      if (ok && !server.exited) {resolve(server)} else {
         let* () = TestServer.sleep(200);
         wait(attempts - 1);
       };
