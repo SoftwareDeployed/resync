@@ -1,0 +1,27 @@
+(library
+ (name poker_browser_test)
+ (modules PokerProbe PokerBrowserTest PokerTestServer)
+ (wrapped false)
+ (libraries melange.js playwright_js)
+ (modes melange)
+ (preprocess (pps server-reason-react.ppx -melange ppx_platform -js melange.ppx)))
+
+(melange.emit
+ (target dist)
+ (alias poker-browser-tests)
+ (modules ())
+ (module_systems (esm "mjs"))
+ (promote (until-clean) (into ./generated))
+ (libraries poker_browser_test))
+
+; Playwright loads a classic script before the application. Bundle the same
+; ReasonML probe instead of maintaining another implementation in a string.
+(rule
+ (alias poker-browser-tests)
+ (target poker-probe.js)
+ (mode (promote (until-clean) (into ./generated)))
+ (deps
+  (:probe dist/demos/poker/tests/browser/PokerProbe.mjs))
+ (action
+  (run pnpm --config.verify-deps-before-run=false exec esbuild %{probe}
+   --bundle --platform=browser --format=iife --outfile=%{target})))
