@@ -422,7 +422,7 @@ module Decode = {
     | State(snapshot, option(clock))
     | Clock(option(clock))
     | Status(status)
-    | Thinking(int)
+    | Thinking(int, int, string)
     | JevDecision(decisionEvent)
     | ServerError(string);
 
@@ -455,10 +455,8 @@ module Decode = {
       /* Do not process frames from canceled or superseded reads. */
       Replay(id, number, () => field(data, "events", array(replayEvent(number))));
     | "thinking" =>
-      ignore(field(data, "street", street));
       ignore(field(data, "model", model));
-      ignore(field(data, "handNumber", integer(1)));
-      Thinking(field(data, "seat", seat));
+      Thinking(field(data, "seat", seat), field(data, "handNumber", integer(1)), field(data, "street", street));
     | "jevDecision" => JevDecision(jevDecision(data))
     | "error" => ServerError(field(data, "message", text(512)))
     | _ => fail("Unknown poker stream message type: " ++ kind)
