@@ -73,6 +73,7 @@ module Browser = {
     let active = ref(None: option(binding));
     let playable = ref(false);
     let shared = ref(false);
+    let started = ref(false);
     /* Strip same-document links immediately, but never race admission.
        The pending invite lives only until the binding settles. */
     let pendingInvite = ref(None);
@@ -95,7 +96,7 @@ module Browser = {
           let invite = pendingInvite^;
           pendingInvite := None;
           ui.phase(phase);
-          Option.iter(join, invite)
+          Option.iter(code => switchTable(Join(code)), invite)
         | Expired(_) => attaching := false; ui.phase(phase); refreshStatus()
         | Disconnected("left") => start(Solo)
         | Disconnected("replaced") when !recovering^ => switch (Session.load()) {
@@ -110,6 +111,7 @@ module Browser = {
         phase,
         confirmed: view => {
           shared := view.room.players > 0;
+          started := view.game.handNumber != 0;
           ui.status(view.status);
           ui.state(view.game, view.room);
           ui.clock(view.clock);
@@ -118,12 +120,16 @@ module Browser = {
         notice: ui.notice, archive: ui.archive,
       }));
     }
-    and join = code =>
-      if (shared^) {
-        ui.notice("Leave this table before joining another.");
-      } else {start(Join(code))};
-    let invite = () => Session.takeInvite(~attached=(shared^ || attaching^),
-      ~join=code => if (attaching^) {pendingInvite := Some(code)} else {join(code)},
+    /* A fresh binding cannot enforce the old seat's admission rules.
+       Mirror PokerOwner.enter before giving up the current binding. */
+    and switchTable = admission =>
+      if (playable^ && shared^) {
+        ui.notice("Leave this table first.");
+      } else if (playable^ && started^) {
+        ui.notice("Return to the lobby before changing tables.");
+      } else {start(admission)};
+    let invite = () => Session.takeInvite(~attached=(shared^ || Session.load() != None),
+      ~join=code => if (attaching^) {pendingInvite := Some(code)} else {switchTable(Join(code))},
       ~onServerError=message => if (playable^ || attaching^) {ui.notice(message)} else {
         ui.phase(Disconnected(message));
       });
@@ -135,7 +141,7 @@ module Browser = {
     reconnect();
     {
       send: intent => if (playable^) {Option.iter((binding: binding) => binding.send(intent), active^)},
-      host: () => if (playable^ && !shared^) {start(Host)},
+      host: () => if (playable^) {switchTable(Host)},
       reconnect,
       close: () => {
         Session.unlisten(onHash);

@@ -57,7 +57,7 @@ let database = () => {
   };
 };
 
-let start = database => {
+let start = (~transport=?, database) => {
   let root = "./_build_browser_tests/default/demos/poker/";
   let options = TestServer.makeSpawnOptions(~cwd=TestServer.cwd(), ~stdio="inherit", ());
   TestServer.execFileSync("dune", [|
@@ -69,6 +69,10 @@ let start = database => {
     "-i", "SERVER_INTERFACE=127.0.0.1", "POKER_SERVER_PORT=9865",
     "POKER_DOC_ROOT=" ++ root ++ "ui/src",
   |];
+  let args = switch (transport) {
+  | Some(value) => args->Js.Array.concat(~other=[|"POKER_TRANSPORT=" ++ value|])
+  | None => args
+  };
   let args = switch (database) {
   | Some(url) => args->Js.Array.concat(~other=[|"DB_URL=" ++ url|])
   | None => args
