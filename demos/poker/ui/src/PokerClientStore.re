@@ -12,13 +12,14 @@ type view = {
 type observer = {
   phase: phase => unit,
   confirmed: view => unit,
+  settled: unit => unit,
   tick: option(clock) => unit,
   thinking: int => unit,
   decision: jevDecision => unit,
   notice: string => unit,
   archive: PokerArchive.source => unit,
 };
-type binding = {send: PokerIntent.command => unit, dispose: unit => unit};
+type binding = {send: PokerIntent.command => unit, pending: unit => bool, dispose: unit => unit};
 
 [@melange_only]
 module Client = {
@@ -66,8 +67,13 @@ module Client = {
     let (archive, receive, reset, failRead) = PokerRemote.Reader.create(
       ready, intent => dispatch^(intent), observer.archive, reconstruct,
     );
+    let (takeAdmission, clearAdmission) = PokerAdmission.once(admission);
     let session: StoreBuilder.session = {
       attach: () => {
+        let admission = switch (takeAdmission()) {
+        | Some(value) => value
+        | None => invalid_arg("Poker admission already consumed")
+        };
         switch (admission) {
         | Restore(_) => observer.phase(Restoring)
         | _ => ()
@@ -86,6 +92,7 @@ module Client = {
         reset();
       },
       onEnded: reason => {
+        clearAdmission();
         ended := true;
         failRead();
         if (reason != "disposed") {
@@ -161,7 +168,11 @@ module Client = {
       let command = {revision: baseline.revision, hand: baseline.game.handNumber, turn, intent};
       pending := true;
       Seat.dispatchForMutation(command)
-      |> Js.Promise.then_(() => {pending := false; Js.Promise.resolve()})
+      |> Js.Promise.then_(() => {
+           pending := false;
+           if (!ended^) {observer.settled()};
+           Js.Promise.resolve();
+         })
       |> Js.Promise.catch(_ => {
            pending := false;
            if (!ended^) {
@@ -170,6 +181,7 @@ module Client = {
              | _ => ()
              };
              observer.notice("The table rejected that request. Check the current turn.");
+             observer.settled();
            };
            Js.Promise.resolve();
          })
@@ -182,6 +194,6 @@ module Client = {
     dispatch := send;
     observer.phase(Connecting);
     let _ = Seat.hydrateStore();
-    {send, dispose: Seat.dispose};
+    {send, pending: () => pending^, dispose: () => {clearAdmission(); Seat.dispose()}};
   };
 };

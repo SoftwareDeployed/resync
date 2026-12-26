@@ -152,6 +152,7 @@ let watch = (target, args) => {
     deliver(Js.Json.object_(frame));
   });
   setFixture(window, fun
+    | "hold" => {holding := true; setHeld(window, false)}
     | "drop" => dropping := true
     | "release" => {
       holding := false;

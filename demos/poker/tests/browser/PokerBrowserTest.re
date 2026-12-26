@@ -679,6 +679,25 @@ let followInvite = page =>
 let stripped = page =>
   until(() => P.evaluate(page, () => fragment == ""), 100, "invite was not scrubbed");
 
+let switchDuringDeal = (~host, {page, frames, _}) => {
+  let* () = fixture(page, "hold");
+  let* () = P.click(page, deal);
+  let* () = until(() => resolve(frames.cursor == 1), 100, "missing held Deal confirmation");
+  let* _ = wait(page, deal);
+  let* () = if (host) {
+    P.click(page, "button:text-is('Play with friends')");
+  } else {
+    let* () = followInvite(page);
+    stripped(page);
+  };
+  let* () = fixture(page, "release");
+  let* _ = wait(page, hand ++ ", #table-invite, .next-hand-status:has-text('Invalid table link')");
+  check(frames.attaches == 1 && frames.actions == 1, "switch replaced a binding with Deal outstanding");
+  let* _ = wait(page, hand);
+  let* _ = wait(page, ".status-bar:has-text('Return to the lobby before changing tables.')");
+  resolve();
+};
+
 let inviteFromSeat = (~shared, ~restore, {page, transport, frames, _}) => {
   let* () = if (shared) {
     let* () = P.click(page, "button:text-is('Play with friends')");
@@ -737,22 +756,33 @@ let deniedFromLobby = ({page, transport, frames, _}) => {
 
 /* A different document has no confirmed table yet. Its fragment wins
    over restore, but a denial is not a revocation of the stored seat. */
-let deniedWithSeat = ({page, frames, _}) => {
+/* A saved solo lobby is not restorable: PokerSolo requires handNumber > 0.
+   On initial navigation the bridge forgets the old seat before trying
+   the invite. Resync deliberately keeps it for an explicit Reconnect. */
+let deniedWithSeat = ({page, frames, transport, _}) => {
   let* () = startHand(page);
   let* _ = wait(page, call);
   let stored = () => P.evaluate(page, () => getItem("poker.session.v1"));
   let* original = stored();
   check(Js.Null.toOption(original) != None, "no saved hand before admission");
   let* _ = P.goto(page, Server.baseUrl ++ "/?denied#table=" ++ String.make(24, 'X'));
-  let* _ = wait(page, ".next-hand-status:has-text('Invalid table link')");
-  let* () = shellRecovery(page);
-  let* saved = stored();
-  check(saved == original && frames.attaches == 2 && frames.restores == 0,
-    "denied admission forgot or automatically restored the saved hand");
-  let* () = P.click(page, reconnect);
-  let* _ = wait(page, hand);
-  check(frames.attaches == 3 && frames.restores == 1, "expected a single manual restore");
-  resolve();
+  if (transport == "bridge") {
+    let* _ = wait(page, ".status-bar:has-text('This table link has expired.')");
+    let* _ = wait(page, deal);
+    let* saved = stored();
+    check(Js.Null.toOption(saved) == None && frames.restores == 0, "bridge did not discard the previous seat");
+    resolve();
+  } else {
+    let* _ = wait(page, ".next-hand-status:has-text('Invalid table link')");
+    let* () = shellRecovery(page);
+    let* saved = stored();
+    check(saved == original && frames.attaches == 2 && frames.restores == 0,
+      "denied admission forgot or automatically restored the saved hand");
+    let* () = P.click(page, reconnect);
+    let* _ = wait(page, hand);
+    check(frames.attaches == 3 && frames.restores == 1, "expected a single manual restore");
+    resolve();
+  };
 };
 
 let refused = ({page, context, _}) => {
@@ -809,7 +839,16 @@ let ackLoss = ({page, frames, _}) => {
   resolve();
 };
 
+let verifyAdmission = () => {
+  let (take, _) = PokerAdmission.once("test");
+  check(take() == Some("test") && take() == None, "admission reused after attach");
+  let (unused, dispose) = PokerAdmission.once("test");
+  dispose();
+  check(unused() == None, "admission available after disposal");
+};
+
 let run = browser => {
+  verifyAdmission();
   verifyWatchdog();
   let selected = (transport, name) =>
     switch (Js.Dict.get(TestServer.env, "POKER_BROWSER_FILTER")) {
@@ -845,6 +884,8 @@ let run = browser => {
       let* () = if (transport == "resync") {
         let* () = test("mixed same-origin tabs", shared(~guest="bridge", ~sameContext=true, browser));
         let* () = test("invite during admission", duringAdmission);
+        let* () = test("host during pending Deal", switchDuringDeal(~host=true));
+        let* () = test("invite during pending Deal", switchDuringDeal(~host=false));
         let* () = test("invalid invite", invalid);
         let* () = test("stale second click", expiredTurn);
         test("same-hand events and duplicate batches", events);
@@ -876,6 +917,7 @@ let run = browser => {
       };
       let* () = invites("bridge");
       let* () = invites("resync");
+      let* () = scenario(~transport="bridge", browser, server, "denied invite with saved seat", deniedWithSeat);
       let* () = scenario(~transport="resync", browser, server, "denied invite with saved seat", deniedWithSeat);
       let* () = scenario(~transport="resync", browser, server, "persisted double replacement",
         shared(~persisted=true, ~guest="resync", ~sameContext=false, browser));

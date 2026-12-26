@@ -77,9 +77,17 @@ module Browser = {
     /* Strip same-document links immediately, but never race admission.
        The pending invite lives only until the binding settles. */
     let pendingInvite = ref(None);
+    let refusedHost = ref(false);
+    let returnFirst = () => ui.notice("Return to the lobby before changing tables.");
+    let commandPending = () => switch (active^) {
+    | Some(binding) => binding.pending()
+    | None => false
+    };
     let attaching = ref(false);
     let stop = () => {
       playable := false;
+      pendingInvite := None;
+      refusedHost := false;
       Option.iter(binding => binding.dispose(), active^);
       active := None;
     };
@@ -93,11 +101,9 @@ module Browser = {
         | Playable =>
           attaching := false;
           recovering := false;
-          let invite = pendingInvite^;
-          pendingInvite := None;
           ui.phase(phase);
-          Option.iter(code => switchTable(Join(code)), invite)
-        | Expired(_) => attaching := false; ui.phase(phase); refreshStatus()
+          settleSwitch()
+        | Expired(_) => attaching := false; pendingInvite := None; ui.phase(phase); refreshStatus()
         | Disconnected("left") => start(Solo)
         | Disconnected("replaced") when !recovering^ => switch (Session.load()) {
           | Some(token) => start(Restore(token), ~replaced=true)
@@ -108,7 +114,7 @@ module Browser = {
         };
       };
       active := Some(Client.mount(~owner, ~admission, {
-        phase,
+        phase, settled: settleSwitch,
         confirmed: view => {
           shared := view.room.players > 0;
           started := view.game.handNumber != 0;
@@ -120,16 +126,35 @@ module Browser = {
         notice: ui.notice, archive: ui.archive,
       }));
     }
+    /* The snapshot can arrive before the ack. Do not switch until both
+       the binding and the command have settled. A Deal snapshot clears
+       the lobby notice, so reassert a refused Host after settlement. */
+    and settleSwitch = () =>
+      if (playable^ && !commandPending()) {
+        let invite = pendingInvite^;
+        pendingInvite := None;
+        if (refusedHost^) {
+          refusedHost := false;
+          returnFirst();
+        };
+        Option.iter(code => switchTable(Join(code)), invite);
+      }
     /* A fresh binding cannot enforce the old seat's admission rules.
        Mirror PokerOwner.enter before giving up the current binding. */
     and switchTable = admission =>
-      if (playable^ && shared^) {
+      if (commandPending()) {
+        refusedHost := true;
+        returnFirst();
+      } else if (playable^ && shared^) {
         ui.notice("Leave this table first.");
       } else if (playable^ && started^) {
-        ui.notice("Return to the lobby before changing tables.");
+        returnFirst();
       } else {start(admission)};
+    /* Deliberate first-admission difference: the bridge clears a saved
+       credential before trying the initial link. A denied Resync join
+       preserves the old seat for an explicit Reconnect. */
     let invite = () => Session.takeInvite(~attached=(shared^ || Session.load() != None),
-      ~join=code => if (attaching^) {pendingInvite := Some(code)} else {switchTable(Join(code))},
+      ~join=code => if (attaching^ || commandPending()) {pendingInvite := Some(code)} else {switchTable(Join(code))},
       ~onServerError=message => if (playable^ || attaching^) {ui.notice(message)} else {
         ui.phase(Disconnected(message));
       });
