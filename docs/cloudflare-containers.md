@@ -61,11 +61,13 @@ server-rendered mount marker (absent at root), asset references, upstream
 asset and readiness routes, and both WebSocket upgrades. It does not run
 the hydrated page's socket or readiness requests.
 
-With Dream paused and an action in flight, the local poker Chromium suite
-checks time to disconnect from the last pong on the bridge, but from command
-submission on `resync` (the shorter ack deadline). The persisted scenarios
-check disconnection and recovery, not that pong counts stop. None of these
-checks establishes pong origin behind a Worker.
+The local poker Chromium suite runs the hydrated page through a loopback
+proxy that strips `/demos/poker`. It checks mounted assets, both upgrade
+paths, the store's sibling readiness probe (the bridge opens directly)
+and a confirmed solo deal. In separate idle tests on both transports,
+pausing Dream stops application pongs, the client times out without any
+command pending, and manual reconnect works after Dream resumes. This
+does not establish pong origin behind a Worker.
 
 Before rollout, test each transport through the real staging Worker with
 an idle, connected seat confirmed saved at a PostgreSQL-backed table.

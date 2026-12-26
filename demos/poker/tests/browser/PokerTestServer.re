@@ -1,6 +1,7 @@
 open Js.Promise;
 
-let baseUrl = "http://127.0.0.1:9865";
+let port = 9865;
+let baseUrl = "http://127.0.0.1:" ++ string_of_int(port);
 let (let*) = (promise, f) => then_(f, promise);
 
 type listener;
@@ -14,7 +15,7 @@ let requireFreePort = () => make((~resolve, ~reject) => {
   let probe = createServer();
   once(probe, "error", () => reject(. Failure("Poker loopback port 9865 unavailable")));
   let unitValue = ();
-  listen(probe, 9865, "127.0.0.1", () => close(probe, () => resolve(. unitValue)));
+  listen(probe, port, "127.0.0.1", () => close(probe, () => resolve(. unitValue)));
 });
 
 type child = {process: TestServer.childProcess, mutable exited: bool};
@@ -57,7 +58,7 @@ let database = () => {
   };
 };
 
-let start = (~transport=?, database) => {
+let start = (~mount=?, ~transport=?, database) => {
   let root = "./_build_browser_tests/default/demos/poker/";
   let options = TestServer.makeSpawnOptions(~cwd=TestServer.cwd(), ~stdio="inherit", ());
   TestServer.execFileSync("dune", [|
@@ -66,9 +67,13 @@ let start = (~transport=?, database) => {
   |], options);
   /* env -i also drops inherited model keys, DB_URL and PG overrides. */
   let args = [|
-    "-i", "SERVER_INTERFACE=127.0.0.1", "POKER_SERVER_PORT=9865",
+    "-i", "SERVER_INTERFACE=127.0.0.1", "POKER_SERVER_PORT=" ++ string_of_int(port),
     "POKER_DOC_ROOT=" ++ root ++ "ui/src",
   |];
+  let args = switch (mount) {
+  | Some(path) => args->Js.Array.concat(~other=[|"RESYNC_BASE_PATH=" ++ path|])
+  | None => args
+  };
   let args = switch (transport) {
   | Some(value) => args->Js.Array.concat(~other=[|"POKER_TRANSPORT=" ++ value|])
   | None => args

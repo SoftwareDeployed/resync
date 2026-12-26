@@ -272,7 +272,7 @@ let heldShell = page => {
   resolve();
 };
 
-let scenario = (~override=true, ~transport, browser, server, label, test) =>
+let scenario = (~base=Server.baseUrl, ~override=true, ~transport, browser, server, label, test) =>
   using(P.newContext(browser), P.closeContext, context => {
     let label = transport ++ " " ++ label;
     Js.log("[RUN] " ++ label);
@@ -283,7 +283,7 @@ let scenario = (~override=true, ~transport, browser, server, label, test) =>
     let* () = override ? init(page, value => setItem("poker.transport", value), transport) : resolve();
     let* () = P.addInitScriptFile(page, {"path": "demos/poker/tests/browser/generated/poker-probe.js"});
     let hold = BrowserTestUtils.includes(label, "SSR, hydration");
-    let* response = P.goto(page, Server.baseUrl ++ (hold ? "/?hold" : ""));
+    let* response = P.goto(page, base ++ (hold ? "/?hold" : ""));
     let* body = html(response->Js.Nullable.toOption->Option.get);
     check(BrowserTestUtils.includes(body, "Connecting to the table stream"), "missing SSR lobby");
     check(!BrowserTestUtils.includes(body, "Deal first hand") && !BrowserTestUtils.includes(body, "your-stack"),
@@ -313,6 +313,22 @@ let startHand = page => {
   let* _ = wait(page, hand);
   resolve();
 };
+
+let mounted = (browser, server, transport, label) =>
+  using(PokerMount.start(), PokerMount.stop, edge =>
+    scenario(~base=edge.base, ~transport, browser, server, label, ({page, frames, _}) => {
+      let* () = startHand(page);
+      let* _ = wait(page, call);
+      let resync = transport == "resync";
+      check(!edge.outside, "request escaped the poker mount");
+      check(List.mem("/app.js", edge.paths) && List.mem("/style.css", edge.paths), "missing mounted assets");
+      /* The bridge upgrades directly; only the store probes readiness. */
+      check(List.mem("/readyz", edge.paths) == resync, "unexpected mounted readiness traffic");
+      check(edge.upgrades == [resync ? "/_events" : "/api/poker/stream"] && frames.actions == 1,
+        "expected one stripped upgrade and one confirmed deal");
+      resolve();
+    })
+  );
 
 let smoke = ({page, server, frames, _}) => {
   let* () = startHand(page);
@@ -364,6 +380,25 @@ let recover = ({page, frames, server, transport, _}, ~focused=false, ()) => {
   check(frames.sockets == sockets && frames.actions == actions + 1
     && (sockets == 1 || frames.kinds[sockets - 1]^ == [|"deal"|]),
     "expected only a fresh deal on the new socket");
+  resolve();
+};
+
+let idleHeartbeat = ({page, frames, server, transport, _}) => {
+  let* () = until(() => resolve(frames.pongs > 0), 300, "missing initial pong");
+  let pongs = frames.pongs;
+  let lastPong = frames.lastPong;
+  Server.pause(server);
+  let* () = sleep(11000);
+  check(frames.pongs == pongs && frames.lastPing > lastPong, "heartbeat still answered or no ping sent");
+  let* _ = wait(page, disconnected);
+  let elapsed = Js.Date.now() -. lastPong;
+  check(frames.pongs == pongs && frames.sockets == 1 && frames.actions == 0 &&
+    elapsed >= 14900. && elapsed < 26000., "expected idle heartbeat timeout without commands");
+  let* () = assertLost(page, ());
+  Server.resume(server);
+  let* () = P.click(page, reconnect);
+  let* _ = wait(page, deal);
+  check(transport == "bridge" ? frames.sockets == 2 : frames.attaches == 2, "missing manual recovery");
   resolve();
 };
 
@@ -855,6 +890,14 @@ let run = browser => {
     | Some(filter) => BrowserTestUtils.includes(transport ++ " " ++ name, filter)
     | None => true
     };
+  let label = "mounted assets, readiness, upgrade and deal";
+  let* () = if (selected("bridge", label) || selected("resync", label)) {
+    using(Server.start(~mount=PokerMount.prefix, None), Server.stop, server => {
+      let test = transport => selected(transport, label) ? mounted(browser, server, transport, label) : resolve();
+      let* () = test("bridge");
+      test("resync");
+    });
+  } else {resolve()};
   let scenario = (~override=true, ~transport, browser, server, name, run) =>
     selected(transport, name) ? scenario(~override, ~transport, browser, server, name, run) : resolve();
   let rollout = (server, label, default) => {
@@ -891,6 +934,7 @@ let run = browser => {
         test("same-hand events and duplicate batches", events);
       } else {resolve()};
       let* () = test("time bank, missed blind return and replay", bank);
+      let* () = test("idle heartbeat stops with Dream", idleHeartbeat);
       let* () = test("silent server with action in flight", silent);
       let* () = test("reconnect focus replaces empty-stack dialog", felted);
       let* () = test("frozen tab with action in flight", background);
