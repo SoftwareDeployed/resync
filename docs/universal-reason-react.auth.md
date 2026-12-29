@@ -39,6 +39,9 @@ let () =
 `AuthSession.with_sessions` can come before or after `with_routes`. Either way
 it covers the realtime endpoint and every route you add.
 
+This keeps sessions in the server's memory, which suits development. Read
+[Where sessions are kept](#where-sessions-are-kept) before you deploy.
+
 ## The routes
 
 `AuthSession.routes ~sign_in ()` answers JSON under `/auth`. Pass `~path` to move
