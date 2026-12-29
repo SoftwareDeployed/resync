@@ -198,8 +198,9 @@ CREATE TABLE dream_session (
 It does not check passwords, store accounts or talk to an identity provider.
 That is the `sign_in` function you pass in.
 
-Behind a proxy that ends TLS, Dream sees plain HTTP and does not mark the
-session cookie `Secure`. Have the proxy redirect HTTP to HTTPS.
+The session cookie is `HttpOnly` and `SameSite=Lax`. It is also `Secure` when
+Dream serves TLS itself, and behind a proxy that ends TLS when the proxy sends
+`X-Forwarded-Proto: https`. If yours does not, add that header at the proxy.
 
 ## Test a server in process
 

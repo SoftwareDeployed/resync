@@ -19,12 +19,66 @@ let decode = text =>
   | exception (Melange_json.Of_string_error(_)) => Auth.Anonymous
   };
 
-let middleware = (~store=Memory, ~lifetime=two_weeks, ()) =>
-  switch (store) {
-  | Memory => Dream.memory_sessions(~lifetime, ())
-  | Cookie => Dream.cookie_sessions(~lifetime)
-  | Sql => Dream.sql_sessions(~lifetime)
+/* Dream marks the session cookie Secure only when it serves TLS itself.
+   Behind a proxy that ends TLS it sees plain HTTP, and the proxy says what the
+   browser used in X-Forwarded-Proto. A client can send that header too, but
+   Secure only ever restricts where the cookie goes. */
+let behind_tls = request =>
+  !Dream.tls(request)
+  && (
+    switch (Dream.header(request, "X-Forwarded-Proto")) {
+    | None => false
+    | Some(value) =>
+      switch (String.split_on_char(',', value)) {
+      | [first, ..._] => String.lowercase_ascii(String.trim(first)) == "https"
+      | [] => false
+      }
+    }
+  );
+
+let secure = cookie => {
+  let attributes = List.map(String.trim, String.split_on_char(';', cookie));
+  List.exists(attribute => String.lowercase_ascii(attribute) == "secure", attributes)
+    ? cookie : cookie ++ "; Secure";
+};
+
+/* Only the session cookie is touched, whatever name prefix Dream gave it. */
+let is_session = cookie =>
+  switch (String.index_opt(cookie, '=')) {
+  | None => false
+  | Some(at) => String.ends_with(~suffix="dream.session", String.sub(cookie, 0, at))
   };
+
+let secure_session_cookie = (inner, request) =>
+  if (behind_tls(request)) {
+    Lwt.map(
+      response => {
+        let cookies = Dream.headers(response, "Set-Cookie");
+        if (List.exists(is_session, cookies)) {
+          Dream.drop_header(response, "Set-Cookie");
+          List.iter(
+            cookie =>
+              Dream.add_header(response, "Set-Cookie", is_session(cookie) ? secure(cookie) : cookie),
+            cookies,
+          );
+        };
+        response;
+      },
+      inner(request),
+    );
+  } else {
+    inner(request);
+  };
+
+let middleware = (~store=Memory, ~lifetime=two_weeks, ()) => {
+  let sessions =
+    switch (store) {
+    | Memory => Dream.memory_sessions(~lifetime, ())
+    | Cookie => Dream.cookie_sessions(~lifetime)
+    | Sql => Dream.sql_sessions(~lifetime)
+    };
+  inner => secure_session_cookie(sessions(inner));
+};
 
 let state = request =>
   switch (Dream.session_field(request, field)) {

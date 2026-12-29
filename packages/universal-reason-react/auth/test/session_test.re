@@ -87,6 +87,15 @@ let pages = [
     "/admin",
     AuthSession.require_role(~role="admin", (user, _) => Dream.respond(user.Auth.id)),
   ),
+  Dream.get("/theme", request =>
+    Lwt.map(
+      response => {
+        Dream.set_cookie(~encrypt=false, response, request, "theme", "dark");
+        response;
+      },
+      Dream.respond("ok"),
+    )
+  ),
   Dream.get("/whoami", request =>
     Dream.respond(
       switch (AuthSession.user(request)) {
@@ -199,6 +208,77 @@ let cross_site_posts = () => {
     send(~origin=Some("http://evil.test"), tab, app, `POST, "/auth/sign-out"),
   );
   Alcotest.(check(string))("is ignored", "ada", body(send(tab, app, `GET, "/whoami")));
+};
+
+/* The Set-Cookie header of the session, as the server wrote it. */
+let session_cookie = response =>
+  List.find_opt(
+    cookie => String.length(cookie) >= 14 && String.sub(cookie, 0, 14) == "dream.session=",
+    Dream.headers(response, "Set-Cookie"),
+  );
+
+let is_secure = cookie =>
+  List.exists(
+    attribute => String.lowercase_ascii(String.trim(attribute)) == "secure",
+    String.split_on_char(';', cookie),
+  );
+
+let secure_behind_a_proxy = () => {
+  let app = server();
+  let visit = headers => session_cookie(send(~headers, browser(), app, `GET, "/auth/session"));
+  let secure = headers => Option.map(is_secure, visit(headers));
+  Alcotest.(check(option(bool)))("plain HTTP: not Secure", Some(false), secure([]));
+  Alcotest.(check(option(bool)))(
+    "an https page behind a proxy: Secure",
+    Some(true),
+    secure([("X-Forwarded-Proto", "https")]),
+  );
+  Alcotest.(check(option(bool)))(
+    "the first hop is the browser's",
+    Some(true),
+    secure([("X-Forwarded-Proto", "HTTPS, http")]),
+  );
+  Alcotest.(check(option(bool)))(
+    "an http page behind a proxy: not Secure",
+    Some(false),
+    secure([("X-Forwarded-Proto", "http")]),
+  );
+  /* A cookie of the application is its own business. */
+  let themed = send(~headers=[("X-Forwarded-Proto", "https")], browser(), app, `GET, "/theme");
+  let theme =
+    List.find_opt(
+      cookie => String.length(cookie) >= 6 && String.sub(cookie, 0, 6) == "theme=",
+      Dream.headers(themed, "Set-Cookie"),
+    );
+  Alcotest.(check(option(bool)))("other cookies are left alone", Some(false), Option.map(is_secure, theme));
+  Alcotest.(check(option(bool)))(
+    "next to a Secure session cookie",
+    Some(true),
+    Option.map(is_secure, session_cookie(themed)),
+  );
+  /* The cookie written at sign-in is the one the browser keeps. */
+  let response =
+    send(
+      ~headers=[("X-Forwarded-Proto", "https")],
+      ~origin=Some("https://app.test"),
+      ~body="ada",
+      browser(),
+      app,
+      `POST,
+      "/auth/sign-in",
+    );
+  check_status("sign-in through the proxy", 200, response);
+  Alcotest.(check(option(bool)))("its cookie is Secure", Some(true), Option.map(is_secure, session_cookie(response)));
+  Alcotest.(check(int))(
+    "and is written once",
+    1,
+    List.length(
+      List.filter(
+        cookie => String.length(cookie) >= 14 && String.sub(cookie, 0, 14) == "dream.session=",
+        Dream.headers(response, "Set-Cookie"),
+      ),
+    ),
+  );
 };
 
 /* What a browser and a proxy can send with a POST, and whether it is let in. */
@@ -427,6 +507,7 @@ let () =
           Alcotest.test_case("separate browsers", `Quick, sessions_are_separate),
           Alcotest.test_case("cross-site posts", `Quick, cross_site_posts),
           Alcotest.test_case("same origin", `Quick, same_origin),
+          Alcotest.test_case("secure behind a proxy", `Quick, secure_behind_a_proxy),
           Alcotest.test_case("guards", `Quick, guards),
           Alcotest.test_case("cookie store and custom path", `Quick, other_stores_and_paths),
           Alcotest.test_case("middleware alone", `Quick, middleware_alone),

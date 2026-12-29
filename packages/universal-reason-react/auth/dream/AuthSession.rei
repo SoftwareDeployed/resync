@@ -11,7 +11,10 @@ type store =
 
 /** Middleware that loads the session of each request. [store] defaults to
     [Memory]. [lifetime] is in seconds and defaults to two weeks. Every other
-    function here needs this middleware around the handler that calls it. */
+    function here needs this middleware around the handler that calls it.
+
+    The session cookie is marked [Secure] when Dream serves TLS itself, and
+    also when a proxy that ends TLS says so with [X-Forwarded-Proto: https]. */
 let middleware: (~store: store=?, ~lifetime: float=?, unit) => Dream.middleware;
 
 /** Who is signed in on this request, as an [Auth.auth_state]. Use it to seed
