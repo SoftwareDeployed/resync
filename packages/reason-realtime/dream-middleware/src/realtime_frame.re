@@ -124,6 +124,45 @@ let parse = message =>
     | Yojson.Json_error(_) => Malformed
     };
 
+/* The only object a managed socket reads as a heartbeat. */
+let ping_object = `Assoc([("type", `String("ping"))]);
+
+/* Bytes outside whitespace and comment marks, counted until they exceed
+   [limit]. For a message that Yojson reads as the ping object this is the
+   exact length of its tokens: no string in it holds a slash, so every
+   comment found here is one Yojson skips too. For any other message the
+   count is only a filter and can differ from Yojson's. */
+let significant = (~limit, message) => {
+  let length = String.length(message);
+  let rec line = at =>
+    at >= length ? length : message.[at] == '\n' ? at + 1 : line(at + 1);
+  let rec block = at =>
+    at + 1 >= length
+      ? length : message.[at] == '*' && message.[at + 1] == '/' ? at + 2 : block(at + 1);
+  let rec count = (at, seen) =>
+    if (at >= length || seen > limit) {seen} else {
+      switch (message.[at]) {
+      | ' ' | '\t' | '\n' | '\r' => count(at + 1, seen)
+      | '/' when at + 1 < length && message.[at + 1] == '/' => count(line(at + 2), seen)
+      | '/' when at + 1 < length && message.[at + 1] == '*' => count(block(at + 2), seen)
+      | _ => count(at + 1, seen + 1)
+      };
+    };
+  count(0, 0);
+};
+
+/* Whether parse_managed reads this message as a heartbeat. The connection
+   asks before it queues an input, so the two must agree on every message and
+   this must never raise. The tokens of the ping object take at most 55 bytes
+   in any spelling, so a message with more is rejected without parsing it. */
+let is_ping = message =>
+  message == "ping" || significant(~limit=64, message) <= 64 && (
+    switch (Json.from_string(message)) {
+    | json => json == ping_object
+    | exception _ => false
+    }
+  );
+
 /* Only opted-in sockets use strict ping and addressed media handling.
    Never route a media frame naming a private target to an ordinary head. */
 let parse_managed = (~private_channel, message) =>
@@ -131,7 +170,7 @@ let parse_managed = (~private_channel, message) =>
     try {
       let json = Json.from_string(message);
       switch (decode(json)) {
-      | Ping when json != `Assoc([("type", `String("ping"))]) => Ignore
+      | Ping when json != ping_object => Ignore
       | Media(_) as frame =>
         switch (text("channel", json)) {
         | Some(channel) when private_channel(channel) => Ignore
