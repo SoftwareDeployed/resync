@@ -55,9 +55,15 @@ A state is the JSON of `Auth.auth_state_to_json`: `["Anonymous"]` or
 
 Both POST routes answer 400 to a request from another site. They take the
 browser's word where it sends `Sec-Fetch-Site`, and otherwise compare the
-`Origin` or `Referer` header with `Host`. That works behind a proxy that ends
-TLS, as long as the proxy passes `Host` through. A client that is not a
-browser, such as `curl`, has to send an `Origin` header.
+`Origin` or `Referer` header with `Host`. A port left out counts as the
+default one. That works behind a proxy that ends TLS, as long as the proxy
+passes `Host` through. Once the proxy says the browser used https, with
+`X-Forwarded-Proto: https`, a request from an http page of the same host is
+refused as well. A client that is not a browser, such as `curl`, has to send
+an `Origin` header.
+
+Every answer carries `Cache-Control: no-store`, so no cache between the server
+and the browser keeps who is signed in.
 
 ## Know who is asking
 
@@ -83,7 +89,7 @@ suits JSON endpoints.
 
 To sign somebody in from your own handler, for example after an OAuth
 callback, call `AuthSession.sign_in request user`. `AuthSession.sign_out request` ends
-the session.
+the session. What that means depends on [where sessions are kept](#where-sessions-are-kept).
 
 Put `AuthSession.same_origin` on your own routes that change something for the
 signed-in user. It answers 400 to a POST, PUT, PATCH or DELETE that another
@@ -157,6 +163,10 @@ leaves the holder as it was. Any other failure is `Error` too: `"HTTP 400"`
 for a status, or the browser's words for a network failure.
 `AuthClient.refresh(auth)` asks the server again who is signed in.
 
+Calls on one holder run one after another, in the order you make them. A
+refresh that is still out when the user signs out cannot put the old user back
+when its answer arrives late.
+
 Read the holder with `Auth.user`, `Auth.is_authenticated` and `Auth.has_role`.
 In a component, call `Tilia.React.useTilia()` first, as elsewhere in Resync.
 The component then renders again when somebody signs in or out:
@@ -179,9 +189,9 @@ answers with an error.
 
 | Store | Kept in | Notes |
 | --- | --- | --- |
-| `AuthSession.Memory` (default) | the server process | lost on restart; one server only |
-| `AuthSession.Cookie` | the browser, encrypted | give `~secret`; works across servers |
-| `AuthSession.Sql` | the `dream_session` table | needs the database pool from `Server_builder.make ~db_url_var` |
+| `AuthSession.Memory` (default) | the server process | lost on restart; one server only; for development and small servers |
+| `AuthSession.Cookie` | the browser, encrypted | give `~secret`; works across servers; cannot take a cookie back |
+| `AuthSession.Sql` | the `dream_session` table | needs the database pool from `Server_builder.make ~db_url_var`; delete expired rows yourself |
 
 ```ocaml
 AuthSession.with_sessions ~store:AuthSession.Cookie ~secret ~lifetime:(60. *. 60. *. 24.) builder
@@ -194,23 +204,50 @@ invisible under another.
 
 `~lifetime` is in seconds and defaults to two weeks. Without `~secret` Dream
 picks a random key when the server starts, so cookie sessions end at a
-restart. `AuthSession.Sql` uses Dream's table:
+restart.
+
+The stores are Dream's, and each has a limit to plan for:
+
+- **Memory keeps an entry for every visitor**, signed in or not, and drops an
+  expired one only when its cookie comes back. A visitor who never returns
+  leaves an entry until the restart. Use it for development and for a small
+  server, not for a site that anyone can send requests to.
+- **Cookie keeps nothing on the server, so it cannot take a cookie back.**
+  Signing out replaces the cookie in the browser, but a copy of the old one
+  still signs in until it expires. Keep `~lifetime` short with this store, or
+  use `Memory` or `Sql` where signing out has to hold for every copy.
+- **Sql removes a session at sign-out, and an expired one when its cookie
+  comes back.** Rows of visitors who never return stay, so delete them now
+  and then:
+
+  ```sql
+  DELETE FROM dream_session WHERE expires_at < extract(epoch from now());
+  ```
+
+`AuthSession.Sql` uses Dream's table:
 
 ```sql
 CREATE TABLE dream_session (
   id TEXT PRIMARY KEY,
   label TEXT NOT NULL,
-  expires_at REAL NOT NULL,
+  expires_at DOUBLE PRECISION NOT NULL,
   payload TEXT NOT NULL
 );
 ```
+
+Dream's documentation shows `REAL` for `expires_at`. In PostgreSQL that is a
+4-byte number, which keeps today's dates in steps of 128 seconds, so a session
+would end up to a minute early or late.
 
 ## What it does for you
 
 - Signing in replaces the session, so a session id handed out before sign-in
   is useless afterwards.
+- Signing out removes the session from the memory and SQL stores. The cookie
+  store [cannot](#where-sessions-are-kept).
 - The sign-in and sign-out routes only accept requests from your own site,
   and `AuthSession.same_origin` does the same for your routes.
+- No cache keeps the answers of the three routes.
 - A failed sign-in leaves the current session alone.
 - A session whose stored state cannot be read counts as anonymous.
 
@@ -245,8 +282,8 @@ over HTTP. Run them all with `dune test packages/universal-reason-react/auth`;
 the Node tests need the packages from `pnpm install`.
 
 The SQL store has a test of its own that no alias runs, because it needs a
-database. It creates `dream_session` if it is missing and removes the rows it
-made:
+database. It creates `dream_session` if it is missing, checks the type of its
+expiry column and removes the rows it made:
 
 ```sh
 AUTH_TEST_DB_URL=postgresql://user:password@localhost:5432/db \

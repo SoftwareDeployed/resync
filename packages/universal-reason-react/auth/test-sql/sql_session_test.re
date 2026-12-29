@@ -12,7 +12,7 @@ let host = "app.test";
 let create_table =
   Caqti_request.Infix.(Caqti_type.unit ->. Caqti_type.unit)(
     "CREATE TABLE IF NOT EXISTS dream_session (id TEXT PRIMARY KEY, label TEXT NOT NULL, "
-    ++ "expires_at REAL NOT NULL, payload TEXT NOT NULL)",
+    ++ "expires_at DOUBLE PRECISION NOT NULL, payload TEXT NOT NULL)",
   );
 
 let delete_session =
@@ -25,6 +25,14 @@ let rows_of_session =
   Caqti_request.Infix.(Caqti_type.string ->! Caqti_type.(t2(int, int)))(
     "SELECT count(*)::int, count(*) FILTER (WHERE payload LIKE '%Authenticated%')::int "
     ++ "FROM dream_session WHERE id = ?",
+  );
+
+/* PostgreSQL's REAL has 24 bits: at today's dates it keeps time in steps of
+   128 seconds, so a session would end up to a minute early or late. */
+let expiry_type =
+  Caqti_request.Infix.(Caqti_type.unit ->! Caqti_type.string)(
+    "SELECT data_type FROM information_schema.columns "
+    ++ "WHERE table_name = 'dream_session' AND column_name = 'expires_at'",
   );
 
 let checks = ref(0);
@@ -107,6 +115,12 @@ let () = {
   | _ => failwith("AUTH_TEST_DB_URL must name a database on localhost")
   };
   database(url, (module Db: Caqti_lwt.CONNECTION) => Db.exec(create_table, ()));
+
+  check(
+    "the expiry column keeps seconds",
+    "double precision",
+    database(url, (module Db: Caqti_lwt.CONNECTION) => Db.find(expiry_type, ())),
+  );
 
   let first = server(url);
   let tab = {cookie: None};
