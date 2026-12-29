@@ -163,19 +163,20 @@ let waitFor = (~timeout, ~operation, ~satisfied, lifecycle: t) =>
         | Error(error) => reject(. error)
         };
       };
-    let check = status =>
+    /* An earlier listener may have started more work during this notification. */
+    let check = () =>
       switch (lifecycle.boot.contents) {
       | Some(Error(error)) => finish(Error(error))
-      | _ => if (satisfied(status)) {finish(Ok(()))};
+      | _ => if (satisfied(currentStatus(lifecycle))) {finish(Ok(()))};
       };
-    listener := Some(StoreEvents.Callback.listen(~registry=lifecycle.statusListenersRef, check));
+    listener := Some(StoreEvents.Callback.listen(~registry=lifecycle.statusListenersRef, _ => check()));
     timer := Some(setTimeout(() =>
       finish(Error(Failure(
         "StoreRuntimeLifecycle." ++ operation ++ " timed out after " ++ string_of_int(timeout) ++ "ms",
       ))),
       timeout,
     ));
-    check(currentStatus(lifecycle));
+    check();
   });
 
 let whenReady = (~timeout: int=10000, lifecycle: t): Js.Promise.t(unit) =>
