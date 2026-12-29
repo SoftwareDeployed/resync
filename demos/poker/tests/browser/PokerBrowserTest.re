@@ -378,8 +378,6 @@ let recover = ({page, frames, server, _}, ~focused=false, ()) => {
 };
 
 let idleHeartbeat = ({page, frames, server, _}) => {
-  /* Several failures end on the same disconnected screen. Require the
-     client's own heartbeat verdict, not just a disconnect in the window. */
   let pingTimeout = ref(false);
   P.onConsole(page, "console", message =>
     if (BrowserTestUtils.includes(P.text(message), "Ping timeout")) {pingTimeout := true}
@@ -856,10 +854,12 @@ let verifyAdmission = () => {
 let run = browser => {
   verifyAdmission();
   verifyWatchdog();
+  let filter = Js.Dict.get(TestServer.env, "POKER_BROWSER_FILTER");
+  let matches = ref(0);
   let selected = name =>
-    switch (Js.Dict.get(TestServer.env, "POKER_BROWSER_FILTER")) {
-    | Some(filter) => BrowserTestUtils.includes(name, filter)
-    | None => true
+    switch (filter) {
+    | Some(value) when !BrowserTestUtils.includes(name, value) => false
+    | _ => incr(matches); true
     };
   let label = "mounted assets, readiness, upgrade and deal";
   let* () = if (selected(label)) {
@@ -892,7 +892,7 @@ let run = browser => {
       test("ten-minute player idle with transport heartbeat", expiry(~slow=true));
     } else {resolve()};
   });
-  switch (Server.database()) {
+  let* () = switch (Server.database()) {
   | None => resolve()
   | Some(_) as db => using(Server.start(db), Server.stop, server => {
       let test = test(server);
@@ -911,6 +911,8 @@ let run = browser => {
       test("committed call without ack", ackLoss);
     })
   };
+  check(matches^ > 0, "POKER_BROWSER_FILTER matched no poker scenarios");
+  resolve();
 };
 
 using(P.launch(P.chromium, P.makeLaunchOptions(~headless=true, ())), P.close, run)

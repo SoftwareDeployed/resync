@@ -70,8 +70,11 @@ let heartbeat_restore store =
     member "host" (member "room" (R.state restored)) = `Bool true);
   R.close replacement
 
+let request_replay socket n seq view =
+  R.play socket n seq view {|{"version":1,"type":"replay","number":1,"requestId":7}|}
+
 let replay socket n seq view =
-  let* () = R.play socket n seq view {|{"version":1,"type":"replay","number":1,"requestId":7}|} in
+  let* () = request_replay socket n seq view in
   let* () = R.ack socket n None in
   let+ reply = R.custom socket n "replay" in
   check "replay id" (member "requestId" reply = `Int 7);
@@ -84,7 +87,10 @@ let private_game store ~reopen =
   let* () = R.close host in
   check "empty lobby evicted" (not (Hashtbl.mem PokerRoom.tables code));
   let* host, lobby, hands = restore store 111 h 0 in
-  check "empty lobby" (hands = [] && R.code lobby = code);
+  let room view = member "room" (R.state view) in
+  let role view = member "host" (room view) |> to_bool in
+  let empty view = R.code view = code && member "handNumber" (R.game view) = `Int 0 in
+  check "empty lobby" (hands = [] && empty lobby && role lobby);
   let* guest = connect store in
   let* joined = admit guest 112 (R.join lobby) 0 in
   let g = R.credential joined in
@@ -92,12 +98,10 @@ let private_game store ~reopen =
   let* _ = R.snapshot host 111 0 in
   let* () = R.close guest in
   let* waiting = R.snapshot host 111 0 in
-  let room view = member "room" (R.state view) in
-  let role view = member "host" (room view) |> to_bool in
   check "cannot deal to a refreshing guest" (member "canDeal" (room waiting) = `Bool false);
   let* guest, back, hands = restore store 113 g 0 in
   let* seated = R.snapshot host 111 0 in
-  check "guest recovered" (hands = [] && R.code back = code && not (role back) &&
+  check "guest recovered" (hands = [] && empty back && not (role back) &&
     role seated && member "canDeal" (room seated) = `Bool true);
   let* () = R.play host 111 1 seated C.deal in
   let* a = R.confirmed host 111 1 in
@@ -179,6 +183,10 @@ let private_game store ~reopen =
     check "leave revokes access" (gone = None && revoked = None);
     let* () = R.attach guest 120 (R.restore g) in
     let* () = R.ended guest 120 "revoked" in
+    let* () = request_replay guest 120 1 peer in
+    let* () = R.ended guest 120 "resync" in
+    (* The next frame must be public status, never an archive or replay. *)
+    let* () = R.status guest in
     let* () = R.close host in
     R.close guest
   end
