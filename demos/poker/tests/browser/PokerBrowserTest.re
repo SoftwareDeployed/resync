@@ -321,6 +321,7 @@ let mounted = (browser, server, transport, label) =>
       let* _ = wait(page, call);
       let resync = transport == "resync";
       check(!edge.outside, "request escaped the poker mount");
+      check(edge.refused == [], "non-GET request through the poker mount");
       check(List.mem("/app.js", edge.paths) && List.mem("/style.css", edge.paths), "missing mounted assets");
       /* The bridge upgrades directly; only the store probes readiness. */
       check(List.mem("/readyz", edge.paths) == resync, "unexpected mounted readiness traffic");
@@ -384,6 +385,12 @@ let recover = ({page, frames, server, transport, _}, ~focused=false, ()) => {
 };
 
 let idleHeartbeat = ({page, frames, server, transport, _}) => {
+  /* Several failures end on the same disconnected screen. Require the
+     client's own heartbeat verdict, not just a disconnect in the window. */
+  let pingTimeout = ref(false);
+  P.onConsole(page, "console", message =>
+    if (BrowserTestUtils.includes(P.text(message), "Ping timeout")) {pingTimeout := true}
+  );
   let* () = until(() => resolve(frames.pongs > 0), 300, "missing initial pong");
   let pongs = frames.pongs;
   let lastPong = frames.lastPong;
@@ -394,6 +401,7 @@ let idleHeartbeat = ({page, frames, server, transport, _}) => {
   let elapsed = Js.Date.now() -. lastPong;
   check(frames.pongs == pongs && frames.sockets == 1 && frames.actions == 0 &&
     elapsed >= 14900. && elapsed < 26000., "expected idle heartbeat timeout without commands");
+  check(pingTimeout^, "disconnected without the client's ping timeout");
   let* () = assertLost(page, ());
   Server.resume(server);
   let* () = P.click(page, reconnect);
