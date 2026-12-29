@@ -173,6 +173,11 @@ answers with an error.
 AuthSession.with_sessions ~store:AuthSession.Cookie ~secret ~lifetime:(60. *. 60. *. 24.) builder
 ```
 
+If you place `AuthSession.middleware ()` yourself and do not use
+`with_sessions`, make it once and use that one value everywhere. With the
+memory store each call keeps its own sessions, so a sign-in under one would be
+invisible under another.
+
 `~lifetime` is in seconds and defaults to two weeks. Without `~secret` Dream
 picks a random key when the server starts, so cookie sessions end at a
 restart. `AuthSession.Sql` uses Dream's table:

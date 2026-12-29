@@ -12,6 +12,8 @@ type store =
 /** Middleware that loads the session of each request. [store] defaults to
     [Memory]. [lifetime] is in seconds and defaults to two weeks. Every other
     function here needs this middleware around the handler that calls it.
+    Make it once and use that value wherever it is needed: with [Memory], each
+    call keeps its own sessions.
 
     The session cookie is marked [Secure] when Dream serves TLS itself, and
     also when a proxy that ends TLS says so with [X-Forwarded-Proto: https]. */
