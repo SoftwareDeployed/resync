@@ -1,1 +1,1 @@
-(dirs js native dream test test-node)
+(dirs js native dream test test-node test-sql)

@@ -158,6 +158,20 @@ for a status, or the browser's words for a network failure.
 `AuthClient.refresh(auth)` asks the server again who is signed in.
 
 Read the holder with `Auth.user`, `Auth.is_authenticated` and `Auth.has_role`.
+In a component, call `Tilia.React.useTilia()` first, as elsewhere in Resync.
+The component then renders again when somebody signs in or out:
+
+```reason
+[@react.component]
+let make = (~auth) => {
+  Tilia.React.useTilia();
+  switch (Auth.user(auth)) {
+  | Some(user) => <span> {React.string(user.id)} </span>
+  | None => <a href="/sign-in"> {React.string("Sign in")} </a>
+  };
+};
+```
+
 Shared code can name `AuthClient` on the server as well; there it only
 answers with an error.
 
@@ -229,6 +243,15 @@ in Node: `AuthCodecTest.re` checks that it reads and writes the same JSON as
 the server, and `AuthClientTest.re` starts a real server and signs in and out
 over HTTP. Run them all with `dune test packages/universal-reason-react/auth`;
 the Node tests need the packages from `pnpm install`.
+
+The SQL store has a test of its own that no alias runs, because it needs a
+database. It creates `dream_session` if it is missing and removes the rows it
+made:
+
+```sh
+AUTH_TEST_DB_URL=postgresql://user:password@localhost:5432/db \
+  dune exec packages/universal-reason-react/auth/test-sql/sql_session_test.exe
+```
 
 ## Other Dream middleware
 
