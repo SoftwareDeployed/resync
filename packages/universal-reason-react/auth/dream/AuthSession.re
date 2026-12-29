@@ -42,12 +42,9 @@ let secure = cookie => {
     ? cookie : cookie ++ "; Secure";
 };
 
-/* Only the session cookie is touched, whatever name prefix Dream gave it. */
-let is_session = cookie =>
-  switch (String.index_opt(cookie, '=')) {
-  | None => false
-  | Some(at) => String.ends_with(~suffix="dream.session", String.sub(cookie, 0, at))
-  };
+/* Only the session cookie is touched. Dream gives it this name, without a
+   prefix, whenever it does not serve TLS itself. */
+let is_session = cookie => String.starts_with(~prefix="dream.session=", cookie);
 
 let secure_session_cookie = (inner, request) =>
   if (behind_tls(request)) {

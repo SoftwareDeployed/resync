@@ -91,6 +91,7 @@ let pages = [
     Lwt.map(
       response => {
         Dream.set_cookie(~encrypt=false, response, request, "theme", "dark");
+        Dream.set_cookie(~encrypt=false, response, request, "my.dream.session", "1");
         response;
       },
       Dream.respond("ok"),
@@ -251,6 +252,16 @@ let secure_behind_a_proxy = () => {
       Dream.headers(themed, "Set-Cookie"),
     );
   Alcotest.(check(option(bool)))("other cookies are left alone", Some(false), Option.map(is_secure, theme));
+  let lookalike =
+    List.find_opt(
+      cookie => String.starts_with(~prefix="my.dream.session=", cookie),
+      Dream.headers(themed, "Set-Cookie"),
+    );
+  Alcotest.(check(option(bool)))(
+    "also one with a similar name",
+    Some(false),
+    Option.map(is_secure, lookalike),
+  );
   Alcotest.(check(option(bool)))(
     "next to a Secure session cookie",
     Some(true),
