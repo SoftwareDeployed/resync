@@ -1275,15 +1275,18 @@ module Synced = {
       refreshOptimisticState();
     };
 
+    let encodeAction = action =>
+      try(Ok(Schema.action_to_json(action))) {
+      | error => Error(Printexc.to_string(error))
+      };
+
     let sendToTransport = (record: StoreCache.action_record(action)) =>
       switch (Controller.getConnectionHandle()) {
       /* A malformed persisted key cannot be repaired by reconnecting. */
       | _ when !UUID.isValidKey(record.id) => Error("actionId must be a valid UUID")
       | None => Ok(false)
       | Some((handle, subscription)) =>
-        switch (try(Ok(Schema.action_to_json(record.action))) {
-                | error => Error(Printexc.to_string(error))
-                }) {
+        switch (encodeAction(record.action)) {
         | Error(message) => Error(message)
         | Ok(payload) =>
           /* A socket can close between readyState and send. Keep the
@@ -1411,10 +1414,9 @@ module Synced = {
             ~action,
             ~validate=Schema.validate,
           );
-        switch (validationResult) {
-        | Deny(reason) => Error(reason)
-        | Allow when privateOnline => sendCommand(actionId, action)
-        | Allow =>
+        /* Offline dispatch may never reach the transport, so check the codec
+           before publishing an optimistic action. */
+        let enqueue = () => {
           let nextState = Schema.reduce(~state=currentState, ~action);
           let ledgerRecord =
             StoreActionLedger.make(
@@ -1441,6 +1443,15 @@ module Synced = {
                  Js.Promise.resolve();
                });
           Ok(actionId);
+        };
+        switch (validationResult) {
+        | Deny(reason) => Error(reason)
+        | Allow when privateOnline => sendCommand(actionId, action)
+        | Allow =>
+          switch (encodeAction(action)) {
+          | Error(reason) => Error(reason)
+          | Ok(_) => enqueue()
+          }
         };
       | None => Error("Store is not mounted")
       };

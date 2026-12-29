@@ -1369,6 +1369,43 @@ let testSettlementDisposal = () => {
   );
 };
 
+let testOfflineActionCodec = () => {
+  module P = StoreOffline.Synced.Make({
+    include ProbeSchema;
+    let cache = `None;
+    let reduce = (~state as _, ~action) => action;
+    let action_to_json = action =>
+      action == "invalid" ? failwith("cannot encode") : ProbeSchema.action_to_json(action);
+  });
+  let state = ref("initial");
+  P.sourceRef := Some({
+    get: () => state^, set: next => state := next, update: _ => (), revision: () => 0,
+  });
+  let rejected = ref(false);
+  let _ = P.dispatchForMutation("invalid") |> catch(error => {
+    rejected := switch (Js.Exn.anyToExnInternal(error)) {
+    | Failure(message) => message == Printexc.to_string(Failure("cannot encode"))
+    | _ => false
+    };
+    resolve();
+  });
+  /* Check on the next microtask rather than waiting on a potentially stuck mutation. */
+  resolve() |> then_(() => {
+    let pending = P.status().pendingActions;
+    let unchanged = state^ == "initial" && pending == 0 && Hashtbl.length(P.pendingActions) == 0
+      && Hashtbl.length(P.mutationWaiters) == 0;
+    let details = "state=" ++ state^ ++ ", pending=" ++ string_of_int(pending);
+    P.dispatch("valid");
+    let queued = state^ == "valid" && P.status().pendingActions == 1;
+    P.dispose();
+    BrowserTestUtils.assertTrue(
+      ~label="Offline dispatch rejects codec errors before optimistic updates and queues valid actions",
+      rejected^ && unchanged && queued,
+      ~details,
+    );
+  });
+};
+
 let testLateLedgerWrite = () => {
   module P = StoreOffline.Synced.Make({
     include ProbeSchema;
@@ -1625,6 +1662,7 @@ let run = () => {
   |> then_(_ => testWhenIdleWaitsForPendingActionSettlement())
   |> then_(_ => testPersistenceOpsRunInOrder())
   |> then_(_ => testPersistenceFailure())
+  |> then_(_ => testOfflineActionCodec())
   |> then_(_ => testLateLedgerWrite())
   |> then_(_ => testAckSettlement())
   |> then_(_ => testActionIds())
