@@ -16,6 +16,12 @@ external spawn: (string, array(string), {. "env": Js.Dict.t(string)}) => child =
 [@mel.scope "process"] external env: Js.Dict.t(string) = "env";
 [@mel.scope "process"] external pid: int = "pid";
 
+type listener;
+[@mel.module "node:net"] external createServer: unit => listener = "createServer";
+[@mel.send] external listen: (listener, int, string, unit => unit) => unit = "listen";
+[@mel.send] external on: (listener, string, 'event => unit) => unit = "on";
+[@mel.send] external close: (listener, unit => unit) => unit = "close";
+
 type response;
 type headers;
 [@mel.get] external status: response => int = "status";
@@ -35,18 +41,35 @@ external post:
   P.t(response) =
   "fetch";
 
-/* Below the range the system hands out for outgoing connections. */
-let port = 20000 + pid mod 10000;
-let site = "http://127.0.0.1:" ++ string_of_int(port);
-let path = site ++ "/auth";
+/* A port for the test server: below the range the system hands out for
+   outgoing connections, and one that nothing listens on. Another service on
+   the machine may hold any of them, so each candidate is tried first. */
+let rec free_port = (candidate, attempts) =>
+  P.make((~resolve, ~reject as _) => {
+    let probe = createServer();
+    on(probe, "error", _ => resolve(. None));
+    listen(probe, candidate, "127.0.0.1", () => close(probe, () => resolve(. Some(candidate))));
+  })
+  |> P.then_(found =>
+       switch (found) {
+       | Some(port) => P.resolve(port)
+       | None when attempts > 0 =>
+         free_port(20000 + (candidate - 20000 + 1) mod 10000, attempts - 1)
+       | None => P.reject(Failure("no free port for the test server"))
+       }
+     );
+
+/* Set by [before]; the tests read them when they run. */
+let site = ref("");
+let path = () => site^ ++ "/auth";
 /* What a browser adds to a request from a page of this site. */
-let own = [("Origin", site)];
+let own = () => [("Origin", site^)];
 
 let ada: Auth.user = {id: "ada", role: "admin"};
 let server = ref(None);
 
 let rec ready = attempts =>
-  fetch(site ++ "/readyz")
+  fetch(site^ ++ "/readyz")
   |> P.then_(response => P.resolve(status(response) == 200))
   |> P.catch(_ => P.resolve(false))
   |> P.then_(up =>
@@ -62,6 +85,8 @@ let rec ready = attempts =>
 
 let () = {
   before(() => {
+    let* port = free_port(20000 + pid mod 10000, 50);
+    site := "http://127.0.0.1:" ++ string_of_int(port);
     let settings = Js.Dict.fromArray(Js.Dict.entries(env));
     Js.Dict.set(settings, "SERVER_PORT", string_of_int(port));
     Js.Dict.set(settings, "SERVER_INTERFACE", "127.0.0.1");
@@ -72,7 +97,7 @@ let () = {
 
   test("a new visitor is anonymous", () => {
     let auth = Auth.make();
-    let* answer = AuthClient.refresh(~path, auth);
+    let* answer = AuthClient.refresh(~path=path(), auth);
     equal(answer, Ok(Auth.Anonymous));
     equal(Auth.state(auth), Auth.Anonymous);
     P.resolve();
@@ -80,7 +105,7 @@ let () = {
 
   test("signing in answers with the user and updates the holder", () => {
     let auth = Auth.make();
-    let* answer = AuthClient.sign_in(~path, ~headers=own, ~body="ada", auth);
+    let* answer = AuthClient.sign_in(~path=path(), ~headers=own(), ~body="ada", auth);
     equal(answer, Ok(Auth.Authenticated(ada)));
     equal(Auth.user(auth), Some(ada));
     equal(Auth.has_role(auth, "admin"), true);
@@ -89,7 +114,7 @@ let () = {
 
   test("a refused sign-in gives the server's message and changes nothing", () => {
     let auth = Auth.make(~initial=Auth.Authenticated(ada), ());
-    let* answer = AuthClient.sign_in(~path, ~headers=own, ~body="mallory", auth);
+    let* answer = AuthClient.sign_in(~path=path(), ~headers=own(), ~body="mallory", auth);
     equal(answer, Error("unknown user"));
     equal(Auth.user(auth), Some(ada));
     P.resolve();
@@ -97,10 +122,10 @@ let () = {
 
   test("a request that does not come from the site is an error, not a rejection", () => {
     let auth = Auth.make();
-    let* missing = AuthClient.sign_in(~path, ~body="ada", auth);
+    let* missing = AuthClient.sign_in(~path=path(), ~body="ada", auth);
     equal(missing, Error("HTTP 400"));
     let* foreign =
-      AuthClient.sign_in(~path, ~headers=[("Origin", "http://evil.test")], ~body="ada", auth);
+      AuthClient.sign_in(~path=path(), ~headers=[("Origin", "http://evil.test")], ~body="ada", auth);
     equal(foreign, Error("HTTP 400"));
     equal(Auth.state(auth), Auth.Anonymous);
     P.resolve();
@@ -110,20 +135,20 @@ let () = {
     /* Sign in with a plain request to get the cookie a browser would keep. */
     let* response =
       post(
-        path ++ "/sign-in",
-        {"method": "POST", "headers": Js.Dict.fromList(own), "body": "ada"},
+        path() ++ "/sign-in",
+        {"method": "POST", "headers": Js.Dict.fromList(own()), "body": "ada"},
       );
     equal(status(response), 200);
     let cookie =
       Js.String.split(~sep=";", getSetCookie(headers(response))[0])[0];
     let auth = Auth.make();
-    let* answer = AuthClient.refresh(~path, ~headers=[("Cookie", cookie)], auth);
+    let* answer = AuthClient.refresh(~path=path(), ~headers=[("Cookie", cookie)], auth);
     equal(answer, Ok(Auth.Authenticated(ada)));
     let* answer =
-      AuthClient.sign_out(~path, ~headers=[("Cookie", cookie), ...own], auth);
+      AuthClient.sign_out(~path=path(), ~headers=[("Cookie", cookie), ...own()], auth);
     equal(answer, Ok(Auth.Anonymous));
     equal(Auth.state(auth), Auth.Anonymous);
-    let* answer = AuthClient.refresh(~path, ~headers=[("Cookie", cookie)], auth);
+    let* answer = AuthClient.refresh(~path=path(), ~headers=[("Cookie", cookie)], auth);
     equal(answer, Ok(Auth.Anonymous));
     P.resolve();
   });
