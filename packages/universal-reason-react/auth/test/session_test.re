@@ -27,9 +27,19 @@ let remember = (browser, header) => {
   };
 };
 
-/* [origin] is the Origin header to send, or [None] to leave it out. */
+/* [origin] is the Origin header to send, or [None] to leave it out. [host]
+   is the Host header. */
 let send =
-    (~origin=Some("http://" ++ host), ~headers=[], ~body="", browser, app, method_, target) => {
+    (
+      ~origin=Some("http://" ++ host),
+      ~host=host,
+      ~headers=[],
+      ~body="",
+      browser,
+      app,
+      method_,
+      target,
+    ) => {
   let cookie =
     switch (browser.cookies) {
     | [] => []
@@ -133,12 +143,15 @@ let check_state = (label, expected, response) =>
   Alcotest.check(auth_state, label, expected, Auth.auth_state_of_json(json(response)));
 let check_status = (label, expected, response) =>
   Alcotest.(check(int))(label, expected, status(response));
+let check_not_stored = (label, response) =>
+  Alcotest.(check(option(string)))(label, Some("no-store"), Dream.header(response, "Cache-Control"));
 
 let anonymous_by_default = () => {
   let app = server() and tab = browser();
   let response = send(tab, app, `GET, "/auth/session");
   check_status("session route answers", 200, response);
   check_state("nobody is signed in", Auth.Anonymous, response);
+  check_not_stored("no cache keeps the answer", response);
   Alcotest.(check(option(string)))(
     "it is JSON",
     Some("application/json"),
@@ -154,6 +167,7 @@ let sign_in_and_out = () => {
   let response = send(~body="ada", tab, app, `POST, "/auth/sign-in");
   check_status("sign-in answers", 200, response);
   check_state("the answer is the new state", Auth.Authenticated(ada), response);
+  check_not_stored("no cache keeps the sign-in answer", response);
   same_json(
     "in the derived wire format",
     {|["Authenticated",{"id":"ada","role":"admin"}]|},
@@ -165,6 +179,7 @@ let sign_in_and_out = () => {
   let response = send(tab, app, `POST, "/auth/sign-out");
   check_status("sign-out answers", 200, response);
   check_state("the answer is anonymous", Auth.Anonymous, response);
+  check_not_stored("nor the sign-out answer", response);
   check_state("later requests are anonymous", Auth.Anonymous, send(tab, app, `GET, "/auth/session"));
   Alcotest.(check(string))("handlers see nobody again", "nobody", body(send(tab, app, `GET, "/whoami")));
 };
@@ -173,6 +188,7 @@ let rejected_sign_in = () => {
   let app = server() and tab = browser();
   let response = send(~body="mallory", tab, app, `POST, "/auth/sign-in");
   check_status("unknown users get 401", 401, response);
+  check_not_stored("no cache keeps a refusal", response);
   Alcotest.(check(option(string)))("with the reason", Some("unknown user"), text(json(response), "error"));
   check_state("and stay anonymous", Auth.Anonymous, send(tab, app, `GET, "/auth/session"));
   ignore(send(~body="bob", tab, app, `POST, "/auth/sign-in"));
@@ -295,8 +311,8 @@ let secure_behind_a_proxy = () => {
 /* What a browser and a proxy can send with a POST, and whether it is let in. */
 let same_origin = () => {
   let app = server();
-  let post = (~origin=None, headers) =>
-    status(send(~origin, ~headers, ~body="ada", browser(), app, `POST, "/auth/sign-in"));
+  let post = (~origin=None, ~host=?, headers) =>
+    status(send(~origin, ~host?, ~headers, ~body="ada", browser(), app, `POST, "/auth/sign-in"));
   let check = (label, expected, actual) => Alcotest.(check(int))(label, expected, actual);
   check("https page behind a proxy that ends TLS", 200, post(~origin=Some("https://app.test"), []));
   check("the browser says same-origin", 200, post([("Sec-Fetch-Site", "same-origin")]));
@@ -317,6 +333,37 @@ let same_origin = () => {
     post(~origin=Some("null"), [("Referer", "http://evil.test/")]),
   );
   check("another port is another origin", 400, post(~origin=Some("http://app.test:8081"), []));
+  check("a default port written out is the same origin", 200, post(~origin=Some("http://app.test:80"), []));
+  check(
+    "also in Host, as some proxies write it",
+    200,
+    post(~origin=Some("https://app.test"), ~host="app.test:443", []),
+  );
+  check(
+    "and for plain HTTP",
+    200,
+    post(~origin=Some("http://app.test"), ~host="app.test:80", []),
+  );
+  check(
+    "a port that is not the default stays another origin",
+    400,
+    post(~origin=Some("https://app.test:8443"), []),
+  );
+  check(
+    "in Host as well",
+    400,
+    post(~origin=Some("https://app.test"), ~host="app.test:8443", []),
+  );
+  check(
+    "an http page is another origin once the proxy says the browser used https",
+    400,
+    post(~origin=Some("http://app.test"), [("X-Forwarded-Proto", "https")]),
+  );
+  check(
+    "the https page still passes there",
+    200,
+    post(~origin=Some("https://app.test"), [("X-Forwarded-Proto", "https")]),
+  );
   check("host names compare without case", 200, post(~origin=Some("http://APP.test"), []));
   check("an Origin that is not a URL", 400, post(~origin=Some("app.test"), []));
   /* On routes of the application, and without the session middleware. */
@@ -367,6 +414,33 @@ let other_stores_and_paths = () => {
   /* A second server with the same secret reads the same cookie. */
   let twin = server(~store=AuthSession.Cookie, ~secret="0123456789abcdef0123456789abcdef", ());
   Alcotest.(check(string))("a server with the same secret agrees", "ada", body(send(tab, twin, `GET, "/whoami")));
+};
+
+/* The cookie store keeps nothing on the server, so it cannot take back a
+   cookie it has handed out. The guide says so; this keeps it honest. */
+let cookie_store_keeps_no_record = () => {
+  let secret = "0123456789abcdef0123456789abcdef";
+  let app = server(~store=AuthSession.Cookie, ~secret, ());
+  let tab = browser();
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  let copied = {cookies: tab.cookies};
+  check_state("sign-out answers anonymous", Auth.Anonymous, send(tab, app, `POST, "/auth/sign-out"));
+  Alcotest.(check(string))("the browser is signed out", "nobody", body(send(tab, app, `GET, "/whoami")));
+  Alcotest.(check(string))(
+    "a copy of the old cookie still signs in",
+    "ada",
+    body(send(copied, app, `GET, "/whoami")),
+  );
+  /* The stores that keep sessions on the server do take it back. */
+  let app = server() and tab = browser();
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  let copied = {cookies: tab.cookies};
+  ignore(send(tab, app, `POST, "/auth/sign-out"));
+  Alcotest.(check(string))(
+    "the memory store forgets the old session",
+    "nobody",
+    body(send(copied, app, `GET, "/whoami")),
+  );
 };
 
 let middleware_alone = () => {
@@ -521,6 +595,7 @@ let () =
           Alcotest.test_case("secure behind a proxy", `Quick, secure_behind_a_proxy),
           Alcotest.test_case("guards", `Quick, guards),
           Alcotest.test_case("cookie store and custom path", `Quick, other_stores_and_paths),
+          Alcotest.test_case("what the cookie store cannot take back", `Quick, cookie_store_keeps_no_record),
           Alcotest.test_case("middleware alone", `Quick, middleware_alone),
           Alcotest.test_case("damaged session", `Quick, damaged_session),
         ],

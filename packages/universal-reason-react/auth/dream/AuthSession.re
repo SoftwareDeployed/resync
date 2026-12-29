@@ -19,22 +19,22 @@ let decode = text =>
   | exception (Melange_json.Of_string_error(_)) => Auth.Anonymous
   };
 
-/* Dream marks the session cookie Secure only when it serves TLS itself.
-   Behind a proxy that ends TLS it sees plain HTTP, and the proxy says what the
-   browser used in X-Forwarded-Proto. A client can send that header too, but
-   Secure only ever restricts where the cookie goes. */
-let behind_tls = request =>
-  !Dream.tls(request)
-  && (
-    switch (Dream.header(request, "X-Forwarded-Proto")) {
-    | None => false
-    | Some(value) =>
-      switch (String.split_on_char(',', value)) {
-      | [first, ..._] => String.lowercase_ascii(String.trim(first)) == "https"
-      | [] => false
-      }
+/* A proxy that ends TLS says what the browser used in X-Forwarded-Proto. A
+   client can send that header too, so it is only ever used to be stricter:
+   to mark the cookie Secure, and to refuse a request from an http page. */
+let forwarded_https = request =>
+  switch (Dream.header(request, "X-Forwarded-Proto")) {
+  | None => false
+  | Some(value) =>
+    switch (String.split_on_char(',', value)) {
+    | [first, ..._] => String.lowercase_ascii(String.trim(first)) == "https"
+    | [] => false
     }
-  );
+  };
+
+/* Dream marks the session cookie Secure only when it serves TLS itself.
+   Behind a proxy that ends TLS it sees plain HTTP. */
+let behind_tls = request => !Dream.tls(request) && forwarded_https(request);
 
 let secure = cookie => {
   let attributes = List.map(String.trim, String.split_on_char(';', cookie));
@@ -120,9 +120,13 @@ let authority = text => {
 
 /* Did this site send the request? The browser's own verdict is exact where it
    is sent. Without it, compare the page the request came from with the Host
-   it was sent to. Schemes are compared only when this server ends TLS itself:
-   behind a proxy that ends TLS it sees plain HTTP for an https page, which is
-   why Dream.origin_referrer_check cannot be used here. */
+   it was sent to. A port left out is the default one of the page's scheme on
+   both sides, since the browser used that scheme to reach this host.
+
+   This server's own scheme says nothing: behind a proxy that ends TLS it
+   sees plain HTTP for an https page, which is why Dream.origin_referrer_check
+   cannot be used here. An http page is refused only when the browser is
+   known to have used https. */
 let from_this_site = request =>
   switch (Dream.header(request, "Sec-Fetch-Site")) {
   | Some("same-origin" | "none") => true
@@ -137,10 +141,18 @@ let from_this_site = request =>
     switch (source, Dream.header(request, "Host")) {
     | (Some(source), Some(host)) =>
       switch (authority(source), authority("//" ++ host)) {
-      | (Some(page), Some(server)) =>
+      | (Some((page, page_port)), Some((server, server_port))) =>
+        let scheme = Option.map(String.lowercase_ascii, Uri.scheme(Uri.of_string(source)));
+        let default =
+          switch (scheme) {
+          | Some("https") => Some(443)
+          | Some("http") => Some(80)
+          | _ => None
+          };
+        let port = written => written == None ? default : written;
         let downgraded =
-          Dream.tls(request) && Uri.scheme(Uri.of_string(source)) == Some("http");
-        page == server && !downgraded;
+          (Dream.tls(request) || forwarded_https(request)) && scheme == Some("http");
+        page == server && port(page_port) == port(server_port) && !downgraded;
       | _ => false
       }
     | _ => false
@@ -155,7 +167,15 @@ let same_origin = (inner, request) =>
   | _ => from_this_site(request) ? inner(request) : Dream.respond(~status=`Bad_Request, "")
   };
 
-let respond = state => Dream.json(encode(state));
+/* Who is signed in is between this server and one browser. No cache on the
+   way may keep the answer and hand it to somebody else, or to the same
+   browser after it has signed out. */
+let not_stored = response => {
+  Dream.set_header(response, "Cache-Control", "no-store");
+  response;
+};
+
+let respond = state => Lwt.map(not_stored, Dream.json(encode(state)));
 
 let routes = (~path="/auth", ~sign_in as identify, ()) => [
   Dream.get(path ++ "/session", request => respond(state(request))),
@@ -169,9 +189,12 @@ let routes = (~path="/auth", ~sign_in as identify, ()) => [
           | Ok(user) =>
             Lwt.bind(sign_in(request, user), () => respond(Auth.Authenticated(user)))
           | Error(message) =>
-            Dream.json(
-              ~status=`Unauthorized,
-              Melange_json.to_string(`Assoc([("error", `String(message))])),
+            Lwt.map(
+              not_stored,
+              Dream.json(
+                ~status=`Unauthorized,
+                Melange_json.to_string(`Assoc([("error", `String(message))])),
+              ),
             )
           }
         )

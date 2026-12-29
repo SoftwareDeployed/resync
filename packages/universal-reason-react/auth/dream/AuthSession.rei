@@ -1,9 +1,17 @@
 /** Sign-in sessions for a Dream server. A session holds one [Auth.user] and
     travels in a cookie. */;
 
-/** Where sessions live. [Memory] is lost when the server restarts. [Cookie]
-    keeps the encrypted session in the browser. [Sql] keeps it in the
-    [dream_session] table through [Dream.sql_pool]. */
+/** Where sessions live. These are Dream's stores, with their limits.
+
+    [Memory] is lost when the server restarts. It keeps an entry for every
+    visitor and drops an expired one only when its cookie comes back.
+
+    [Cookie] keeps the encrypted session in the browser and nothing on the
+    server. It cannot take a cookie back: after [sign_out] a copy of the old
+    cookie still signs in until it expires.
+
+    [Sql] keeps it in the [dream_session] table through [Dream.sql_pool].
+    Expired rows of visitors who never return stay until they are deleted. */
 type store =
   | Memory
   | Cookie
@@ -32,8 +40,10 @@ let user: Dream.request => option(Auth.user);
     the same request. Raises [Failure] if [middleware] is not installed. */
 let sign_in: (Dream.request, Auth.user) => Lwt.t(unit);
 
-/** Sign out. The session is invalidated and later requests are anonymous.
-    Raises [Failure] if [middleware] is not installed. */
+/** Sign out. The session is invalidated and later requests from this
+    browser are anonymous. [Memory] and [Sql] forget the session; with
+    [Cookie] a copy of the old cookie still signs in until it expires. Raises
+    [Failure] if [middleware] is not installed. */
 let sign_out: Dream.request => Lwt.t(unit);
 
 /** [require(handler)] calls [handler(user, request)] for a signed-in user.
@@ -58,11 +68,13 @@ let require_role:
     GET, HEAD and OPTIONS pass. Any other request gets 400 with an empty body
     unless the browser marks it [Sec-Fetch-Site: same-origin], or, where that
     header is absent, its [Origin] (or else [Referer]) names the host and port
-    of its [Host] header. A request with none of these headers gets 400.
+    of its [Host] header. A port left out is the default one of the page's
+    scheme. A request with none of these headers gets 400.
 
     Unlike [Dream.origin_referrer_check] it works behind a proxy that ends
     TLS, where the page is https and the server sees plain HTTP. The proxy has
-    to pass [Host] through. Put it on your own routes that change state for the
+    to pass [Host] through. A request from an http page is refused when Dream
+    serves TLS itself or the proxy sends [X-Forwarded-Proto: https]. Put it on your own routes that change state for the
     signed-in user. It does not need [middleware]. */
 let same_origin: Dream.middleware;
 
@@ -79,7 +91,7 @@ let same_origin: Dream.middleware;
 
     Both POST routes sit behind [same_origin], so a request from another site,
     or with neither an Origin nor a Referer header, gets 400. All responses
-    are [application/json]. */
+    are [application/json] and carry [Cache-Control: no-store]. */
 let routes:
   (
     ~path: string=?,
