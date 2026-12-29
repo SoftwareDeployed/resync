@@ -53,19 +53,19 @@ let excludes trace tokens =
           check "other seat secret" (not (contains bytes token || contains bytes (PokerJournal.digest token))))
         !trace) tokens
 
-type inbox = { pending : Yojson.Safe.t Queue.t; trace : string list ref; bridge : bool }
+type inbox = { pending : Yojson.Safe.t Queue.t; trace : string list ref }
 
-let connect ?(trace=ref []) ?(bridge=false) handler =
+let connect ?(trace=ref []) handler =
   let+ response = handler (Dream.request "") in
-  fst (Option.get (M.get_websocket response)), { pending = Queue.create (); trace; bridge }
+  fst (Option.get (M.get_websocket response)), { pending = Queue.create (); trace }
 let close (socket, _) = Dream_pure.Stream.close socket 1000; Lwt.pause ()
 let send (socket, _) fields = M.send socket (Yojson.Safe.to_string (`Assoc fields))
-let receive (socket, { pending; trace; bridge }) =
+let receive (socket, { pending; trace }) =
   if not (Queue.is_empty pending) then Lwt.return (Queue.take pending) else
   let+ bytes = M.receive socket in
   let bytes = Option.get bytes in
   let frame = Yojson.Safe.from_string bytes in
-  if not bridge then (inspect_frame frame; trace := bytes :: !trace);
+  inspect_frame frame; trace := bytes :: !trace;
   if member "type" frame <> `String "batch" then frame else begin
     List.iter (fun message -> Queue.add message pending) (member "messages" frame |> to_list);
     Queue.take pending
@@ -83,7 +83,6 @@ let command socket n sequence action =
 let read socket n kind =
   let* json = Lwt.catch (fun () -> Lwt_unix.with_timeout 3. (fun () -> receive socket))
       (fun _ -> Lwt.fail_with (Printf.sprintf "waiting for %s on %d" kind n)) in
-  if n = 3 && Sys.getenv_opt "POKER_TEST_SOLO_FRAMES" = Some "1" then print_endline (Yojson.Safe.to_string json);
   let actual = member "type" json |> to_string in
   check ("expected " ^ kind ^ ", got " ^ actual) (actual = kind);
   check "channel" (member "channel" json = `String (channel n));
@@ -120,13 +119,8 @@ let memory () =
   let* () = ended s 2 "denied" in
   let* () = attach s 3 (intent "solo") in
   let* lobby = snapshot s 3 0 in
-  let* bridge = connect ~bridge:true (PokerStream.handler ~configured_key ~configured_model ~upstream_decision) in
-  let compare field =
-    let+ msg = receive bridge in
-    check "solo parity" (msg = member field (payload lobby)) in
-  let* () = compare "status" in
-  let* () = compare "state" in
-  let* () = close bridge in
+  check "solo lobby" (member "handNumber" (game lobby) = `Int 0 &&
+    member "persistent" (member "status" (payload lobby)) = `Bool false);
   let* () = command s 3 1 (request lobby {|{"version":1,"type":"mode","mode":"local"}|}) in
   let* () = ack s 3 None in
   let* () = command s 3 2 (request lobby C.call) in
@@ -231,23 +225,11 @@ let persisted store =
   let* () = unsubscribe h 11 in
   let* handoff = snapshot g 13 1 in
   check "acting host" (member "host" (member "room" (state handoff)) = `Bool true);
-  let* bridge = connect ~bridge:true (PokerStream.handler ~store ~configured_key ~configured_model ~upstream_decision) in
-  let* bridge_status = receive bridge in
-  let* _ = receive bridge in
-  let* () = M.send (fst bridge) (PokerProtocol.message (restore (credential first))) in
-  let* _ = receive bridge in
-  let* bridge_archive = receive bridge in
-  let* bridge_state = receive bridge in
-  let* _ = snapshot g 13 1 in
-  let* () = M.send (fst bridge) {|{"version":1,"type":"replay","number":1,"requestId":7}|} in
-  let* bridge_replay = receive bridge in
-  check "same seat across transports" (bridge_status = member "status" (payload final) &&
-    bridge_state = state final && bridge_archive = archive && bridge_replay = replay);
-  let* () = close bridge in
-  let* _ = snapshot g 13 1 in
   let* () = attach h 14 (restore (credential first)) in
   let* restored = snapshot h 14 8 in
-  let* _ = custom h 14 "archive" in
+  let* recovered = custom h 14 "archive" in
+  check "same status, state and archive" (recovered = archive && state restored = state final &&
+    member "status" (payload restored) = member "status" (payload final));
   let* _ = snapshot g 13 1 in
   check "restore hand" (game restored = game final && credential restored = credential first);
   let* () = play h 14 9 restored {|{"version":1,"type":"restart"}|} in
@@ -396,45 +378,50 @@ let commit_barrier () =
     (module Paused) in
   wrap, (fun () -> armed := true), entered, (fun () -> Lwt.wakeup_later resume ())
 
-let mixed_commit store =
+let peer_commit store =
   let wrap_connection, arm, entered, resume = commit_barrier () in
   let rt = runtime ~store ~wrap_connection () in
   let* h = connect (Middleware.websocket rt) in
-  let* g = connect ~bridge:true (PokerStream.handler ~store ~configured_key ~configured_model ~upstream_decision) in
-  let* _ = receive g in
-  let* _ = receive g in
+  let* g = connect (Middleware.websocket rt) in
   let* () = attach h 60 (intent "host") in
   let* first = snapshot h 60 0 in
-  let* () = M.send (fst g) (PokerProtocol.message (join first)) in
-  let* token = receive g in
-  let* _ = receive g in
+  let* () = attach g 62 (join first) in
+  let* joined = snapshot g 62 0 in
   let* lobby = snapshot h 60 0 in
-  let* () = attach h 61 (restore (member "token" token |> to_string)) in
+  let* () = attach h 61 (restore (credential joined)) in
   let* () = ended h 61 "busy" in
   let live = Hashtbl.find PokerSavedRoom.active (code lobby) in
   let* () = play h 60 1 lobby C.deal in
   let* before = confirmed h 60 1 in
-  let* guest = receive g in
+  let* guest = snapshot g 62 0 in
   let chips state = member "game" state |> member "players" |> index 0 |> member "chips" |> to_int in
   let revision = live.log.revision in
   arm ();
   let* () = command h 60 2 (request before C.raise_to) in
   let* () = entered in
   let sender = snapshot h 60 2 and peer = receive g in
-  let* () = M.send (fst g) C.call in
+  let* () = play g 62 1 guest C.call in
   let* () = Lwt.pause () in
   check "successful commit held" (Lwt.is_sleeping sender && Lwt.is_sleeping peer &&
     live.log.revision = revision && live.log.guarded);
   resume ();
   let* _ = sender in
   let* () = ack h 60 None in
-  let* raise_view = peer in
-  let* called = receive g in
-  let* () = select h (channel 60) in
+  (* The queued call was based on the old revision. Its rejection can
+     precede the peer refresh if the command acquired the lock first. *)
+  let* one = peer in
+  let* two = receive g in
+  let raise_view, rejected = if member "type" one = `String "ack" then two, one else one, two in
+  check "peer gets the new view and a definitive rejection"
+    (member "channel" raise_view = `String (channel 62) && member "type" raise_view = `String "snapshot" &&
+     member "channel" rejected = `String (channel 62) && member "type" rejected = `String "ack" &&
+     member "error" rejected = `String "stale_revision");
+  let* () = play g 62 2 raise_view C.call in
+  let* called = confirmed g 62 2 in
   let* final = snapshot h 60 2 in
-  check "bridge observed raise then one call" (chips raise_view = chips guest &&
-    chips called = chips guest - 40 && chips (state final) = chips (state before) - 50 &&
-    member "street" (member "game" called) = `String "flop");
+  check "peer observed raise then one confirmed call" (chips (state raise_view) = chips (state guest) &&
+    chips (state called) = chips (state guest) - 40 && chips (state final) = chips (state before) - 50 &&
+    member "street" (game called) = `String "flop");
   let* saved = PokerJournal.load store ~token:(credential first) in
   let saved = Option.get saved in
   check "one driver and two committed moves"
@@ -582,9 +569,7 @@ let back_to_back () =
 
 let mounted prefix =
   let runtime = runtime () in
-  let stream request = PokerStream.handler ~configured_key ~configured_model ~upstream_decision request in
-  let endpoints = [Server_builder.health_binding; PokerRealtime.binding runtime;
-                   RouteHandles.Stream.endpoint, stream] in
+  let endpoints = [Server_builder.health_binding; PokerRealtime.binding runtime] in
   let router : unit UniversalRouter.t =
     UniversalRouter.create ~endpoints:(List.map fst endpoints) [] in
   let routes = UniversalRouterDream.endpointRoutes ~router endpoints in
@@ -597,28 +582,25 @@ let mounted prefix =
   let same = http "https://example.org" in
   let* ready = same "readyz" in
   check "ready" (Dream.status ready = `OK);
-  let* () = Lwt_list.iter_s (fun path ->
-      let+ denied = http "https://elsewhere.example" path in
-      check "origin denied" (Dream.status denied = `Forbidden)) ["_events"; "api/poker/stream"] in
+  let* denied = http "https://elsewhere.example" "_events" in
+  check "origin denied" (Dream.status denied = `Forbidden);
   let* h = connect (fun _ -> same "_events") in
-  let* g = connect ~bridge:true (fun _ -> same "api/poker/stream") in
-  let* _ = receive g in
-  let* _ = receive g in
+  let* g = connect (fun _ -> same "_events") in
   let* () = attach h 30 (intent "host") in
   let* first = snapshot h 30 0 in
-  let* () = M.send (fst g) (PokerProtocol.message (join first)) in
+  let* () = attach g 31 (join first) in
   let* lobby = snapshot h 30 0 in
-  let* _ = receive g in
+  let* _ = snapshot g 31 0 in
   let* () = play h 30 1 lobby C.deal in
   let* host = confirmed h 30 1 in
-  let* guest = receive g in
+  let* guest = snapshot g 31 0 in
   let table = Hashtbl.find PokerRoom.tables (code first) in
   check "one game" (table.game.handNumber = 1 && PokerRoom.count table = 2);
-  let* () = Lwt.join [command h 30 2 (request host C.raise_to); M.send (fst g) C.raise_to] in
+  let* () = Lwt.join [command h 30 2 (request host C.raise_to); command g 31 1 (request guest C.raise_to)] in
   let* after = confirmed h 30 2 in
   let chips game = member "players" game |> index 0 |> member "chips" |> to_int in
   check "single debit" (chips (game after) = chips (game host) - 50 &&
-                        chips (member "game" guest) = 980 && table.game.currentBet = 60);
+                        chips (game guest) = 980 && table.game.currentBet = 60);
   let* () = status h in
   let* () = close g in
   close h

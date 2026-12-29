@@ -295,26 +295,24 @@ let guarded_alarm store ~offline =
   let* guest = seat ~store ~wrap_connection (Restore g) in
   let h = token host in
   release host;
-  let bridge = open_viewer ~store ~bridge:true ~configured_key:(fun () -> None)
-      ~configured_model:(fun () -> "offline") ~upstream_decision:(fun ~key:_ _ -> assert false)
-      ~sink:ignore () in
-  let* _ = bridge.admit (Restore h) in
+  let* host = seat ~store (Restore h) in
   let live = Hashtbl.find PokerSavedRoom.active (code guest) in
   let clock = (Option.get live.room.seats.(0)).clock in
   let turn = Option.get clock.turn in
   let before = live.log.revision in
-  if offline then bridge.release ();
+  if offline then release host;
   let pending = command guest 1 1 (request guest fold) in
   let* () = started in
   clock.turn <- Some {turn with regular_end = clock.now () - 1};
   let action =
     if offline then begin
       PokerSavedRoom.arm live;
-      Lwt.return Unknown
+      Lwt.return_unit
     end else begin
-      bridge.wake ();
-      let move = bridge.apply (Act Call) in
-      check "bridge waits" (Lwt.is_sleeping move);
+      let viewer, _, _ = host in
+      viewer.wake ();
+      let move = command host 2 2 (request host call) |> Lwt.map ignore in
+      check "host command waits" (Lwt.is_sleeping move);
       move
     end in
   let* () = Lwt_unix.sleep 0.01 in
@@ -326,7 +324,7 @@ let guarded_alarm store ~offline =
   let* () = Lwt.pause () in
   let* _ = Journal.ready live.log in
   check "one timeout" (clock.sitting_out && live.room.game.handOver && live.log.revision = before + 1);
-  release guest; bridge.release ();
+  release guest; release host;
   Lwt.return_unit
 
 let lobby_grace store =

@@ -1,7 +1,6 @@
 ; Opt-in integration test: the real Dream websocket endpoints and PostgreSQL.
 ; The normal runtest alias does not require a database or contact a provider.
 (copy_files ../../../server/src/Poker*.ml)
-(copy_files ../../../routes/RouteHandles.re)
 
 (library
  (name poker_sessions)
