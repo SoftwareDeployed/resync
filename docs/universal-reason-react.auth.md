@@ -4,12 +4,12 @@
 
 Sign-in state for universal apps. `Auth` is one value that server and client
 code can both read. `AuthSession` keeps a signed-in user in a cookie session on a
-Dream server.
+Dream server, and `AuthClient` signs in and out from the browser.
 
-| Library | Use it from | Module |
+| Library | Use it from | Modules |
 | --- | --- | --- |
-| `resync.universal_reason_react_auth_native` | server code, including server rendering | `Auth` |
-| `resync.universal_reason_react_auth_js` | client code compiled by Melange | `Auth` |
+| `resync.universal_reason_react_auth_native` | server code, including server rendering | `Auth`, `AuthClient` |
+| `resync.universal_reason_react_auth_js` | client code compiled by Melange | `Auth`, `AuthClient` |
 | `resync.universal_reason_react_auth_dream` | the Dream server | `AuthSession` |
 
 ## Add sign-in to a server
@@ -125,22 +125,41 @@ let getServerState = (context: UniversalRouterDream.serverContext(Model.t)) => {
 The store writes the state into the page and reads it back in the browser like
 any other field, so the first client render matches the server's.
 
-In the browser, read the answer of a sign-in or sign-out request with the same
-codec:
-
-```reason
-switch (StoreJson.tryDecodeString(Auth.auth_state_of_json, responseText)) {
-| Some(state) => Auth.set_state(auth, state)
-| None => ()
-};
-```
-
-Here `auth` is an `Auth.t`, made with `Auth.make(~initial=state, ())`. Read it
-with `Auth.user`, `Auth.is_authenticated` and `Auth.has_role`.
-
 The server and the browser write the same JSON. The decoders ignore fields
 they do not know in a user and raise `Melange_json.Of_json_error` for anything
 else.
+
+## Sign in from the browser
+
+`AuthClient` calls the routes above and puts the server's answer into an
+`Auth.t`, the holder that the rest of the page reads:
+
+```reason
+/* One holder for the page, started from the state the server rendered. */
+let auth = Auth.make(~initial=state.auth, ());
+
+let submit = credentials =>
+  AuthClient.sign_in(~body=credentials, auth)
+  |> Js.Promise.then_(answer => {
+       switch (answer) {
+       | Ok(_) => closeForm()
+       | Error(message) => showError(message)
+       };
+       Js.Promise.resolve();
+     });
+
+let leave = () => AuthClient.sign_out(auth);
+```
+
+`~body` is whatever your `sign_in` function on the server reads. The promises
+never reject. A refused sign-in is `Error` with the server's message and
+leaves the holder as it was. Any other failure is `Error` too: `"HTTP 400"`
+for a status, or the browser's words for a network failure.
+`AuthClient.refresh(auth)` asks the server again who is signed in.
+
+Read the holder with `Auth.user`, `Auth.is_authenticated` and `Auth.has_role`.
+Shared code can name `AuthClient` on the server as well; there it only
+answers with an error.
 
 ## Where sessions are kept
 
@@ -199,10 +218,11 @@ let response = Lwt_main.run(app(Dream.request(~target="/auth/session", "")));
 
 `packages/universal-reason-react/auth/test/session_test.re` drives a server
 this way, like a browser that keeps its cookies: sign-in, guards, cross-site
-requests and the cookie store. `test-node/AuthCodecTest.re` runs the browser
-build of `Auth` in Node and checks that it reads and writes the same JSON.
-Run both with `dune test packages/universal-reason-react/auth`; the Node test
-needs the packages from `pnpm install`.
+requests and the cookie store. The tests in `test-node` run the browser build
+in Node: `AuthCodecTest.re` checks that it reads and writes the same JSON as
+the server, and `AuthClientTest.re` starts a real server and signs in and out
+over HTTP. Run them all with `dune test packages/universal-reason-react/auth`;
+the Node tests need the packages from `pnpm install`.
 
 ## Other Dream middleware
 

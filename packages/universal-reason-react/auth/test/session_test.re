@@ -386,6 +386,18 @@ let json_codec = () => {
   );
 };
 
+/* Shared code names AuthClient on the server too, where it does nothing. */
+let client_on_the_server = () => {
+  let auth = Auth.make();
+  let answer = Lwt_main.run(AuthClient.sign_in(~body="ada", auth));
+  Alcotest.(check(bool))(
+    "the server does not call its own routes",
+    true,
+    answer == Error("AuthClient only runs in the browser"),
+  );
+  Alcotest.(check(bool))("and the holder is untouched", false, Auth.is_authenticated(auth));
+};
+
 /* A session field that is not a state means nobody is signed in. */
 let damaged_session = () => {
   let app =
@@ -425,6 +437,12 @@ let () =
         "server builder",
         [Alcotest.test_case("middleware order", `Quick, middleware_order)],
       ),
-      ("auth", [Alcotest.test_case("json codec", `Quick, json_codec)]),
+      (
+        "auth",
+        [
+          Alcotest.test_case("json codec", `Quick, json_codec),
+          Alcotest.test_case("client on the server", `Quick, client_on_the_server),
+        ],
+      ),
     ],
   );

@@ -1,9 +1,9 @@
 (library
  (name universal_reason_react_auth_js)
  (public_name resync.universal_reason_react_auth_js)
- (modules Auth)
+ (modules Auth AuthClient)
  (wrapped false)
  (libraries melange-json universal_reason_react_store_js)
  (modes melange)
  (preprocess
-  (pps melange.ppx melange-json.ppx)))
+  (pps ppx_platform -js melange.ppx melange-json.ppx)))
