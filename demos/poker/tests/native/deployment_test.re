@@ -106,10 +106,8 @@ let check = prefix => {
     expect(request("/style.css"), "/* poker deployment probe */");
     expect(request("/app.js"), "/* poker script probe */");
     expect(request("/readyz"), "ok");
-    List.iter(path => {
-      ignore(request(~origin="https://foreign.invalid", ~status=403, path));
-      ignore(request(~origin="http://" ++ host, ~status=101, path));
-    }, ["/api/poker/stream", events]);
+    ignore(request(~origin="https://foreign.invalid", ~status=403, events));
+    ignore(request(~origin="http://" ++ host, ~status=101, events));
   });
 };
 

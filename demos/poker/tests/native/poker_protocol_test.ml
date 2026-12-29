@@ -322,14 +322,12 @@ let full_table_and_disconnect () =
   check "vacated hands removed" 0 (Array.length t.game.players.(0).holeCards);
   Array.iteri (fun i guest -> if i > 0 then PokerRoom.leave guest) guests
 
-let heartbeat () =
+let reject_ping () =
   let check = Alcotest.check Alcotest.bool in
-  check "ping ignores JSON spacing" true
-    (PokerProtocol.parse_frame {|{ "type" : "ping" }|} = Ok `Ping);
   check "ping is not a game action" true
     (Result.is_error (PokerProtocol.parse_intent {|{"type":"ping"}|}));
-  check "extra fields are not a transport frame" true
-    (Result.is_error (PokerProtocol.parse_frame {|{"type":"ping","action":"deal"}|}))
+  check "extra fields do not make ping a game action" true
+    (Result.is_error (PokerProtocol.parse_intent {|{"type":"ping","action":"deal"}|}))
 
 let clock_bank () =
   let now = ref 0 in
@@ -472,7 +470,7 @@ let () =
       ]);
       ("intents", [Alcotest.test_case "parses versioned action intents" `Quick parses_versioned_action_intents]);
       ("clock", [
-        Alcotest.test_case "transport heartbeat" `Quick heartbeat;
+        Alcotest.test_case "ping is not a game intent" `Quick reject_ping;
         Alcotest.test_case "variable opponent timing counts inference" `Quick opponent_timing;
         Alcotest.test_case "turn grants, refill and idle lease" `Quick clock_bank;
         Alcotest.test_case "observer clocks, auto-fold and return" `Quick timeouts;

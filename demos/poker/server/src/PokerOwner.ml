@@ -29,7 +29,7 @@ type preconditions = { revision : int; hand : int; turn : int option }
 type outcome = Applied | Rejected of string | Unknown
 type view = { revision : int; status : Yojson.Safe.t; state : Yojson.Safe.t }
 type event =
-  | View of view * [ `Both | `Status | `State | `Refresh ]
+  | View of view
   | Clock of Yojson.Safe.t
   | Thinking of Yojson.Safe.t
   | Decision of Yojson.Safe.t
@@ -64,8 +64,7 @@ let decode (action : Yojson.Basic.t) =
        | _ -> Error "invalid_command")
   | _ -> Error "invalid_command"
 
-(* A viewer is a one-shot attachment. Only the bridge keeps the viewer
-   across changes of table; a participant opens a fresh one on each attach. *)
+(* A participant opens a fresh viewer on each attach. *)
 type viewer = {
   execution : unit -> execution option Lwt.t;
   serial : (unit -> unit Lwt.t) -> unit Lwt.t;
@@ -74,10 +73,9 @@ type viewer = {
   projection : unit -> view option Lwt.t;
   release : unit -> unit;
   wake : unit -> unit;
-  invalid : string -> unit Lwt.t;
 }
 
-let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun () -> false)
+let open_viewer ?store ?(wrap_connection=Fun.id) ?(expired=fun () -> false)
     ~configured_model ~configured_key ~upstream_decision ~sink () =
   let game = ref (PokerEngine.createGame ~seed:(Random.int 1_073_741_823) ()) in
   let opponent_mode =
@@ -145,7 +143,7 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
     | None -> solo_state ()
     | Some m -> PokerRoom.projection m.table m.seat)
   in
-  let send_status () = emit (View (project (), `Status)) in
+  let send_status () = emit (View (project ())) in
   let send_error message = emit (Notice message) in
   (* Room.sit and restore can synchronously broadcast before returning
      the new seat. Bind the projection to that seat before delivery. *)
@@ -162,12 +160,12 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
     | P.State state ->
         let next = view state in
         if not !ended then last_view := Some next;
-        emit (View (next, `State))
+        emit (View next)
     | P.Clock json ->
         let next = project () in
         last_view := Some next;
-        emit (Clock json); emit (View (next, `Refresh))
-    | P.Credential None when not bridge && Option.is_some !membership -> replacing := true
+        emit (Clock json); emit (View next)
+    | P.Credential None when Option.is_some !membership -> replacing := true
     | P.Credential (Some token) when !replacing -> replace token
     | P.Credential token -> emit (Credential token)
     | P.Archive json -> emit (Archive json)
@@ -383,7 +381,7 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
         clock.sitting_out <- true;
         solo_action Fold
   in
-  let rec restore ~retry db token =
+  let restore db token =
     let* saved = PokerJournal.load db ~token in
     if not (live ()) then Lwt.return (Error Busy) else match saved with
     | None ->
@@ -409,41 +407,18 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
                   drive ()) result
           | _ -> Lwt.fail_with "Invalid table"
         in
-        (match restored, retry with
-         | Ok (), _ when not (live ()) ->
+        (match restored with
+         | Ok () when not (live ()) ->
              Option.iter PokerSavedRoom.disconnect !membership;
              membership := None;
              PokerSolo.release solo;
              Lwt.return (Error Busy)
-         | Ok (), _ -> PokerClock.activity clock; Lwt.return (Ok ())
-         | Error _, delay :: rest ->
-             (* The previous socket may still be draining through the
-                proxy. Reload from storage after each bounded delay;
-                never evict the writer or reuse a stale checkpoint. *)
-             let* () = Lwt_unix.sleep delay in
-             restore ~retry:rest db token
-         | Error message, [] ->
+         | Ok () -> PokerClock.activity clock; Lwt.return (Ok ())
+         | Error message ->
              (* Keep the token on transient failures, including duplicate
                 sockets. Only a confirmed missing membership clears it. *)
              send_error message;
              Lwt.return (Error Busy))
-  in
-  let leave member =
-    let log = PokerSavedRoom.journal member in
-    PokerRoom.leave member;
-    membership := None;
-    let* () = match log with
-      | None -> Lwt.return_unit
-      | Some log ->
-          let* ok = PokerJournal.ready log in
-          if not ok then Lwt.fail_with "Could not close seat"
-          else begin enqueue (PokerJournal.session None); Lwt.return_unit end in
-    PokerClock.activity clock;
-    if bridge then begin
-      send_status ();
-      enqueue (State (solo_state ()))
-    end;
-    Lwt.return_unit
   in
   (* Never let replay I/O stall a live action behind a slow database
      read. Keep at most one query and the newest pending selection. *)
@@ -518,23 +493,20 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
         | _ -> Lwt.return ok
   in
   let admit_once (admission : admission) =
-    let first = not !admitted in
     let* result = match admission with
-      | _ when not (current ()) || (not first && not bridge) -> Lwt.return (Error Denied)
+      | _ when not (current ()) || !admitted -> Lwt.return (Error Denied)
       | Join code when not (valid 24 code) -> Lwt.return (Error Invalid)
       | Restore token when not (valid 43 token) -> Lwt.return (Error Invalid)
-      | Solo when first ->
-          emit (View (project (), `Both));
+      | Solo ->
+          emit (View (project ()));
           Lwt.return (Ok ())
-      | Solo -> Lwt.return (Error Denied)
       | Restore token when !membership = None && (!game).handNumber = 0 ->
           (match store with
            | None -> send_error "Sessions are not enabled."; Lwt.return (Error Denied)
            | Some db ->
-               let retry = if bridge then [0.25; 0.5; 1.; 1.5] else [] in
-               Lwt.catch (fun () -> restore ~retry db token)
+               Lwt.catch (fun () -> restore db token)
                  (function Lwt.Canceled -> Lwt.fail Lwt.Canceled
-                     | exn -> if bridge then Lwt.fail exn else Lwt.return (Error Busy)))
+                     | _ -> Lwt.return (Error Busy)))
       | Restore _ -> send_error (if Option.is_none !membership then "No matching table."
                                  else "Leave this table first."); Lwt.return (Error Denied)
       | Host | Join _ ->
@@ -547,14 +519,14 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
             | Error message -> send_error message; Lwt.return (Error Denied)
             | Ok () ->
                 PokerClock.activity clock;
-                let* ok = if bridge then Lwt.return_true else ready () in
+                let* ok = ready () in
                 Lwt.return (if ok && current () then Ok () else Error Busy)
           end in
     buffering := false;
     if Result.is_ok result then begin
       Queue.iter deliver buffered;
       admitted := true;
-      if first then Lwt.async watch
+      Lwt.async watch
     end;
     Queue.clear buffered;
     result |> Lwt.return
@@ -580,7 +552,7 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
     | Host | Join _ | Restore _ -> Lwt.return (Rejected "invalid_command")
     | Replay (number, request_id) ->
         (match journal () with
-         | None -> if bridge then send_error "No saved hands."; Lwt.return (Rejected "no_archive")
+         | None -> Lwt.return (Rejected "no_archive")
          | Some log ->
              let seat = match !membership with None -> 0 | Some m -> m.seat in
              pending := Some (log, seat, number, request_id);
@@ -588,16 +560,12 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
                  if not !reading then begin reading := true; Lwt.async read_replay end);
              Lwt.return Applied)
     | Leave when Option.is_some !membership ->
-        if bridge then (let+ () = leave (Option.get !membership) in Applied)
-        else begin
-          PokerRoom.leave (Option.get !membership);
-          Journal.defer (fun () -> finish Left);
-          Lwt.return Applied
-        end
+        PokerRoom.leave (Option.get !membership);
+        Journal.defer (fun () -> finish Left);
+        Lwt.return Applied
     | _ ->
         match handle_intent intent with
-        | Error message ->
-            if bridge then send_error message;
+        | Error _ ->
             let code = match intent with
               | Act _ | Time _ when clock.turn = None -> "out_of_turn"
               | Time id when (position ()).turn <> Some id -> "stale_turn"
@@ -605,7 +573,7 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
             Lwt.return (Rejected code)
         | Ok () ->
             (match intent with Set_mode _ -> () | _ -> PokerClock.activity clock);
-            if not bridge && intent = P.Restart && !membership = None
+            if intent = P.Restart && !membership = None
                && Option.is_some solo.log then Journal.defer (fun () -> finish Left);
             Lwt.return Applied
   in
@@ -623,15 +591,8 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
     | Ok (), `Wait _ -> f ()
   in
   let apply ?expected (intent : P.intent) =
-    if not bridge && Option.is_some store then Lwt.return (Rejected "guard_required")
-    else receive ?expected (fun () -> match intent with
-      | (P.Host | Join _ | Restore _) when bridge ->
-          let+ result = admit (match intent with Join s -> Join s | Restore s -> Restore s | _ -> Host) in
-          if Result.is_ok result then Applied else Rejected "denied"
-      | _ -> apply_now intent)
-  in
-  let invalid message =
-    let+ _ = receive (fun () -> send_error message; Lwt.return (Rejected "invalid_command")) in ()
+    if Option.is_some store then Lwt.return (Rejected "guard_required")
+    else receive ?expected (fun () -> apply_now intent)
   in
   let projection () =
     let+ ok = ready () in
@@ -733,7 +694,7 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
   let cached = ref None in
   let execution () =
     let* ok = ready () in
-    if bridge || not ok || not !admitted || not (current ()) then Lwt.return_none else
+    if not ok || not !admitted || not (current ()) then Lwt.return_none else
     match !cached with
     | Some job -> Lwt.protected job
     | None ->
@@ -749,4 +710,4 @@ let open_viewer ?store ?(wrap_connection=Fun.id) ?(bridge=false) ?(expired=fun (
         cached := Some job;
         Lwt.protected job
   in
-  { admit; apply; release; projection; wake; invalid; execution; serial }
+  { admit; apply; release; projection; wake; execution; serial }

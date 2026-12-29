@@ -10,7 +10,7 @@ let viewer events =
     ~sink:(fun event -> events := event :: !events) ()
 
 let latest events =
-  List.find_map (function View (view, _) -> Some view | _ -> None) !events |> Option.get
+  List.find_map (function View view -> Some view | _ -> None) !events |> Option.get
 
 let private_view events =
   let v = latest events in

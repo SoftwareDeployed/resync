@@ -48,7 +48,7 @@ let participants ?store ?wrap_connection ~configured_model ~configured_key ~upst
         let sink = function
           | Credential token ->
               change := (match token with None -> Frame.Clear | Some s -> Replace (`String s))
-          | View (view, _) when !bound ->
+          | View view when !bound ->
               (* A persisted solo reset ends the viewer before Dream drains
                  the final refresh. Keep only that confirmed closing view. *)
               if !change = Frame.Clear then cleared := Some view;
@@ -102,6 +102,13 @@ let create ?store ?wrap_connection ~configured_key ~configured_model ~upstream_d
     | _ -> Lwt.fail_with "Unknown subscription" in
   Middleware.create ~adapter ~participants ~resolve_subscription ~load_snapshot ()
 
+let with_origin handler request =
+  let origin = Dream.header request "origin" in
+  let host = Dream.header request "host" in
+  if not (PokerProtocol.origin_allowed ~origin ~host) then
+    Dream.respond ~status:`Forbidden "WebSocket origin is not allowed"
+  else handler request
+
 let binding runtime =
   let endpoint, handler = Server_builder.realtime_binding runtime in
-  endpoint, PokerStream.with_origin handler
+  endpoint, with_origin handler

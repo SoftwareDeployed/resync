@@ -26,7 +26,7 @@ let events (_, _, messages) = !messages
 let token seat =
   List.find_map (function Credential (Some s) -> Some s | _ -> None) (events seat) |> Option.get
 let view seat =
-  List.find_map (function View (v, _) -> Some v | _ -> None) (events seat) |> Option.get
+  List.find_map (function View v -> Some v | _ -> None) (events seat) |> Option.get
 let code seat = member "room" (view seat).state |> member "code" |> to_string
 let chips seat = member "game" (view seat).state |> member "players" |> index 0 |> member "chips" |> to_int
 let cursor (_, execution, _) = Action_guard.last_processed execution.cursor
@@ -261,7 +261,7 @@ let privacy host guest =
           loop 0) secrets in
     let json event = scan (Yojson.Safe.to_string event) in
     List.iter (function
-      | View (v, _) -> json v.status; json v.state
+      | View v -> json v.status; json v.state
       | Credential (Some s) -> check "only own credential" (s = token viewer)
       | Clock j | Thinking j | Decision j | Archive j | Replay j -> json j
       | Notice s -> scan s

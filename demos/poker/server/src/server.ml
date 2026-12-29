@@ -84,6 +84,5 @@ let () =
             else if endpoint = style then endpoint, no_store_file doc_root "Index.re.css" "text/css"
             else endpoint, handler) in
         Server_builder.health_binding :: PokerRealtime.binding realtime :: assets @ RoutesRegistry.bindings
-          ~status:status_handler
-          ~stream:(PokerStream.handler ?store ~configured_model ~configured_key ~upstream_decision) ())
+          ~status:status_handler ())
   |> Server_builder.run
