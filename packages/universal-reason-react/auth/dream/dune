@@ -1,0 +1,12 @@
+(library
+ (name universal_reason_react_auth_dream)
+ (public_name resync.universal_reason_react_auth_dream)
+ (modules AuthSession)
+ (wrapped false)
+ (libraries
+  dream
+  lwt
+  melange-json-native
+  reason_realtime_dream_middleware
+  universal_reason_react_auth_native)
+ (modes native))

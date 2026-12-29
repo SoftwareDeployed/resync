@@ -1,0 +1,196 @@
+# universal-reason-react/auth
+
+> ⚠️ **API Stability**: APIs are **not stable** and are **subject to change**.
+
+Sign-in state for universal apps. `Auth` is one value that server and client
+code can both read. `AuthSession` keeps a signed-in user in a cookie session on a
+Dream server.
+
+| Library | Use it from | Module |
+| --- | --- | --- |
+| `resync.universal_reason_react_auth_native` | server code, including server rendering | `Auth` |
+| `resync.universal_reason_react_auth_js` | client code compiled by Melange | `Auth` |
+| `resync.universal_reason_react_auth_dream` | the Dream server | `AuthSession` |
+
+## Add sign-in to a server
+
+Three additions to `server.ml`: turn sessions on, mount the routes, and say who
+a sign-in request is.
+
+```ocaml
+open Lwt.Syntax
+
+(* Your own check: a password, a token, an OAuth callback. *)
+let sign_in request =
+  let* body = Dream.body request in
+  match Accounts.find body with
+  | Some account -> Lwt.return (Ok { Auth.id = account.id; role = account.role })
+  | None -> Lwt.return (Error "Wrong email or password")
+
+let () =
+  Server_builder.make ~doc_root_var:"APP_DOC_ROOT" ()
+  |> AuthSession.with_sessions ~secret:(Sys.getenv "APP_SESSION_SECRET")
+  |> Server_builder.with_routes
+       (AuthSession.routes ~sign_in ()
+        @ [ Dream.get "/**" (UniversalRouterDream.handler ~app:EntryServer.app) ])
+  |> Server_builder.run
+```
+
+`AuthSession.with_sessions` can come before or after `with_routes`. Either way
+it covers the realtime endpoint and every route you add.
+
+## The routes
+
+`AuthSession.routes ~sign_in ()` answers JSON under `/auth`. Pass `~path` to move
+them.
+
+| Request | Answer |
+| --- | --- |
+| `GET /auth/session` | 200 and the current state |
+| `POST /auth/sign-in` | 200 and the new state, or 401 and `{"error": "..."}` when `sign_in` returns `Error` |
+| `POST /auth/sign-out` | 200 and the anonymous state |
+
+A state is the JSON of `Auth.auth_state_to_json`: `["Anonymous"]` or
+`["Authenticated",{"id":"u1","role":"admin"}]`.
+
+Both POST routes answer 400 to a request from another site. The check compares
+the `Origin` or `Referer` header with `Host`, so a proxy in front of the server
+has to pass `Host` through.
+
+## Know who is asking
+
+```ocaml
+(* Any handler, subscription check or mutation that receives the request. *)
+let resolve_subscription request channel =
+  match AuthSession.user request with
+  | Some user when may_read user channel -> Lwt.return_some channel
+  | _ -> Lwt.return_none
+
+let pages =
+  [ (* Needs a user. An anonymous visitor is sent to the sign-in page. *)
+    Dream.get "/account"
+      (AuthSession.require ~redirect_to:"/sign-in" (fun user request ->
+           account_page user request));
+    (* Needs a role. Other signed-in users get 403. *)
+    Dream.get "/admin"
+      (AuthSession.require_role ~role:"admin" (fun _user request -> admin_page request)) ]
+```
+
+Without `~redirect_to` an anonymous request gets 401 with an empty body, which
+suits JSON endpoints.
+
+To sign somebody in from your own handler, for example after an OAuth
+callback, call `AuthSession.sign_in request user`. `AuthSession.sign_out request` ends
+the session.
+
+## Render and hydrate
+
+`Auth.user` and `Auth.auth_state` have the codecs that `[@deriving json]` looks
+for. Put one in the state of your app and it travels to the browser with the
+rest:
+
+```reason
+/* Model.re, shared by server and client */
+open Melange_json.Primitives;
+
+[@deriving json]
+type t = {
+  todos: array(Todo.t),
+  auth: Auth.auth_state,
+};
+```
+
+On the server, fill the field from the session:
+
+```reason
+let getServerState = (context: UniversalRouterDream.serverContext(Model.t)) => {
+  let auth = AuthSession.state(context.request);
+  let* todos = loadTodos(context.request);
+  Lwt.return(UniversalRouterDream.State({Model.todos, auth}));
+};
+```
+
+The store writes the state into the page and reads it back in the browser like
+any other field, so the first client render matches the server's.
+
+In the browser, read the answer of a sign-in or sign-out request with the same
+codec:
+
+```reason
+switch (StoreJson.tryDecodeString(Auth.auth_state_of_json, responseText)) {
+| Some(state) => Auth.set_state(auth, state)
+| None => ()
+};
+```
+
+Here `auth` is an `Auth.t`, made with `Auth.make(~initial=state, ())`. Read it
+with `Auth.user`, `Auth.is_authenticated` and `Auth.has_role`.
+
+The server and the browser write the same JSON. The decoders ignore fields
+they do not know in a user and raise `Melange_json.Of_json_error` for anything
+else.
+
+## Where sessions are kept
+
+| Store | Kept in | Notes |
+| --- | --- | --- |
+| `AuthSession.Memory` (default) | the server process | lost on restart; one server only |
+| `AuthSession.Cookie` | the browser, encrypted | give `~secret`; works across servers |
+| `AuthSession.Sql` | the `dream_session` table | needs the database pool from `Server_builder.make ~db_url_var` |
+
+```ocaml
+AuthSession.with_sessions ~store:AuthSession.Cookie ~secret ~lifetime:(60. *. 60. *. 24.) builder
+```
+
+`~lifetime` is in seconds and defaults to two weeks. Without `~secret` Dream
+picks a random key when the server starts, so cookie sessions end at a
+restart. `AuthSession.Sql` uses Dream's table:
+
+```sql
+CREATE TABLE dream_session (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  expires_at REAL NOT NULL,
+  payload TEXT NOT NULL
+);
+```
+
+## What it does for you
+
+- Signing in replaces the session, so a session id handed out before sign-in
+  is useless afterwards.
+- The sign-in and sign-out routes only accept requests from your own site.
+- A failed sign-in leaves the current session alone.
+- A session whose stored state cannot be read counts as anonymous.
+
+It does not check passwords, store accounts or talk to an identity provider.
+That is the `sign_in` function you pass in.
+
+## Test a server in process
+
+`Server_builder.handler` gives the whole server as one function, without a
+socket or a database pool:
+
+```reason
+let app =
+  Server_builder.make(~doc_root=".", ())
+  |> AuthSession.with_sessions
+  |> Server_builder.with_routes(AuthSession.routes(~sign_in, ()))
+  |> Server_builder.handler;
+
+let response = Lwt_main.run(app(Dream.request(~target="/auth/session", "")));
+```
+
+`packages/universal-reason-react/auth/test/session_test.re` drives a server
+this way, like a browser that keeps its cookies: sign-in, guards, cross-site
+requests and the cookie store. `test-node/AuthCodecTest.re` runs the browser
+build of `Auth` in Node and checks that it reads and writes the same JSON.
+Run both with `dune test packages/universal-reason-react/auth`; the Node test
+needs the packages from `pnpm install`.
+
+## Other Dream middleware
+
+`Server_builder.with_dream_middleware` wraps the realtime endpoint and your
+routes in any Dream middleware. The first one added is the outermost. The
+readiness probe `/readyz` stays outside, so a middleware that refuses requests
+cannot fail a health check. `AuthSession.with_sessions` is built on it.

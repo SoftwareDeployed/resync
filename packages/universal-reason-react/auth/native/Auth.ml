@@ -1,11 +1,17 @@
+open Melange_json.Primitives
+
+(* The derived codecs are the wire format. Keep both twins of this module the
+   same, so the server and the browser agree. *)
 type user = {
   id : string;
   role : string;
 }
+[@@deriving json] [@@json.allow_extra_fields]
 
 type auth_state =
   | Anonymous
   | Authenticated of user
+[@@deriving json]
 
 type t = {
   signal : auth_state StoreSignal.t;

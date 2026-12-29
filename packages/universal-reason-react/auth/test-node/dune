@@ -1,0 +1,17 @@
+; The browser build of Auth, compiled by Melange and run by Node.
+; Needs the packages from pnpm install (tilia).
+
+(melange.emit
+ (target dist)
+ (modules AuthCodecTest)
+ (module_systems (esm "mjs"))
+ (libraries melange-json melange.js universal_reason_react_auth_js)
+ (preprocess
+  (pps melange.ppx melange-json.ppx)))
+
+(rule
+ (alias runtest)
+ (deps (alias_rec melange))
+ (action
+  (run node --test
+   %{dep:dist/packages/universal-reason-react/auth/test-node/AuthCodecTest.mjs})))

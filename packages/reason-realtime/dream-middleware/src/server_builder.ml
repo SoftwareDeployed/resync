@@ -8,6 +8,7 @@ type t = {
   middleware : Dream.route option;
   extra_routes : Dream.route list;
   pre_start : (unit -> unit) list;
+  dream_middlewares : Dream.middleware list;  (* newest first *)
 }
 
 let getenv ~var ~default =
@@ -56,6 +57,7 @@ let make
     middleware = None;
     extra_routes = [];
     pre_start = [];
+    dream_middlewares = [];
   }
 
 let doc_root t = t.doc_root
@@ -102,6 +104,27 @@ let ui_routes ~doc_root =
 
 let with_pre_start f t = { t with pre_start = f :: t.pre_start }
 
+let with_dream_middleware middleware t =
+  { t with dream_middlewares = middleware :: t.dream_middlewares }
+
+(* /readyz may be probed cross-origin by widgets embedding this server's
+   realtime endpoint from another app, so allow any origin. *)
+let ready _ =
+  Dream.respond ~status:`OK ~headers:[("Access-Control-Allow-Origin", "*")] "ok"
+
+let handler t =
+  let readyz_route = Dream.get "/readyz" ready in
+  let middleware_routes = match t.middleware with Some m -> [ m ] | None -> [] in
+  let all_routes =
+    match List.rev t.dream_middlewares with
+    | [] -> middleware_routes @ [ readyz_route ] @ t.extra_routes
+    | middlewares ->
+        (* The readiness probe stays outside, so a middleware that refuses
+           requests or opens a session cannot affect health checks. *)
+        [ readyz_route; Dream.scope "/" middlewares (middleware_routes @ t.extra_routes) ]
+  in
+  Cloudflare_compat.wrap ~enabled:t.cloudflare ~ready (Dream.router all_routes)
+
 let run t =
   (match t.adapter with
    | Some adapter ->
@@ -111,15 +134,7 @@ let run t =
             Printf.eprintf "Failed to connect notification listener: %s\n%!" msg)
    | None -> ());
   List.iter (fun f -> f ()) (List.rev t.pre_start);
-  (* /readyz may be probed cross-origin by widgets embedding this server's
-     realtime endpoint from another app, so allow any origin. *)
-  let ready _ =
-    Dream.respond ~status:`OK ~headers:[("Access-Control-Allow-Origin", "*")] "ok"
-  in
-  let readyz_route = Dream.get "/readyz" ready in
-  let middleware_routes = match t.middleware with Some m -> [ m ] | None -> [] in
-  let all_routes = middleware_routes @ [ readyz_route ] @ t.extra_routes in
-  let app = Cloudflare_compat.wrap ~enabled:t.cloudflare ~ready (Dream.router all_routes) in
+  let app = handler t in
   let with_pool =
     match t.db_uri with
     | Some db_uri -> Dream.sql_pool ~size:10 db_uri @@ app
