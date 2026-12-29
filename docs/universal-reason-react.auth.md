@@ -193,4 +193,6 @@ needs the packages from `pnpm install`.
 `Server_builder.with_dream_middleware` wraps the realtime endpoint and your
 routes in any Dream middleware. The first one added is the outermost. The
 readiness probe `/readyz` stays outside, so a middleware that refuses requests
-cannot fail a health check. `AuthSession.with_sessions` is built on it.
+cannot fail a health check. `AuthSession.with_sessions` is built on it, so a
+middleware of your own that reads the session has to be added after
+`with_sessions`.
