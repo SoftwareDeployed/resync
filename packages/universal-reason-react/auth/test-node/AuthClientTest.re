@@ -35,7 +35,8 @@ external post:
   P.t(response) =
   "fetch";
 
-let port = 20000 + pid mod 20000;
+/* Below the range the system hands out for outgoing connections. */
+let port = 20000 + pid mod 10000;
 let site = "http://127.0.0.1:" ++ string_of_int(port);
 let path = site ++ "/auth";
 /* What a browser adds to a request from a page of this site. */
