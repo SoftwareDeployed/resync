@@ -94,14 +94,18 @@ opam upgrade
 
 2. **Check OCaml version:**
 ```bash
-ocaml -version  # Should be 4.14.0 or later
+ocaml -version  # Should be 5.5.2
 opam switch  # Verify active switch
 ```
 
 3. **Clean and reinstall:**
 ```bash
 opam switch remove .
-opam switch create 4.14.1 --deps-only
+opam switch create . ocaml-base-compiler.5.5.2 --no-install
+eval "$(opam env)"
+# Apply the pins from dune-project before installing: opam does not read them.
+bash scripts/opam-pin-from-dune-project.sh
+opam install . --deps-only --with-test
 ```
 
 ## Runtime Issues
@@ -248,7 +252,7 @@ bash scripts/opam-pin-from-dune-project.sh
 opam install httpun-ws   # rebuilds httpun-ws, dream-httpaf and dream
 ```
 
-Then rebuild and restart every server. Production images need the same pin.
+Then rebuild and restart every server. An image build needs the pin script before its `opam install`, as in [Docker Deployment](INSTALLATION.md#docker-deployment).
 
 ### Database connection errors
 

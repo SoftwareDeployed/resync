@@ -66,6 +66,8 @@ opam install . --deps-only --with-test
 
 `httpun-ws` is pinned because release 0.2.0 delays WebSocket messages. Its pin rebuilds Dream. See [Realtime messages handled one message late](TROUBLESHOOTING.md#realtime-messages-handled-one-message-late).
 
+opam does not read the pins in `dune-project` by itself. Any build that runs `opam install` without the script first, an image build included, gets the unpatched release.
+
 ### 3. Setup PostgreSQL
 
 ```bash
@@ -509,12 +511,17 @@ FROM ocaml/opam:alpine-ocaml-5.5
 
 WORKDIR /app
 
-# Install dependencies
+# Install dependencies. Apply the pins from dune-project first: opam does not
+# read them, and without this step the image gets the unpatched httpun-ws.
 COPY --chown=opam:opam . /app
+RUN bash scripts/opam-pin-from-dune-project.sh
 RUN opam install . --deps-only --with-test
 
 # Build
 RUN eval $(opam env) && dune build --profile release
+
+# Fail the image build if the WebSocket library lacks the frame-queue fix
+RUN eval $(opam env) && dune exec packages/reason-realtime/dream-middleware/test/dream_middleware_test.exe -- test 'websocket frames'
 
 # Runtime
 EXPOSE 8080
@@ -547,8 +554,9 @@ opam init --bare --disable-sandboxing
 # Or manually configure
 opam init --bare
 
-# Create a local switch with OCaml 5.5.2
-opam switch create . 5.5.2
+# Create a local switch with OCaml 5.5.2. --no-install leaves the dependencies
+# to the pin and install steps in "Clone and Setup Project".
+opam switch create . ocaml-base-compiler.5.5.2 --no-install
 ```
 
 ### Dependencies fail to install
@@ -565,7 +573,8 @@ sudo apt-get install libpq-dev libssl-dev pkg-config
 # macOS
 brew install postgresql openssl pkg-config
 
-# Retry
+# Retry, applying the pins from dune-project first
+bash scripts/opam-pin-from-dune-project.sh
 opam install . --deps-only
 ```
 
@@ -574,6 +583,7 @@ opam install . --deps-only
 ```bash
 # Clean and rebuild
 dune clean
+bash scripts/opam-pin-from-dune-project.sh
 opam install . --deps-only
 dune build
 
