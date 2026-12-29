@@ -2,6 +2,9 @@
     Each one puts the state the server answers with into the given [Auth.t],
     so whatever reads it sees the change.
 
+    Calls on one [Auth.t] run one after another, in the order they are made,
+    so an answer that arrives late cannot undo a later call.
+
     The browser sends the session cookie and the headers that show the request
     comes from this site. On the server these functions exist so shared code
     compiles, and answer with an error. */;

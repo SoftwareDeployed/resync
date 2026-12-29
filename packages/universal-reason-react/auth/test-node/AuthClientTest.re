@@ -153,6 +153,46 @@ let () = {
     P.resolve();
   });
 
+  test("calls on one holder run in the order they were made", () => {
+    /* The sign-in answers late. Sent at once, the sign-out would be answered
+       first, and the late answer would leave the holder signed in. */
+    let auth = Auth.make();
+    let slow = AuthClient.sign_in(~path=path(), ~headers=own(), ~body="slow ada", auth);
+    let quick = AuthClient.sign_out(~path=path(), ~headers=own(), auth);
+    let* first = slow;
+    equal(first, Ok(Auth.Authenticated(ada)));
+    let* second = quick;
+    equal(second, Ok(Auth.Anonymous));
+    equal(Auth.state(auth), Auth.Anonymous);
+    P.resolve();
+  });
+
+  test("a call that fails does not hold up the next one", () => {
+    let auth = Auth.make();
+    let failing = AuthClient.refresh(~path="http://127.0.0.1:1/auth", auth);
+    let next = AuthClient.sign_in(~path=path(), ~headers=own(), ~body="ada", auth);
+    let* first = failing;
+    switch (first) {
+    | Error(_) => ()
+    | Ok(_) => equal("an error", "an answer")
+    };
+    let* second = next;
+    equal(second, Ok(Auth.Authenticated(ada)));
+    P.resolve();
+  });
+
+  test("two holders do not wait for each other", () => {
+    let waiting = Auth.make() and other = Auth.make();
+    let slow = AuthClient.sign_in(~path=path(), ~headers=own(), ~body="slow ada", waiting);
+    let* answer = AuthClient.refresh(~path=path(), other);
+    equal(answer, Ok(Auth.Anonymous));
+    /* The other holder was answered while the slow call was still out. */
+    equal(Auth.state(waiting), Auth.Anonymous);
+    let* _ = slow;
+    equal(Auth.user(waiting), Some(ada));
+    P.resolve();
+  });
+
   test("a server that cannot be reached is an error with a message", () => {
     let auth = Auth.make(~initial=Auth.Authenticated(ada), ());
     let* answer = AuthClient.refresh(~path="http://127.0.0.1:1/auth", auth);

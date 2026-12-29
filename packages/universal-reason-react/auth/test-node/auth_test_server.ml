@@ -1,10 +1,11 @@
-(* The server the Node tests of AuthClient talk to. SERVER_PORT picks the port. *)
+(* The server the Node tests of AuthClient talk to. SERVER_PORT picks the port.
+   "slow ada" answers late, for tests of calls that overlap. *)
 let sign_in request =
-  Lwt.map
-    (function
-      | "ada" -> Ok { Auth.id = "ada"; role = "admin" }
-      | _ -> Error "unknown user")
-    (Dream.body request)
+  let ada = { Auth.id = "ada"; role = "admin" } in
+  Lwt.bind (Dream.body request) (function
+    | "ada" -> Lwt.return (Ok ada)
+    | "slow ada" -> Lwt.map (fun () -> Ok ada) (Lwt_unix.sleep 0.3)
+    | _ -> Lwt.return (Error "unknown user"))
 
 let () =
   Server_builder.make ~doc_root:"." ()
