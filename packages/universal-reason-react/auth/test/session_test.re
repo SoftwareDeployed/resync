@@ -28,7 +28,8 @@ let remember = (browser, header) => {
 };
 
 /* [origin] is the Origin header to send, or [None] to leave it out. */
-let send = (~origin=Some("http://" ++ host), ~body="", browser, app, method_, target) => {
+let send =
+    (~origin=Some("http://" ++ host), ~headers=[], ~body="", browser, app, method_, target) => {
   let cookie =
     switch (browser.cookies) {
     | [] => []
@@ -42,7 +43,7 @@ let send = (~origin=Some("http://" ++ host), ~body="", browser, app, method_, ta
     | None => []
     };
   let request =
-    Dream.request(~method_, ~target, ~headers=[("Host", host)] @ origin @ cookie, body);
+    Dream.request(~method_, ~target, ~headers=[("Host", host)] @ origin @ headers @ cookie, body);
   let response = Lwt_main.run(app(request));
   List.iter(remember(browser), Dream.headers(response, "Set-Cookie"));
   response;
@@ -198,6 +199,52 @@ let cross_site_posts = () => {
     send(~origin=Some("http://evil.test"), tab, app, `POST, "/auth/sign-out"),
   );
   Alcotest.(check(string))("is ignored", "ada", body(send(tab, app, `GET, "/whoami")));
+};
+
+/* What a browser and a proxy can send with a POST, and whether it is let in. */
+let same_origin = () => {
+  let app = server();
+  let post = (~origin=None, headers) =>
+    status(send(~origin, ~headers, ~body="ada", browser(), app, `POST, "/auth/sign-in"));
+  let check = (label, expected, actual) => Alcotest.(check(int))(label, expected, actual);
+  check("https page behind a proxy that ends TLS", 200, post(~origin=Some("https://app.test"), []));
+  check("the browser says same-origin", 200, post([("Sec-Fetch-Site", "same-origin")]));
+  check(
+    "the browser says cross-site, whatever Origin claims",
+    400,
+    post(~origin=Some("http://app.test"), [("Sec-Fetch-Site", "cross-site")]),
+  );
+  check(
+    "a sibling subdomain is another origin",
+    400,
+    post(~origin=Some("http://app.test"), [("Sec-Fetch-Site", "same-site")]),
+  );
+  check("Referer stands in for a missing Origin", 200, post([("Referer", "http://app.test/sign-in")]));
+  check(
+    "and for a null Origin",
+    400,
+    post(~origin=Some("null"), [("Referer", "http://evil.test/")]),
+  );
+  check("another port is another origin", 400, post(~origin=Some("http://app.test:8081"), []));
+  check("host names compare without case", 200, post(~origin=Some("http://APP.test"), []));
+  check("an Origin that is not a URL", 400, post(~origin=Some("app.test"), []));
+  /* On routes of the application, and without the session middleware. */
+  let guarded =
+    Dream.router([
+      Dream.post("/save", AuthSession.same_origin(_ => Dream.respond("saved"))),
+      Dream.get("/save", AuthSession.same_origin(_ => Dream.respond("form"))),
+    ]);
+  check(
+    "a state-changing route of the app",
+    400,
+    status(send(~origin=Some("http://evil.test"), browser(), guarded, `POST, "/save")),
+  );
+  check("from its own site", 200, status(send(browser(), guarded, `POST, "/save")));
+  check(
+    "reading stays open",
+    200,
+    status(send(~origin=Some("http://evil.test"), browser(), guarded, `GET, "/save")),
+  );
 };
 
 let guards = () => {
@@ -367,6 +414,7 @@ let () =
           Alcotest.test_case("rejected sign-in", `Quick, rejected_sign_in),
           Alcotest.test_case("separate browsers", `Quick, sessions_are_separate),
           Alcotest.test_case("cross-site posts", `Quick, cross_site_posts),
+          Alcotest.test_case("same origin", `Quick, same_origin),
           Alcotest.test_case("guards", `Quick, guards),
           Alcotest.test_case("cookie store and custom path", `Quick, other_stores_and_paths),
           Alcotest.test_case("middleware alone", `Quick, middleware_alone),

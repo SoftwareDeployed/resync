@@ -49,6 +49,18 @@ let require_role:
   ) =>
   Dream.handler;
 
+/** Middleware that lets a request change state only when this site sent it.
+    GET, HEAD and OPTIONS pass. Any other request gets 400 with an empty body
+    unless the browser marks it [Sec-Fetch-Site: same-origin], or, where that
+    header is absent, its [Origin] (or else [Referer]) names the host and port
+    of its [Host] header. A request with none of these headers gets 400.
+
+    Unlike [Dream.origin_referrer_check] it works behind a proxy that ends
+    TLS, where the page is https and the server sees plain HTTP. The proxy has
+    to pass [Host] through. Put it on your own routes that change state for the
+    signed-in user. It does not need [middleware]. */
+let same_origin: Dream.middleware;
+
 /** JSON routes under [path], which defaults to ["/auth"]:
 
     - [GET path/session] answers 200 with the current state, as the JSON of
@@ -60,9 +72,9 @@ let require_role:
       the session alone.
     - [POST path/sign-out] signs out and answers 200 with the anonymous state.
 
-    Both POST routes sit behind [Dream.origin_referrer_check], so a request
-    from another site, or with neither an Origin nor a Referer header, gets
-    400. All responses are [application/json]. */
+    Both POST routes sit behind [same_origin], so a request from another site,
+    or with neither an Origin nor a Referer header, gets 400. All responses
+    are [application/json]. */
 let routes:
   (
     ~path: string=?,

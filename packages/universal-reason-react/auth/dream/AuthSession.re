@@ -61,13 +61,56 @@ let require_role = (~role, ~redirect_to=?, handler) =>
     }
   );
 
+/* The host and port of a URL or of a Host header. */
+let authority = text => {
+  let uri = Uri.of_string(text);
+  Option.map(host => (String.lowercase_ascii(host), Uri.port(uri)), Uri.host(uri));
+};
+
+/* Did this site send the request? The browser's own verdict is exact where it
+   is sent. Without it, compare the page the request came from with the Host
+   it was sent to. Schemes are compared only when this server ends TLS itself:
+   behind a proxy that ends TLS it sees plain HTTP for an https page, which is
+   why Dream.origin_referrer_check cannot be used here. */
+let from_this_site = request =>
+  switch (Dream.header(request, "Sec-Fetch-Site")) {
+  | Some("same-origin" | "none") => true
+  | Some(_) => false
+  | None =>
+    let source =
+      switch (Dream.header(request, "Origin")) {
+      | Some("null")
+      | None => Dream.header(request, "Referer")
+      | origin => origin
+      };
+    switch (source, Dream.header(request, "Host")) {
+    | (Some(source), Some(host)) =>
+      switch (authority(source), authority("//" ++ host)) {
+      | (Some(page), Some(server)) =>
+        let downgraded =
+          Dream.tls(request) && Uri.scheme(Uri.of_string(source)) == Some("http");
+        page == server && !downgraded;
+      | _ => false
+      }
+    | _ => false
+    };
+  };
+
+let same_origin = (inner, request) =>
+  switch (Dream.method(request)) {
+  | `GET
+  | `HEAD
+  | `OPTIONS => inner(request)
+  | _ => from_this_site(request) ? inner(request) : Dream.respond(~status=`Bad_Request, "")
+  };
+
 let respond = state => Dream.json(encode(state));
 
 let routes = (~path="/auth", ~sign_in as identify, ()) => [
   Dream.get(path ++ "/session", request => respond(state(request))),
   Dream.scope(
     path,
-    [Dream.origin_referrer_check],
+    [same_origin],
     [
       Dream.post("/sign-in", request =>
         Lwt.bind(identify(request), result =>

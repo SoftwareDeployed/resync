@@ -53,9 +53,11 @@ them.
 A state is the JSON of `Auth.auth_state_to_json`: `["Anonymous"]` or
 `["Authenticated",{"id":"u1","role":"admin"}]`.
 
-Both POST routes answer 400 to a request from another site. The check compares
-the `Origin` or `Referer` header with `Host`, so a proxy in front of the server
-has to pass `Host` through.
+Both POST routes answer 400 to a request from another site. They take the
+browser's word where it sends `Sec-Fetch-Site`, and otherwise compare the
+`Origin` or `Referer` header with `Host`. That works behind a proxy that ends
+TLS, as long as the proxy passes `Host` through. A client that is not a
+browser, such as `curl`, has to send an `Origin` header.
 
 ## Know who is asking
 
@@ -82,6 +84,16 @@ suits JSON endpoints.
 To sign somebody in from your own handler, for example after an OAuth
 callback, call `AuthSession.sign_in request user`. `AuthSession.sign_out request` ends
 the session.
+
+Put `AuthSession.same_origin` on your own routes that change something for the
+signed-in user. It answers 400 to a POST, PUT, PATCH or DELETE that another
+site sent, with the same check as the sign-in route:
+
+```ocaml
+Dream.post "/account/email"
+  (AuthSession.same_origin
+     (AuthSession.require (fun user request -> change_email user request)))
+```
 
 ## Render and hydrate
 
@@ -159,12 +171,16 @@ CREATE TABLE dream_session (
 
 - Signing in replaces the session, so a session id handed out before sign-in
   is useless afterwards.
-- The sign-in and sign-out routes only accept requests from your own site.
+- The sign-in and sign-out routes only accept requests from your own site,
+  and `AuthSession.same_origin` does the same for your routes.
 - A failed sign-in leaves the current session alone.
 - A session whose stored state cannot be read counts as anonymous.
 
 It does not check passwords, store accounts or talk to an identity provider.
 That is the `sign_in` function you pass in.
+
+Behind a proxy that ends TLS, Dream sees plain HTTP and does not mark the
+session cookie `Secure`. Have the proxy redirect HTTP to HTTPS.
 
 ## Test a server in process
 
