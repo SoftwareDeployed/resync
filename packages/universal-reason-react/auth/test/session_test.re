@@ -366,6 +366,7 @@ let same_origin = () => {
   );
   check("host names compare without case", 200, post(~origin=Some("http://APP.test"), []));
   check("an Origin that is not a URL", 400, post(~origin=Some("app.test"), []));
+  check("a page that is neither http nor https", 400, post(~origin=Some("ftp://app.test"), []));
   /* On routes of the application, and without the session middleware. */
   let guarded =
     Dream.router([

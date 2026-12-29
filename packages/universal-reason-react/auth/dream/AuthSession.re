@@ -120,8 +120,9 @@ let authority = text => {
 
 /* Did this site send the request? The browser's own verdict is exact where it
    is sent. Without it, compare the page the request came from with the Host
-   it was sent to. A port left out is the default one of the page's scheme on
-   both sides, since the browser used that scheme to reach this host.
+   it was sent to. The page has to be an http or https one. A port left out
+   is the default one of the page's scheme on both sides, since the browser
+   used that scheme to reach this host.
 
    This server's own scheme says nothing: behind a proxy that ends TLS it
    sees plain HTTP for an https page, which is why Dream.origin_referrer_check
@@ -152,7 +153,10 @@ let from_this_site = request =>
         let port = written => written == None ? default : written;
         let downgraded =
           (Dream.tls(request) || forwarded_https(request)) && scheme == Some("http");
-        page == server && port(page_port) == port(server_port) && !downgraded;
+        default != None
+        && page == server
+        && port(page_port) == port(server_port)
+        && !downgraded;
       | _ => false
       }
     | _ => false

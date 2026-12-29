@@ -67,9 +67,10 @@ let require_role:
 /** Middleware that lets a request change state only when this site sent it.
     GET, HEAD and OPTIONS pass. Any other request gets 400 with an empty body
     unless the browser marks it [Sec-Fetch-Site: same-origin], or, where that
-    header is absent, its [Origin] (or else [Referer]) names the host and port
-    of its [Host] header. A port left out is the default one of the page's
-    scheme. A request with none of these headers gets 400.
+    header is absent, its [Origin] (or else [Referer]) is an http or https
+    page on the host and port of its [Host] header. A port left out is the
+    default one of the page's scheme. A request with none of these headers
+    gets 400.
 
     Unlike [Dream.origin_referrer_check] it works behind a proxy that ends
     TLS, where the page is https and the server sees plain HTTP. The proxy has
