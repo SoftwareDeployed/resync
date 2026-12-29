@@ -18,12 +18,9 @@ external window: global = "window";
 [@mel.send] external close: socket => unit = "close";
 [@mel.scope "location"] external search: string = "search";
 [@mel.get] external data: event => string = "data";
-[@mel.get] external code: event => int = "code";
-[@mel.new] external closeEvent: (string, {. "code": int}) => event = "CloseEvent";
 [@mel.new] external message: (string, {. "data": string}) => event = "MessageEvent";
 [@mel.set] external setIdle: (global, unit => unit) => unit = "pokerIdle";
 [@mel.set] external setBust: (global, unit => unit) => unit = "pokerBust";
-[@mel.set] external setCode: (global, int) => unit = "pokerCloseCode";
 [@mel.set] external setFixture: (global, string => unit) => unit = "pokerFixture";
 [@mel.scope "crypto"] external uuid: unit => string = "randomUUID";
 let obj = value => value->Js.Json.decodeObject->Option.get;
@@ -85,7 +82,7 @@ setPrivacy(window, request => {
   | None => true
   };
   databases() |> Js.Promise.then_(dbs => Js.Promise.resolve(
-    valid && (getItem("poker.transport")->Js.Null.toOption != Some("resync") || (snapshots^ > 0 && redacted^))
+    valid && snapshots^ > 0 && redacted^
     && broadcasts^ == 0 && Array.length(dbs) == 0 && hash == ""
     && clean(code) && !Js.String.includes(~search=code, tab)
     && (expected == code ? share == None : share == Some(expected))
@@ -103,8 +100,6 @@ let watch = (target, args) => {
     let dict = obj(payload);
     switch (get(dict, "type")->Js.Json.decodeString) {
     | Some("batch") => get(dict, "messages")->Js.Json.decodeArray->Option.get->Js.Array.forEach(~f=observe(event))
-    | Some("state") => latest := Some(payload)
-    | Some("session") => credential := Js.Json.decodeString(get(dict, "token"))
     | Some("snapshot") when get(dict, "channel") != str("poker-status") =>
       Option.iter(token => credential := Js.Json.decodeString(token), Js.Dict.get(dict, "credential"));
       channel := Some(get(dict, "channel"));
@@ -116,7 +111,6 @@ let watch = (target, args) => {
     | _ => ()
     };
   };
-  listen(socket, "close", event => setCode(window, code(event)));
   listen(socket, "message", event => {
     let frame = Js.Json.parseExn(data(event));
     observe(event, frame);
@@ -126,10 +120,9 @@ let watch = (target, args) => {
       setHeld(window, true);
     };
   });
-  setIdle(window, () => switch (channel^) {
-  | None => ignore(dispatch(socket, closeEvent("close", {"code": 4001})))
-  | Some(channel) => deliver(json([|("type", str("error")), ("channel", channel), ("message", str("idle"))|]))
-  });
+  setIdle(window, () => deliver(json([|
+    ("type", str("error")), ("channel", Option.get(channel^)), ("message", str("idle"))
+  |])));
   let snapshot = () => {
     obj(Option.get(latest^))->Js.Dict.entries
     ->Js.Array.filter(~f=((key, _)) => key != "credential")
@@ -137,10 +130,7 @@ let watch = (target, args) => {
   };
   setBust(window, () => {
     let frame = snapshot();
-    let state = switch (channel^) {
-    | None => frame
-    | Some(_) => obj(get(obj(get(frame, "payload")), "state"))
-    };
+    let state = obj(get(obj(get(frame, "payload")), "state"));
     let game = obj(get(state, "game"));
     let players = get(game, "players")->Js.Json.decodeArray->Option.get;
     let hero = obj(players[0]);

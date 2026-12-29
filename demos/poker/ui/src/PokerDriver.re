@@ -22,37 +22,6 @@ type callbacks = {
 module Browser = {
   module Session = PokerSession.Session;
   [@mel.scope "window"] external statusLoaded: Js.Undefined.t(unit => unit) = "pokerStatusLoaded";
-  type meta;
-  [@mel.scope "document"] external query: string => Js.Null.t(meta) = "querySelector";
-  [@mel.get] external content: meta => string = "content";
-  [@mel.scope "location"] external reload: unit => unit = "reload";
-
-  let resync = lazy({
-    let override = try (PokerSession.Browser.getItem("poker.transport")->Js.Null.toOption) {
-    | _ => None
-    };
-    switch (override) {
-    | Some("resync") => true
-    | Some("bridge") => false
-    | _ => switch (query("meta[name=poker-transport]")->Js.Null.toOption) {
-      | Some(meta) => content(meta) == "resync"
-      | None => false
-      }
-    };
-  });
-
-  let bridge = (ui: callbacks) => {
-    let stream = PokerStreamClient.connect(
-      ~onOpen=() => (),
-      ~onState=(game, room) => {ui.state(game, room); ui.phase(Playable)},
-      ~onClock=ui.clock, ~onStatus=ui.status, ~onArchive=ui.archive,
-      ~onThinking=ui.thinking, ~onDecision=ui.decision, ~onServerError=ui.notice,
-      ~onDisconnected=reason => ui.phase(Disconnected(reason)),
-    );
-    {send: intent => stream.sendJson(PokerIntent.encode(intent)), host: () => PokerStreamClient.host(stream),
-     reconnect: reload, close: stream.close};
-  };
-
   let store = (ui: callbacks) => {
     let owner = Client.owner();
     UseQuery.initCacheWithOwner(owner);
@@ -150,9 +119,7 @@ module Browser = {
       } else if (playable^ && started^) {
         returnFirst();
       } else {start(admission)};
-    /* Deliberate first-admission difference: the bridge clears a saved
-       credential before trying the initial link. A denied Resync join
-       preserves the old seat for an explicit Reconnect. */
+    /* A denied initial invite must leave the saved seat available to Reconnect. */
     let invite = () => Session.takeInvite(~attached=(shared^ || Session.load() != None),
       ~join=code => if (attaching^ || commandPending()) {pendingInvite := Some(code)} else {switchTable(Join(code))},
       ~onServerError=message => if (playable^ || attaching^) {ui.notice(message)} else {
@@ -181,6 +148,6 @@ module Browser = {
 };
 
 [@melange_only]
-let connect = ui => Lazy.force(Browser.resync) ? Browser.store(ui) : Browser.bridge(ui);
+let connect = ui => Browser.store(ui);
 [@native_only]
 let connect = (_: callbacks): t => invalid_arg("Poker bindings require a browser");

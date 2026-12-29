@@ -89,9 +89,9 @@ let seconds = ms => (ms + 999) / 1000;
 let duration = ms => string_of_int(seconds(ms)) ++ "s";
 
 [@react.component]
-let make = (~clock: PokerStreamClient.clock, ~mine: bool, ~alerts: bool, ~requestTime) => {
-  let (now, setNow) = React.useState(PokerStreamClient.now);
-  React.useEffect0(() => tick(() => setNow(_ => PokerStreamClient.now())));
+let make = (~clock: PokerView.clock, ~mine: bool, ~alerts: bool, ~requestTime) => {
+  let (now, setNow) = React.useState(PokerView.now);
+  React.useEffect0(() => tick(() => setNow(_ => PokerView.now())));
   let elapsed = max(0, int_of_float(now -. clock.receivedAt));
   let left = max(0, clock.remainingMs - elapsed);
   let owner = mine && clock.turn > 0;

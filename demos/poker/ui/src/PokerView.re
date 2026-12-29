@@ -416,7 +416,6 @@ module Decode = {
   };
 
   type message =
-    | Session(option(string))
     | Archive(array(PokerArchive.summary))
     | Replay(int, int, unit => array((snapshot, option(decisionEvent))))
     | State(snapshot, option(clock))
@@ -439,15 +438,6 @@ module Decode = {
       State({table, room: room(dict, table)}, clock(dict));
     | "clock" => Clock(clock(dict))
     | "status" => Status(status(data))
-    | "session" =>
-      let token = required(data, "token");
-      if (Js.Json.test(token, Js.Json.Null)) {
-        Session(None);
-      } else {
-        let token = text(43, "session.token", token);
-        if (!PokerSession.Session.validToken(token)) {fail("Invalid session token")};
-        Session(Some(token));
-      };
     | "archive" => Archive(field(data, "hands", array(summary)))
     | "replay" =>
       let id = field(data, "requestId", integer(1));

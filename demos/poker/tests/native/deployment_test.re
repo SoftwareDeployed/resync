@@ -91,7 +91,6 @@ let check = prefix => {
     let html = waitForPage(100);
     expect(html, "href=\"" ++ prefix ++ "/style.css\"");
     expect(html, "src=\"" ++ prefix ++ "/app.js\"");
-    expect(html, "name=\"poker-transport\" content=\"bridge\"");
     if (prefix == "") {
       assert(!contains(html, "id=\"resync-mount\""));
     } else {
