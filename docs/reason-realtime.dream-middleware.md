@@ -480,7 +480,12 @@ let runtime = Middleware.create(~participants, ~adapter, ~resolve_subscription, 
 * Terminal scoped error messages are invalid_attach, denied, busy, revoked,
   idle, resync, left or replaced. Siblings survive logical termination.
   Only ping renews the 15 s lease from first private select (override lease_ms);
-  expiry closes with 4000. Strict FIFO overflow (50 pending frames or 16 MiB),
+  expiry closes with 4000. A ping is read and answered while a command is
+  still running, so a commit that outlasts the lease does not cost a pinging
+  client its socket. Other inputs wait behind the running one in arrival
+  order. Once 32 inputs or 1 MiB are waiting, the server stops reading,
+  pings included, until the running input finishes; the input that reaches a
+  mark is kept, so 1 MiB plus one frame can wait. Strict FIFO overflow (50 pending frames or 16 MiB),
   aggregate staged output above 16 MiB, timeout or failed write closes with 1011. A physical close affects all
   subscriptions, not an in-flight commit.
 
