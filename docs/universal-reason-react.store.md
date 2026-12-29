@@ -437,6 +437,14 @@ module Items = (val StoreBuilder.buildCrud(~owner, itemsInput));
   IndexedDB ledgers and cross-tab broadcasts. Never reuse another user's
   ledger for a new identity.
 
+#### API history: session streams
+
+**Breaking change:** the public `RealtimeClient.Socket.openStream` API was
+removed. For server-authoritative sessions use a private store binding on
+`/_events` with a Dream participant. This is not a raw frame transport:
+the server must support select, attach, snapshots and ordered commands.
+See [River Room](../demos/poker/README.md#realtime-poker) for an example.
+
 #### Private, online-only sessions
 
 Use `buildSynced` with this optional argument to **`withSync`** when the server
