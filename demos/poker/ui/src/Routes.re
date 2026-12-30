@@ -23,5 +23,10 @@ let router: UniversalRouter.t(unit) =
         (),
       ),
     ~notFound=(module NotFoundPage),
-    [UniversalRouter.index(~id="home", ~page=(module HomePageWrapper), ())],
+    RouteTree.routes(
+      ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
+        ~id, ~path, ~middleware, ~page=(module HomePageWrapper), [], (),
+      ),
+      (),
+    ),
   );

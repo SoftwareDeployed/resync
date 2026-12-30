@@ -3,11 +3,25 @@ module NotFoundPage = {
     <div> {React.string("404 - Page not found")} </div>;
 };
 
+[@melange_only]
 module HomePageComponent = {
   let make = (~params as _, ~searchParams as _, ()) => <HomePage />;
 };
 
-let router: UniversalRouter.t(VideoChatStore.t) =
+/* Dream serves a shell. Media capture and room components are browser-only. */
+[@native_only]
+module HomePageComponent = {
+  let make = (~params as _, ~searchParams as _, ()) => React.null;
+};
+[@native_only]
+module RoomPage = HomePageComponent;
+
+[@native_only]
+type state = unit;
+[@melange_only]
+type state = VideoChatStore.t;
+
+let router: UniversalRouter.t(state) =
   UniversalRouter.create(
     ~document=UniversalRouter.document(
       ~title="Video Chat",
@@ -16,18 +30,13 @@ let router: UniversalRouter.t(VideoChatStore.t) =
       (),
     ),
     ~notFound=(module NotFoundPage),
-    [
-      UniversalRouter.index(
-        ~id="home",
-        ~page=(module HomePageComponent),
-        (),
+    RouteTree.routes(
+      ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
+        ~id, ~path, ~middleware, ~page=(module HomePageComponent), [], (),
       ),
-      UniversalRouter.route(
-        ~id="room",
-        ~path="room/:roomId",
-        ~page=(module RoomPage),
-        [],
-        (),
+      ~room=(~id, ~path, ~middleware) => UniversalRouter.route(
+        ~id, ~path, ~middleware, ~page=(module RoomPage), [], (),
       ),
-    ],
+      (),
+    ),
   );

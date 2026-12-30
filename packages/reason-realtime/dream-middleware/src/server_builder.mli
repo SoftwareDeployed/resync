@@ -40,9 +40,10 @@ val asset_bindings : doc_root:string -> (UniversalRouter.Endpoint.t * Dream.hand
 val health_binding : UniversalRouter.Endpoint.t * Dream.handler
 val realtime_binding : Middleware.t -> UniversalRouter.Endpoint.t * Dream.handler
 
-(** Bind explicitly mounted public resources, leaving page handlers to the app. *)
+(** Bind public resources and, if supplied, the app's page handler in tree order. *)
 val with_providers :
   router:'state UniversalRouter.t ->
+  ?page:Dream.handler ->
   ?middleware:(string * Dream.middleware) list ->
   (UniversalRouter.Endpoint.t * Dream.handler) list -> t -> t
 

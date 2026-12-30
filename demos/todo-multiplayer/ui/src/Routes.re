@@ -29,18 +29,13 @@ let router: UniversalRouter.t(serverState) =
       (),
     ),
     ~notFound=(module NotFoundPage),
-    [
-      UniversalRouter.index(
-        ~id="home",
-        ~page=(module HomePageComponent),
-        (),
+    RouteTree.routes(
+      ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
+        ~id, ~path, ~middleware, ~page=(module HomePageComponent), [], (),
       ),
-      UniversalRouter.route(
-        ~id="list",
-        ~path=":listId",
-        ~page=(module HomePageComponent),
-        [],
-        (),
+      ~list=(~id, ~path, ~middleware) => UniversalRouter.route(
+        ~id, ~path, ~middleware, ~page=(module HomePageComponent), [], (),
       ),
-    ],
+      (),
+    ),
   );

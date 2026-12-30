@@ -1,0 +1,12 @@
+(executable
+ (name RouteManifest)
+ (libraries route_manifest_gen)
+ (modes native))
+
+(rule
+ (targets RouteHandles.re RouteHandles.rei RouteTree.re RoutesRegistry.re routes.json)
+ (action (run %{exe:RouteManifest.exe})))
+
+(alias
+ (name routes)
+ (deps routes.json))

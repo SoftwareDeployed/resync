@@ -22,7 +22,14 @@
 
 (rule
  (targets routes.json)
- (deps (:chat ../../../../demos/llm-chat/routes/routes.json))
- (action (run %{exe:Collect.exe} %{chat} %{env:RESYNC_REV=local})))
+ (deps
+  (:manifests
+   ../../../../demos/llm-chat/routes/routes.json
+   ../../../../demos/poker/routes/routes.json
+   ../../../../demos/todo/routes/routes.json
+   ../../../../demos/video-chat/routes/routes.json
+   ../../../../demos/todo-multiplayer/routes/routes.json
+   ../../../../demos/ecommerce/routes/routes.json))
+ (action (run %{exe:Collect.exe} %{env:RESYNC_REV=local} %{manifests})))
 
 (alias (name edge) (deps matcher.mjs routes.json))

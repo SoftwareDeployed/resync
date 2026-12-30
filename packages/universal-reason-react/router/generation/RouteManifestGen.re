@@ -3,7 +3,7 @@
 module R = UniversalRouter;
 type method_ = Get | Post | Put | Patch | Delete | Head | WebSocket | Static;
 type provider = Health | Assets | Realtime;
-type target = Page(string) | Handler(method_, string);
+type target = Page(string) | Handler(method_, string) | Bound(method_, bool, bool);
 type node =
   | Provider(provider)
   | Group(string, list(string), list(node))
@@ -11,10 +11,15 @@ type node =
 
 let provider = p => Provider(p);
 let group = (~path="", ~middleware=[], children) => Group(path, middleware, children);
-let page = (name, path, ~params=[], ~component, ()) =>
+let page = (name, path, ~params=[], ~component="", ()) =>
   Leaf(name, path, params, Page(component), false);
 let http = (name, verb, path, ~params=[], ~handler, ~sameOrigin=false, ()) =>
   Leaf(name, path, params, Handler(verb, handler), sameOrigin);
+
+/* Late-bound handlers capture server resources (e.g. a poker store).
+   Test endpoints participate in validation but never in the public JSON. */
+let bind = (name, verb, path, ~params=[], ~testOnly=false, ~refresh=false, ()) =>
+  Leaf(name, path, params, Bound(verb, testOnly, refresh), false);
 
 let constructor = fun
   | Get => "get" | Post => "post" | Put => "put" | Patch => "patch"
@@ -47,10 +52,15 @@ let quote = s => Printf.sprintf("%S", s);
 let handle = (impl, intf, name, path, verb, params) => {
   let args = join(params, ((key, _)) => "~" ++ key);
   let labels = params == [] ? "" : args ++ ", ";
-  let types = join(params, ((key, codec)) => "~" ++ key ++ ": " ++ codec ++ ".t");
+  let types = join(params, ((key, codec)) =>
+    "~" ++ key ++ ": " ++ (codec == "Segment" || codec == "Uuid" ? "string" : codec ++ ".t"));
   let signature = params == [] ? "unit" : "(" ++ types ++ ", unit)";
   let values = join(params, ((key, codec)) =>
-    Printf.sprintf("(%S, segment(%s.toString(%s)))", key, codec, key));
+    switch (codec) {
+    | "Segment" => Printf.sprintf("(%S, segment(%s))", key, key)
+    | "Uuid" => Printf.sprintf("(%S, StoreChannel.isValidUuid(%s) ? %s : invalid_arg(\"Invalid UUID\"))", key, key, key)
+    | _ => Printf.sprintf("(%S, segment(%s.toString(%s)))", key, codec, key)
+    });
   Printf.bprintf(impl, "module %s = {\n  let endpoint = UniversalRouter.%s(%S);\n", name, constructor(verb), path);
   Printf.bprintf(intf, "module %s: {\n  let endpoint: UniversalRouter.Endpoint.t;\n", name);
   Printf.bprintf(impl, "  let path = (%s()) => UniversalRouter.buildPath(~patternSegments=UniversalRouter.routeSegments(endpoint.path), ~params=[%s], ());\n", labels, values);
@@ -66,10 +76,12 @@ let compile = (~app, nodes) => {
   let intf = Buffer.create(512);
   let tree = Buffer.create(512);
   let registry = Buffer.create(512);
-  Buffer.add_string(impl, "let segment = value => UniversalRouter.validSegment(value) ? value : invalid_arg(\"Invalid encoded route parameter\");\n");
+  let views = ref([]);
+  let bound = ref([]);
+  let hasSegment = ref(false);
   let routes = ref([]);
   let seen = ref([]);
-  let add = (name, path, methodName, kind, params, sameOrigin) => {
+  let add = (~testOnly=false, ~refresh=false, name, path, methodName, kind, params, sameOrigin) => {
     if (List.exists(((id, _, _)) => id == name, seen^)) {
       invalid_arg("Duplicate route name: " ++ name);
     };
@@ -79,19 +91,21 @@ let compile = (~app, nodes) => {
       };
     }, seen^);
     seen := [(name, path, methodName), ...seen^];
+    let capability = kind == "websocket" ? "socket" : refresh ? "refresh" : "http";
     let fields = [
+      ("capability", `String(capability)),
       ("id", `String(name)), ("method", `String(methodName)),
       ("path", `String(path)), ("kind", `String(kind)),
       ("params", `Assoc(List.map(((k, v)) => (k, `String(v)), params))),
       ("origin", `String(sameOrigin ? "required" : "if-present")),
     ];
-    routes := [`Assoc(fields), ...routes^];
+    if (!testOnly) {routes := [`Assoc(fields), ...routes^];};
   };
-  let addEndpoint = (name, path, e: R.Endpoint.t, params, sameOrigin) => {
+  let addEndpoint = (~testOnly=false, ~refresh=false, name, path, e: R.Endpoint.t, params, sameOrigin) => {
     let kind = switch (e.kind) {
     | Http => "http" | WebSocket => "websocket" | Static => "static"
     };
-    add(name, path, R.Endpoint.methodName(e), kind, params, sameOrigin);
+    add(~testOnly, ~refresh, name, path, R.Endpoint.methodName(e), kind, params, sameOrigin);
   };
   let rec visit = (prefix, guards, node) => {
     let middleware = "~middleware=[" ++ join(guards, quote) ++ "]";
@@ -119,33 +133,63 @@ let compile = (~app, nodes) => {
       identifier(~upper=true, name);
       if (!String.starts_with(suffix, ~prefix="/")) {invalid_arg(suffix);};
       let path = absolute(suffix);
-      let verb = switch (target) { | Page(_) => Get | Handler(verb, _) => verb };
+      let verb = switch (target) { | Page(_) => Get | Handler(verb, _) | Bound(verb, _, _) => verb };
       R.validatePattern(~staticFiles=verb == Static, path);
       checkParams(path, params);
+      if (List.exists(((_, codec)) => codec != "Uuid", params) && !hasSegment^) {
+        Buffer.add_string(impl, "let segment = value => UniversalRouter.validSegment(value) ? value : invalid_arg(\"Invalid encoded route parameter\");\n");
+        hasSegment := true;
+      };
       handle(impl, intf, name, path, verb, params);
       switch (target) {
       | Page(component) =>
-        identifier(~upper=true, component);
         add(name, path, "GET", "page", params, false);
-        Printf.bprintf(tree, "  UniversalRouter.route(~id=%S, ~path=RouteHandles.%s.endpoint.path, %s, ~page=(module %s), [], ()),\n", String.uncapitalize_ascii(name), name, middleware, component);
-      | Handler(_, handler) =>
-        switch (String.split_on_char('.', handler)) {
-        | [owner, fn] => identifier(~upper=true, owner); identifier(~upper=false, fn)
-        | _ => invalid_arg("Expected Module.handler")
+        let id = String.uncapitalize_ascii(name);
+        if (component == "") {
+          views := ["~" ++ id, ...views^];
+          Printf.bprintf(tree, "  %s(~id=%S, ~path=RouteHandles.%s.endpoint.path, %s),\n", id, id, name, middleware);
+        } else {
+          identifier(~upper=true, component);
+          Printf.bprintf(tree, "  UniversalRouter.route(~id=%S, ~path=RouteHandles.%s.endpoint.path, %s, ~page=(module %s), [], ()),\n", id, name, middleware, component);
         };
+      | Handler(_) | Bound(_) =>
         let endpoint = switch (verb) {
         | Get => R.get(path) | Post => R.post(path) | Put => R.put(path)
         | Patch => R.patch(path) | Delete => R.delete(path) | Head => R.head(path)
         | WebSocket => R.websocket(path) | Static => R.staticFiles(path)
         };
-        addEndpoint(name, path, endpoint, params, sameOrigin);
-        Printf.bprintf(tree, "  UniversalRouter.resource(%s, RouteHandles.%s.endpoint),\n", middleware, name);
-        Printf.bprintf(registry, "  (RouteHandles.%s.endpoint, request => ", name);
-        List.iter(((key, codec)) =>
-          Printf.bprintf(registry, "switch (%s.parse(Dream.param(request, %S))) { | None => Dream.empty(`Not_Found) | Some(%s) => ", codec, key, key), params);
-        Printf.bprintf(registry, "%s(%srequest)%s),\n", handler,
-          String.concat("", List.map(((key, _)) => "~" ++ key ++ ", ", params)),
-          String.make(List.length(params), '}'));
+        let (testOnly, refresh) = switch (target) {
+        | Bound(_, hidden, invalidate) => (hidden, invalidate)
+        | _ => (false, false)
+        };
+        addEndpoint(~testOnly, ~refresh, name, path, endpoint, params, sameOrigin);
+        Printf.bprintf(tree, "  UniversalRouter.resource(%s, %sRouteHandles.%s.endpoint),\n", middleware,
+          testOnly ? "~visibility=UniversalRouter.TestOnly, " : "", name);
+        switch (target) {
+        | Bound(_, false, _) =>
+          let label = String.uncapitalize_ascii(name);
+          bound := ["~" ++ label, ...bound^];
+          Printf.bprintf(registry, "  (RouteHandles.%s.endpoint, %s),\n", name, label);
+        | Handler(_, handler) =>
+          switch (String.split_on_char('.', handler)) {
+          | [owner, fn] => identifier(~upper=true, owner); identifier(~upper=false, fn)
+          | _ => invalid_arg("Expected Module.handler")
+          };
+          Printf.bprintf(registry, "  (RouteHandles.%s.endpoint, request => ", name);
+          List.iter(((key, codec)) => {
+            let raw = Printf.sprintf("Dream.param(request, %S)", key);
+            let parsed = switch (codec) {
+            | "Segment" => Printf.sprintf("UniversalRouter.validSegment(%s) ? Some(%s) : None", raw, raw)
+            | "Uuid" => Printf.sprintf("StoreChannel.isValidUuid(%s) ? Some(%s) : None", raw, raw)
+            | _ => codec ++ ".parse(" ++ raw ++ ")"
+            };
+            Printf.bprintf(registry, "switch (%s) { | None => Dream.empty(`Not_Found) | Some(%s) => ", parsed, key);
+          }, params);
+          Printf.bprintf(registry, "%s(%srequest)%s),\n", handler,
+            String.concat("", List.map(((key, _)) => "~" ++ key ++ ", ", params)),
+            String.make(List.length(params), '}'));
+        | _ => ()
+        };
       };
     };
   };
@@ -156,8 +200,8 @@ let compile = (~app, nodes) => {
   {
     handles: Buffer.contents(impl),
     interface_: Buffer.contents(intf),
-    tree: "let routes = () => [\n" ++ Buffer.contents(tree) ++ "];\n",
-    registry: "let bindings = [\n" ++ Buffer.contents(registry) ++ "];\n",
+    tree: "let routes = (" ++ String.concat(", ", List.rev(["()", ...views^])) ++ ") => [\n" ++ Buffer.contents(tree) ++ "];\n",
+    registry: "let bindings = (" ++ String.concat(", ", List.rev(["()", ...bound^])) ++ ") => [\n" ++ Buffer.contents(registry) ++ "];\n",
     json: Yojson.Safe.pretty_to_string(json) ++ "\n",
   };
 };

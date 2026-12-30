@@ -27,6 +27,10 @@ let () = {
     ~params=[("id", "ItemId")], ~component="Page", ())]));
   rejects([http("Files", Static, "/assets/**", ~handler="Files.serve", ()),
     page("Shadowed", "/assets", ~component="Page", ())]);
+  let restricted = bind("Reset", Post, "/api/test/reset", ~testOnly=true, ());
+  let mixed = compile(~app="test", [home, restricted]);
+  assert(mixed.json == compile(~app="test", [home]).json);
+  rejects([restricted, bind("PublicReset", Post, "/api/test/reset", ())]);
   rejects([home, home]);
   rejects([save, http("Other", Post, "/:key", ~params=[("key", "Id")], ~handler="X.run", ())]);
   rejects([page("Missing", "/:id", ~component="Page", ())]);
