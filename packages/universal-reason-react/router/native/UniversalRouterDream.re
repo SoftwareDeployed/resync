@@ -118,8 +118,8 @@ let matchRequest = (~router, ~basePath, request) =>
     (),
   );
 
-/* A page that declares middleware is served only through the compiled route
-   Dream selected for it, at its mount. The handler matches again and may find
+/* A page with middleware, its own or a group's, is served only through the
+   compiled route Dream selected for it, at its mount. The handler matches again and may find
    another page, or the same one under another base path; what the middleware
    decided does not cover those. */
 let mayServe = (~router: UniversalRouter.t('state), ~basePath, request,
@@ -147,7 +147,7 @@ let mayServe = (~router: UniversalRouter.t('state), ~basePath, request,
       Dream.warning(log =>
         log(
           ~request,
-          "Not serving %s: it declares middleware (%s), which runs only on the route that UniversalRouterDream.routes or mount compiles for it.",
+          "Not serving %s: its middleware (%s) runs only on the route that UniversalRouterDream.routes or mount compiles for it.",
           pattern,
           String.concat(", ", declared),
         )

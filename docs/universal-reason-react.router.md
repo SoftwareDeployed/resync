@@ -242,7 +242,9 @@ let () =
   ]);
 ```
 
-This mount runs no page middleware, and `handler` by itself does not serve a page that declares `~middleware`. For such pages, compile the router with `UniversalRouterDream.routes` or `UniversalRouterDream.mount` and pass the middleware by name.
+This mount runs no page middleware. `handler` by itself does not serve a page that declares `~middleware`, or that sits under a group that does. Compile such a router with `UniversalRouterDream.routes` and pass the middleware by name: it serves the page Dream selected and tries no other base path.
+
+`UniversalRouterDream.mount` runs the middleware too, but calls a page function you supply. If that function is `handler`, it still tries each prefix of the path as a base path, longest first. An index page would then be served for `/private` at base path `/private`, ahead of the page at `/private`, unless `getServerState` rejects base paths the app does not serve.
 
 ### Server Entry Module
 
