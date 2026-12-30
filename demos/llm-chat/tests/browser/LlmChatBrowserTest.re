@@ -2085,10 +2085,13 @@ let runReconnectionScenario = (~browser, ~baseUrl, ~serverRef) => {
                       serverRef := None;
                       Js.log("Reconnection: server stopped");
                       let msgId = UUID.make();
+                      /* A plain psql session has no chat owner set, and the
+                         column default reads it. `local` is the visitor of a
+                         server that is not deployed (Visitor.ml). */
                       let sql =
-                        "INSERT INTO messages (id, thread_id, role, content) VALUES ('"
+                        "INSERT INTO messages (id, owner_key, thread_id, role, content) VALUES ('"
                         ++ msgId
-                        ++ "', '"
+                        ++ "', 'local', '"
                         ++ threadId
                         ++ "', 'assistant', 'Message while disconnected')";
                       execSql(sql);
