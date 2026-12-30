@@ -76,12 +76,17 @@ let streamReactApp = (responseStream, reactElement) => {
    request path without the segments the pattern matched.
 
    The route attaches a fresh selection to the request Dream routed, before
-   its middleware runs. The selection is confirmed only while the page handler
-   runs, which it does once every middleware has passed that request on. */
+   its middleware runs. The selection counts while a page handler of that
+   dispatch is running, which happens once every middleware has passed that
+   request on, and never after the dispatch has settled. Passing one request
+   through two dispatches at the same time is not supported. */
 type selection = {
   registration: UniversalRouter.registration,
   mount: string,
-  mutable confirmed: bool,
+  /* Page handlers of this dispatch that are running. */
+  mutable serving: int,
+  /* The dispatch has settled. */
+  mutable finished: bool,
 };
 
 let selectedRoute: Dream.field(selection) =
@@ -89,7 +94,7 @@ let selectedRoute: Dream.field(selection) =
 
 let confirmedSelection = request =>
   switch (Dream.field(request, selectedRoute)) {
-  | Some(selection) when selection.confirmed => Some(selection)
+  | Some(selection) when selection.serving > 0 && !selection.finished => Some(selection)
   | _ => None
   };
 
@@ -274,12 +279,12 @@ let compileRoutes = (
       let page = Option.get(pageHandler);
       let serve = request =>
         switch (Dream.field(request, selectedRoute)) {
-        | Some(selection) when selection.registration === r =>
-          selection.confirmed = true;
+        | Some(selection) when selection.registration === r && !selection.finished =>
+          selection.serving = selection.serving + 1;
           Lwt.finalize(
             () => page(request),
             () => {
-              selection.confirmed = false;
+              selection.serving = selection.serving - 1;
               Lwt.return_unit;
             },
           );
@@ -309,8 +314,15 @@ let compileRoutes = (
     let serve = switch (r.target) {
     | None => request => {
         let mount = mountOf(~pattern=r.pattern, request);
-        Dream.set_field(request, selectedRoute, {registration: r, mount, confirmed: false});
-        serve(request);
+        let selection = {registration: r, mount, serving: 0, finished: false};
+        Dream.set_field(request, selectedRoute, selection);
+        Lwt.finalize(
+          () => serve(request),
+          () => {
+            selection.finished = true;
+            Lwt.return_unit;
+          },
+        );
       }
     | Some(_) => serve
     };

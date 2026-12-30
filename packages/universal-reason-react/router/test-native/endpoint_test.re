@@ -348,3 +348,80 @@ let () = {
   let borrowed = UniversalRouterDream.mount(~router=lookalike, ~page, []);
   assert(visit(borrowed, "/private") == 404 && loaded^ == []);
 };
+
+/* A selection belongs to the dispatch that made it, for as long as a page
+   handler of that dispatch is running. */
+let () = {
+  let router: t(unit) = create([
+    route(~id="account", ~path="account/:id", ~middleware=["swap"], ~page=(module Example), [], ()),
+    route(~id="twice", ~path="twice", ~middleware=["both"], ~page=(module Example), [], ()),
+    route(~id="late", ~path="late", ~middleware=["detach"], ~page=(module Example), [], ()),
+    route(~id="again", ~path="again", ~middleware=["after"], ~page=(module Example), [], ()),
+  ]);
+  let loaded = ref([]);
+  let app = UniversalRouterDream.app(
+    ~router,
+    ~getServerState=context => {
+      loaded := [Params.find("id", context.params), ...loaded^];
+      Lwt.return(UniversalRouterDream.Redirect({location: "/ok", permanent: false}));
+    },
+    ~render=(~context as _, ~serverState as _, ()) => React.null,
+    (),
+  );
+  let handler = UniversalRouterDream.handler(~app);
+  /* Refuses bob, and hands bob's refused request on when alice asks. */
+  let kept = ref(None);
+  let swap = (next, request) =>
+    switch (Dream.param(request, "id")) {
+    | "bob" =>
+      kept := Some(request);
+      Dream.empty(`Forbidden);
+    | _ => next(Option.get(kept^))
+    };
+  /* Goes on twice at once. The first page handler waits until the second
+     has finished. */
+  let (held, release) = Lwt.wait();
+  let calls = ref(0);
+  /* Starts the next handler, does not wait for it, and answers itself. */
+  let (late, resume) = Lwt.wait();
+  let detached = ref(Lwt.return(Dream.response("")));
+  let detach = (next, request) => {
+    detached := next(request);
+    Dream.empty(`Accepted);
+  };
+  /* Passes the request on, and calls the handler itself when that returns. */
+  let after = (next, request) => Lwt.bind(next(request), _served => handler(request));
+  let page = request =>
+    switch (Dream.target(request)) {
+    | "/twice" =>
+      incr(calls);
+      calls^ == 1 ? Lwt.bind(held, () => handler(request)) : handler(request);
+    | "/late" => Lwt.bind(late, () => handler(request))
+    | _ => handler(request)
+    };
+  let both = (next, request) => {
+    let first = next(request);
+    Lwt.bind(next(request), _second => {
+      Lwt.wakeup(release, ());
+      first;
+    });
+  };
+  let routes = UniversalRouterDream.mount(~router, ~page,
+    ~middleware=[("swap", swap), ("both", both), ("detach", detach), ("after", after)], []);
+  let visit = target => {
+    loaded := [];
+    Dream.router(routes, Dream.request(~method_=`GET, ~target, ""))
+    |> Lwt_main.run |> Dream.status |> Dream.status_to_int;
+  };
+  assert(visit("/account/bob") == 403);
+  assert(visit("/account/alice") == 404 && loaded^ == []);
+  assert(visit("/twice") == 303 && List.length(loaded^) == 2);
+  /* The page was served once. The second call is no page handler of the route. */
+  assert(visit("/again") == 404 && List.length(loaded^) == 1);
+  /* The dispatch settles with the answer of the middleware. The page handler
+     it left running is not served afterwards. */
+  assert(visit("/late") == 202 && loaded^ == []);
+  Lwt.wakeup(resume, ());
+  let afterwards = detached^ |> Lwt_main.run |> Dream.status |> Dream.status_to_int;
+  assert(afterwards == 404 && loaded^ == []);
+};
