@@ -1,5 +1,6 @@
 (test
  (name endpoint_test)
  (modes native)
- (libraries universal_reason_react_router_native dream lwt.unix)
+ (deps ../edge/routes.json ../edge/transport.json)
+ (libraries universal_reason_react_router_native dream lwt.unix yojson)
  (preprocess (pps ppx_platform server-reason-react.melange_ppx)))

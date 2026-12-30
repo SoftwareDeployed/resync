@@ -6,6 +6,21 @@ let rejects = f =>
   | _ => failwith("Expected invalid route or parameter")
   };
 
+let () = {
+  open Yojson.Safe.Util;
+  let routes = Yojson.Safe.from_file("../edge/routes.json");
+  let transport = Yojson.Safe.from_file("../edge/transport.json");
+  let events = member("events", transport);
+  assert(events == `String("/_events"));
+  assert(member("revision", transport) == member("revision", routes));
+  let poker = routes |> member("apps") |> member("poker") |> to_list;
+  assert(List.exists(route =>
+    member("path", route) == events &&
+    member("method", route) == `String("GET") &&
+    member("kind", route) == `String("websocket") &&
+    member("capability", route) == `String("socket"), poker));
+};
+
 module Example = {
   let make = (~params as _, ~searchParams as _, ()) => React.null;
 };

@@ -2,7 +2,7 @@
 
 (library
  (name poker_browser_test)
- (modules PokerProbe PokerBrowserTest PokerTestServer PokerAdmission)
+ (modules PokerProbe PokerBrowserTest PokerTestServer PokerMount PokerAdmission)
  (wrapped false)
  (libraries melange.js playwright_js)
  (modes melange)

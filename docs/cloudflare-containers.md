@@ -45,6 +45,38 @@ other root-relative resources, form actions, HTTP redirects and socket paths.
 Readiness probes target the sibling of the mounted `_events` endpoint.
 The mounted storefront expects the chat app under the sibling `llm-chat` path.
 
+## Poker WebSockets
+
+Deploy the generated matcher, `routes.json`, `transport.json` and Worker
+configuration at the same revision. Poker registers `GET /_events` as a
+WebSocket. Forward the **whole socket** (e.g. `/demos/poker/_events` →
+`/_events`) to the table's named Dream instance, just like the bridge.
+Never send it to the optional snapshot hub, even for a socket that also
+subscribes to public status. The stateless edge transport refuses private
+selections. `RealtimeHub` can answer pings itself; its pong proves nothing
+about Dream or the game session.
+
+At root and under `/demos/poker`, the native deployment test checks the
+server-rendered mount marker (absent at root), asset references, upstream
+asset and readiness routes, and both WebSocket upgrades. It does not run
+the hydrated page's socket or readiness requests.
+
+The local poker Chromium suite runs the hydrated page through a loopback
+proxy that strips `/demos/poker`. It checks mounted assets, both upgrade
+paths, the store's sibling readiness probe (the bridge opens directly)
+and a confirmed solo deal. In separate idle tests on both transports,
+pausing Dream stops application pongs, the client times out without any
+command pending, and manual reconnect works after Dream resumes. This
+does not establish pong origin behind a Worker.
+
+Before rollout, test each transport through the real staging Worker with
+an idle, connected seat confirmed saved at a PostgreSQL-backed table.
+Memory-only tables release seats on disconnect. Keep the Worker running
+and pause only Dream. Require no further application pongs or snapshots and
+a heartbeat timeout. Resume Dream, click **Reconnect** (the bridge reloads
+the page; `resync` starts a new binding) and verify the same seat returns.
+Check the upstream path, Host, Origin and instance without recording frames.
+
 ## Persistence
 
 Keep the existing PostgreSQL schema, Caqti pool, triggers and independent
