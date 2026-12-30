@@ -162,3 +162,266 @@ let () = {
   rejects(() => staticFiles("/assets/**/x"));
   ignore(create([resource(get("/fixed")), resource(get("/:id"))]));
 };
+
+module Frame = {
+  let make = (~children, ~params as _, ~searchParams as _, ()) => children;
+};
+
+/* The page handler renders the page Dream selected. A group without a page
+   that matches the same path is not a destination. */
+let () = {
+  let router: t(unit) = create([
+    group(~id="admin", ~path="admin", ~middleware=["auth"], ~layout=(module Frame), [
+      route(~id="settings", ~path="settings", ~page=(module Example), [], ()),
+    ], ()),
+    route(~id="slug", ~path=":slug", ~page=(module Example), [], ()),
+  ]);
+  let ids = (routes: list(routeConfig(unit))) => List.map((r: routeConfig(unit)) => r.id, routes);
+  let chain = pathname =>
+    switch (matchPath(~router, ~pathname, ())) {
+    | Some(result) => ids(result.routes)
+    | None => []
+    };
+  assert(chain("/admin") == [Some("slug")]);
+  assert(chain("/admin/settings") == [Some("admin"), Some("settings")]);
+  let log = ref("");
+  let seen = ref([]);
+  let app = UniversalRouterDream.app(
+    ~router,
+    ~getServerState=context => {
+      seen := ids(context.matchResult.routes);
+      Lwt.return(UniversalRouterDream.Redirect({location: "/ok", permanent: false}));
+    },
+    ~render=(~context as _, ~serverState as _, ()) => React.null,
+    (),
+  );
+  let auth = (next, request) => {
+    log := log^ ++ "auth";
+    next(request);
+  };
+  let routes = UniversalRouterDream.routes(~app, ~middleware=[("auth", auth)], []);
+  let visit = target => {
+    log := "";
+    seen := [];
+    Dream.router(routes, Dream.request(~method_=`GET, ~target, ""))
+    |> Lwt_main.run |> Dream.status |> Dream.status_to_int;
+  };
+  assert(visit("/admin") == 303 && log^ == "" && seen^ == [Some("slug")]);
+  assert(visit("/admin/settings") == 303 && log^ == "auth"
+    && seen^ == [Some("admin"), Some("settings")]);
+};
+
+/* Compiled routes can sit inside a Dream scope. Dream leaves the request
+   target as it was, so a page is resolved where the routes are mounted. */
+let () = {
+  let router: t(unit) = create([
+    index(~id="home", ~page=(module Example), ()),
+    route(~id="shop", ~path="shop", ~page=(module Example), [], ()),
+    route(~id="item", ~path="item/:id", ~page=(module Example), [], ()),
+    route(~id="moved", ~path="moved", ~middleware=["forward"], ~page=(module Example), [], ()),
+  ]);
+  let seen = ref(("", "", None));
+  let app = UniversalRouterDream.app(
+    ~router,
+    ~getServerState=context => {
+      let leaf = List.nth(context.matchResult.routes, List.length(context.matchResult.routes) - 1);
+      seen := (context.basePath, context.pathname, leaf.id);
+      Lwt.return(UniversalRouterDream.Redirect({location: "/ok", permanent: false}));
+    },
+    ~render=(~context as _, ~serverState as _, ()) => React.null,
+    (),
+  );
+  /* A middleware that hands on another request than the one it was given,
+     for a page that exists at the root. */
+  let forward = (next, _request) => next(Dream.request(~method_=`GET, ~target="/shop", ""));
+  let routes = UniversalRouterDream.routes(~app, ~middleware=[("forward", forward)], []);
+  let visit = (routes, target) => {
+    seen := ("", "", None);
+    Dream.router(routes, Dream.request(~method_=`GET, ~target, ""))
+    |> Lwt_main.run |> Dream.status |> Dream.status_to_int;
+  };
+  assert(visit(routes, "/shop") == 303 && seen^ == ("/", "/shop", Some("shop")));
+  assert(visit(routes, "/") == 303 && seen^ == ("/", "/", Some("home")));
+  let scoped = [Dream.scope("/app", [], routes)];
+  assert(visit(scoped, "/app/shop") == 303 && seen^ == ("/app", "/shop", Some("shop")));
+  assert(visit(scoped, "/app/item/42?tab=1") == 303 && seen^ == ("/app", "/item/42", Some("item")));
+  assert(visit(scoped, "/shop") == 404);
+  let nested = [Dream.scope("/a", [], [Dream.scope("/b", [], routes)])];
+  assert(visit(nested, "/a/b/item/7") == 303 && seen^ == ("/a/b", "/item/7", Some("item")));
+  /* Every spelling Dream routes to an index inside the scope resolves the
+     home page there. */
+  let sentinel = [Dream.scope("/app", [], [Dream.get("/", _ => Dream.empty(`OK))])];
+  let spellings = List.filter(target => visit(sentinel, target) == 200, ["/app", "/app/"]);
+  assert(spellings != []);
+  List.iter(target =>
+    assert(visit(scoped, target) == 303 && seen^ == ("/app", "/", Some("home"))), spellings);
+  /* The page handler is not given the request Dream routed, so nothing says
+     where it is mounted. It serves no page, at the root or elsewhere. */
+  assert(visit(scoped, "/app/moved") == 404 && seen^ == ("", "", None));
+  assert(visit(routes, "/moved") == 404 && seen^ == ("", "", None));
+};
+
+/* A page that declares middleware is served only through the compiled route
+   Dream selected for it, once that middleware has passed the request on. */
+let () = {
+  let router: t(unit) = create([
+    route(~id="private", ~path="private", ~middleware=["auth"], ~page=(module Example), [], ()),
+    route(~id="open", ~path="open", ~page=(module Example), [], ()),
+    route(~id="report", ~path=":tenant/reports/:id", ~middleware=["tenant"],
+      ~page=(module Example), [], ()),
+    route(~id="reports", ~path="reports/:tenant", ~middleware=["tenant"],
+      ~page=(module Example), [], ()),
+    route(~id="denied", ~path="denied", ~middleware=["deny"], ~page=(module Example), [], ()),
+    route(~id="gated", ~path="gated", ~middleware=["once"], ~page=(module Example), [], ()),
+  ]);
+  let log = ref("");
+  let loaded = ref([]);
+  let app = UniversalRouterDream.app(
+    ~router,
+    ~getServerState=context => {
+      let leaf = List.nth(context.matchResult.routes, List.length(context.matchResult.routes) - 1);
+      loaded := [(context.basePath, leaf.id, Params.find("tenant", context.params)), ...loaded^];
+      Lwt.return(UniversalRouterDream.Redirect({location: "/ok", permanent: false}));
+    },
+    ~render=(~context as _, ~serverState as _, ()) => React.null,
+    (),
+  );
+  let page = UniversalRouterDream.handler(~app);
+  let auth = (next, request) => {
+    log := log^ ++ "auth;";
+    next(request);
+  };
+  /* Authorizes the tenant of the route Dream selected. */
+  let tenant = (next, request) => {
+    log := log^ ++ "tenant:" ++ Dream.param(request, "tenant") ++ ";";
+    next(request);
+  };
+  /* Answers through the handler itself, without going on. */
+  let deny = (_next, request) => page(request);
+  /* Goes on the first time, and answers through the handler after that. */
+  let passes = ref(1);
+  let once = (next, request) =>
+    if (passes^ > 0) {
+      decr(passes);
+      next(request);
+    } else {
+      page(request);
+    };
+  let status = response => response |> Lwt_main.run |> Dream.status |> Dream.status_to_int;
+  let dispatch = (routes, request) => {
+    log := "";
+    loaded := [];
+    status(Dream.router(routes, request));
+  };
+  let visit = (routes, target) => dispatch(routes, Dream.request(~method_=`GET, ~target, ""));
+  /* The handler by itself runs no middleware, so it does not serve the page. */
+  let alone = [Dream.get("/**", page)];
+  assert(visit(alone, "/private") == 404 && loaded^ == []);
+  assert(visit(alone, "/open") == 303);
+  /* Compiled routes run it. A fallback beside them cannot reach the page
+     under another base path. */
+  let middleware = [("auth", auth), ("tenant", tenant), ("deny", deny), ("once", once)];
+  let compiled = UniversalRouterDream.mount(~router, ~page, ~middleware, [])
+    @ [Dream.get("/**", page)];
+  assert(visit(compiled, "/private") == 303 && log^ == "auth;");
+  assert(visit(compiled, "/x/private") == 404 && log^ == "" && loaded^ == []);
+  assert(visit(compiled, "/x/open") == 303 && loaded^ == [("/x", Some("open"), None)]);
+  /* The handler tries /alice as a base path first, and the rest of the path
+     is another guarded page there. Only the page the middleware saw is served. */
+  assert(visit(compiled, "/alice/reports/bob") == 303 && log^ == "tenant:alice;"
+    && loaded^ == [("/", Some("report"), Some("alice"))]);
+  /* A middleware that answers through the handler has not passed the request on. */
+  assert(visit(compiled, "/denied") == 404 && loaded^ == []);
+  /* What the middleware decided holds for one dispatch, and only while the
+     page handler runs. */
+  let gated = Dream.request(~method_=`GET, ~target="/gated", "");
+  assert(dispatch(compiled, gated) == 303 && List.length(loaded^) == 1);
+  assert(dispatch(compiled, gated) == 404 && loaded^ == []);
+  let served = Dream.request(~method_=`GET, ~target="/private", "");
+  assert(dispatch(compiled, served) == 303);
+  loaded := [];
+  assert(status(page(served)) == 404 && loaded^ == []);
+  /* A selection belongs to the router whose route made it. */
+  let lookalike: t(unit) = create([
+    route(~id="private", ~path="private", ~page=(module Example), [], ()),
+  ]);
+  let borrowed = UniversalRouterDream.mount(~router=lookalike, ~page, []);
+  assert(visit(borrowed, "/private") == 404 && loaded^ == []);
+};
+
+/* A selection belongs to the dispatch that made it, for as long as a page
+   handler of that dispatch is running. */
+let () = {
+  let router: t(unit) = create([
+    route(~id="account", ~path="account/:id", ~middleware=["swap"], ~page=(module Example), [], ()),
+    route(~id="twice", ~path="twice", ~middleware=["both"], ~page=(module Example), [], ()),
+    route(~id="late", ~path="late", ~middleware=["detach"], ~page=(module Example), [], ()),
+    route(~id="again", ~path="again", ~middleware=["after"], ~page=(module Example), [], ()),
+  ]);
+  let loaded = ref([]);
+  let app = UniversalRouterDream.app(
+    ~router,
+    ~getServerState=context => {
+      loaded := [Params.find("id", context.params), ...loaded^];
+      Lwt.return(UniversalRouterDream.Redirect({location: "/ok", permanent: false}));
+    },
+    ~render=(~context as _, ~serverState as _, ()) => React.null,
+    (),
+  );
+  let handler = UniversalRouterDream.handler(~app);
+  /* Refuses bob, and hands bob's refused request on when alice asks. */
+  let kept = ref(None);
+  let swap = (next, request) =>
+    switch (Dream.param(request, "id")) {
+    | "bob" =>
+      kept := Some(request);
+      Dream.empty(`Forbidden);
+    | _ => next(Option.get(kept^))
+    };
+  /* Goes on twice at once. The first page handler waits until the second
+     has finished. */
+  let (held, release) = Lwt.wait();
+  let calls = ref(0);
+  /* Starts the next handler, does not wait for it, and answers itself. */
+  let (late, resume) = Lwt.wait();
+  let detached = ref(Lwt.return(Dream.response("")));
+  let detach = (next, request) => {
+    detached := next(request);
+    Dream.empty(`Accepted);
+  };
+  /* Passes the request on, and calls the handler itself when that returns. */
+  let after = (next, request) => Lwt.bind(next(request), _served => handler(request));
+  let page = request =>
+    switch (Dream.target(request)) {
+    | "/twice" =>
+      incr(calls);
+      calls^ == 1 ? Lwt.bind(held, () => handler(request)) : handler(request);
+    | "/late" => Lwt.bind(late, () => handler(request))
+    | _ => handler(request)
+    };
+  let both = (next, request) => {
+    let first = next(request);
+    Lwt.bind(next(request), _second => {
+      Lwt.wakeup(release, ());
+      first;
+    });
+  };
+  let routes = UniversalRouterDream.mount(~router, ~page,
+    ~middleware=[("swap", swap), ("both", both), ("detach", detach), ("after", after)], []);
+  let visit = target => {
+    loaded := [];
+    Dream.router(routes, Dream.request(~method_=`GET, ~target, ""))
+    |> Lwt_main.run |> Dream.status |> Dream.status_to_int;
+  };
+  assert(visit("/account/bob") == 403);
+  assert(visit("/account/alice") == 404 && loaded^ == []);
+  assert(visit("/twice") == 303 && List.length(loaded^) == 2);
+  /* The page was served once. The second call is no page handler of the route. */
+  assert(visit("/again") == 404 && List.length(loaded^) == 1);
+  /* The dispatch settles with the answer of the middleware. The page handler
+     it left running is not served afterwards. */
+  assert(visit("/late") == 202 && loaded^ == []);
+  Lwt.wakeup(resume, ());
+  let afterwards = detached^ |> Lwt_main.run |> Dream.status |> Dream.status_to_int;
+  assert(afterwards == 404 && loaded^ == []);
+};

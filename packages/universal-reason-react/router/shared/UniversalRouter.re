@@ -934,9 +934,13 @@ let matchPath = (~router: t('state), ~pathname, ~searchParams=SearchParams.empty
         matchRoutes(currentRoute.children, nextSegments, nextParams, nextMatchedRoutes);
 
       if (nextSegments == []) {
-        switch (childMatch()) {
-          | Some(result) => Some(result)
-          | None =>
+        switch (childMatch(), currentRoute.page) {
+          | (Some(result), _) => Some(result)
+          /* Only a page is a destination. A group without one would
+             otherwise win over a later page that matches this path, and
+             render with other middleware than the route that was served. */
+          | (None, None) => None
+          | (None, Some(_)) =>
               Some({
               pathname: normalizePath(pathname),
               params: nextParams,

@@ -50,7 +50,8 @@ let endpointRoutes:
    ~middleware: list((string, Dream.middleware))=?,
    list((UniversalRouter.Endpoint.t, Dream.handler))) => list(Dream.route);
 
-/* Compile public pages and endpoints in declaration order. */
+/* Compile public pages and endpoints in declaration order. Inside a
+   Dream.scope with a path, a page resolves relative to that path. */
 let routes:
   (~app: app('state), ~middleware: list((string, Dream.middleware))=?,
    list((UniversalRouter.Endpoint.t, Dream.handler))) => list(Dream.route);
@@ -60,4 +61,8 @@ let mount:
    ~middleware: list((string, Dream.middleware))=?,
    list((UniversalRouter.Endpoint.t, Dream.handler))) => list(Dream.route);
 
+/* Render the page for a request, trying each prefix of its path as the base
+   path. It runs no page middleware, and serves a page that declares or
+   inherits middleware only while the compiled route Dream selected for that
+   page is calling it, once the middleware has passed the request on. */
 let handler: (~app: app('state), Dream.request) => Lwt.t(Dream.response);
