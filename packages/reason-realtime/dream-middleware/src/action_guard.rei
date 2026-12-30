@@ -15,6 +15,7 @@ let mutation: (
 type cursor;
 let cursor: (~scope: Action_claim.scope, ~last_processed: int) => cursor;
 let last_processed: cursor => int;
+let matches_scope: (cursor, Action_claim.scope) => bool;
 let command: (
   cursor,
   ~authorize: authorize,

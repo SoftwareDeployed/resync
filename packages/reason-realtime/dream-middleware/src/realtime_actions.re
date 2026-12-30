@@ -16,6 +16,25 @@ type authorize_action = (
 ) => Lwt.t(result(Action_claim.scope, string));
 type t = (Dream.request, ~channel: string, Realtime_frame.mutation) => Lwt.t(Mutation_result.t);
 
+type execution = {
+  cursor: Action_guard.cursor,
+  authorize: Action_guard.authorize,
+  with_claim: (Action_claim.t, option(db) => Lwt.t(Mutation_result.t)) => Lwt.t(Mutation_result.t),
+  apply: (option(db), Yojson.Basic.t) => Lwt.t(Mutation_result.t),
+};
+
+let command = (execution, {Realtime_frame.channel: _, action_id, sequence, action}) => {
+  /* Keep the transaction connection local to this one invocation of the
+     guard. A replay never calls apply. */
+  let connection = ref(None);
+  let run = (claim, handle) => execution.with_claim(claim, db => {
+    connection := db;
+    Lwt.finalize(handle, () => {connection := None; Lwt.return_unit});
+  });
+  Action_guard.command(execution.cursor, ~authorize=execution.authorize,
+    ~action_id, ~sequence, ~action, run, () => execution.apply(connection^, action));
+};
+
 /* Only the old, unscoped contract supports out-of-transaction failure
    reporting. It must never be used to resolve an ambiguous scoped write. */
 let legacy_db = (~action_store, ~use_db, request, ~mutation_name, ~action_id, handle) => {

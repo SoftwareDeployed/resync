@@ -3,6 +3,63 @@
 open Lwt.Syntax;
 module Delivery = Realtime_delivery;
 
+/* One timer per socket, independent of receive and application promises.
+   A late, buffered ping cannot win a race with a delayed timer callback. */
+module Lease = {
+  let monotonic = () => Mtime.Span.to_float_ns(Mtime_clock.elapsed()) /. 1e9;
+  type t = {
+    now: unit => float,
+    sleep: float => Lwt.t(unit),
+    duration: float,
+    expire: unit => unit,
+    mutable deadline: option(float),
+    mutable timer: option(Lwt.t(unit)),
+    mutable expired: bool,
+  };
+  let create = (~now=monotonic, ~sleep=Lwt_unix.sleep, ~lease_ms=15000, expire) => {
+    if (lease_ms <= 0) {invalid_arg("lease_ms must be positive")};
+    {now, sleep, duration: float_of_int(lease_ms) /. 1000., expire,
+     deadline: None, timer: None, expired: false};
+  };
+  let disarm = t => {
+    t.deadline = None;
+    Option.iter(Lwt.cancel, t.timer);
+    t.timer = None;
+  };
+  let live = t => switch (t.deadline) {
+  | Some(at) when t.now() >= at =>
+    t.expired = true;
+    disarm(t);
+    t.expire();
+    false;
+  | _ => !t.expired
+  };
+  let rec watch = t =>
+    switch (t.deadline) {
+    | Some(at) when live(t) =>
+      let timer = t.sleep(max(0., at -. t.now()));
+      t.timer = Some(timer);
+      let* () = timer;
+      if (!Option.fold(~none=false, ~some=x => x === timer, t.timer)) {
+        Lwt.return_unit;
+      } else {
+        t.timer = None;
+        watch(t);
+      };
+    | _ => Lwt.return_unit
+    };
+  let arm = t =>
+    if (!t.expired && Option.is_none(t.deadline)) {
+      t.deadline = Some(t.now() +. t.duration);
+      Lwt.async(() => Lwt.catch(() => watch(t), _ => Lwt.return_unit));
+    };
+  let ping = t => {
+    let ok = live(t);
+    if (ok && Option.is_some(t.deadline)) {t.deadline = Some(t.now() +. t.duration)};
+    ok;
+  };
+};
+
 let connections = Hashtbl.create(128);
 let next_id = ref(0);
 let message_count = ref(0);
@@ -71,6 +128,67 @@ let rec receive = (~handle, ~detach, websocket, id, channels) => {
     receive(~handle, ~detach, websocket, id, next);
   };
 };
+
+/* Private handlers never pass application exceptions to Dream's logger.
+   The close path fences synchronously, even during a noncancelable commit. */
+let managed = (~setup, request) =>
+  Dream.websocket(~close=false, socket => {
+    let id = opened();
+    let stopped = ref(false);
+    let cleanup = ref(() => Lwt.return_unit);
+    let stop = code =>
+      if (!stopped^) {
+        stopped := true;
+        detached(id);
+        Lwt.async(() => Lwt.catch(cleanup^, _ => Lwt.return_unit));
+        Lwt.async(() => Lwt.catch(() => Dream.close_websocket(~code, socket), _ => Lwt.return_unit));
+      };
+    Lwt.catch(() => {
+      /* A failed ordinary queue is evicted, not a transport failure.
+         Wait for unlink before giving the next input a fresh FIFO. */
+      let eviction = ref(None);
+      let start = () => {
+        let failure = ref(() => Lwt.return_unit);
+        let delivery = Delivery.create(~write=send(socket), ~on_failure=() => failure^(), ());
+        let (handle, detach) = setup(request, socket, id, delivery, stop);
+        cleanup := () => detach(false);
+        failure := () => {
+          if (Delivery.is_strict(delivery)) {
+            stop(1011);
+            Lwt.return_unit;
+          } else {
+            let pending = detach(true);
+            cleanup := () => pending;
+            eviction := Some(pending);
+            pending;
+          };
+        };
+        handle;
+      };
+      let rec loop = (handle, channels) =>
+        if (stopped^) {Lwt.return_unit} else {
+          let* input = Dream.receive(socket);
+          switch (input) {
+          | None | Some("") => stop(1000); Lwt.return_unit
+          | Some(_) when stopped^ => Lwt.return_unit
+          | Some(payload) when String.length(payload) > 16777216 =>
+            stop(1009); Lwt.return_unit
+          | Some(payload) =>
+            let* (handle, channels) = switch (eviction^) {
+            | None => Lwt.return((handle, channels))
+            | Some(pending) =>
+              let* () = pending;
+              eviction := None;
+              Lwt.return((start(), []));
+            };
+            let* channels = handle(channels, payload);
+            let* () = Lwt.pause();
+            loop(handle, channels);
+          };
+        };
+      loop(start(), []);
+    }, _ => {stop(1011); Lwt.return_unit});
+  });
 
 let websocket = (~handle, ~detach, request) =>
   Dream.websocket(~close=false, socket => {

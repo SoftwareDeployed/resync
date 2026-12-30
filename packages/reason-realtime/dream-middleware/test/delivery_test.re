@@ -241,9 +241,47 @@ let accounting = () => {
   Alcotest.(check(int, "release disconnected IDs", before, C.active()));
 };
 
+let strict = () => {
+  let failed = ref(0);
+  let q = D.create(~strict=true, ~schedule=_ => (), ~write=_ => Lwt.return(`Sent),
+    ~on_failure=() => {incr(failed); Lwt.return_unit}, ());
+  Lwt_main.run(D.enqueue(q, "terminal"));
+  D.set_strict(q, false);
+  for (_i in 1 to 51) {Lwt_main.run(D.enqueue(q, "ordinary"))};
+  Alcotest.(check(int, "undrained terminal protected", 1, failed^));
+  Alcotest.(check(bool, "overflow closed", true, D.is_closed(q)));
+};
+
+let lease = () => {
+  module L = C.Lease;
+  let clock = ref(0.);
+  let expired = ref(0);
+  let timers = Queue.create();
+  let l = L.create(~now=() => clock^, ~sleep=_ => {
+    let (t, wake) = Lwt.task();
+    Queue.add(wake, timers);
+    t;
+  }, () => incr(expired));
+  L.arm(l);
+  clock := 10.;
+  ignore(L.ping(l));
+  clock := 15.;
+  Lwt.wakeup(Queue.take(timers), ());
+  Alcotest.(check(bool, "renewed", true, L.live(l)));
+  clock := 24.;
+  L.arm(l);
+  ignore(L.live(l));
+  clock := 25.;
+  Alcotest.(check(bool, "buffered ping too late", false, L.ping(l)));
+  L.disarm(l);
+  Alcotest.(check(int, "traffic did not renew", 1, expired^));
+};
+
 let suite = (
   "outbound delivery",
   [
+    Alcotest.test_case("strict overflow", `Quick, strict),
+    Alcotest.test_case("transport lease", `Quick, lease),
     Alcotest.test_case("drain a rejection before closing", `Quick, rejection),
     Alcotest.test_case("bounded FIFO with one drain", `Quick, batch),
     Alcotest.test_case("patch and custom identities survive batching and fan-out", `Quick, identity),
