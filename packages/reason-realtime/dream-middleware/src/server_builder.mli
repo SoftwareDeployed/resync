@@ -36,6 +36,16 @@ val with_routes : Dream.route list -> t -> t
 
 val ui_routes : doc_root:string -> Dream.route list
 
+val asset_bindings : doc_root:string -> (UniversalRouter.Endpoint.t * Dream.handler) list
+val health_binding : UniversalRouter.Endpoint.t * Dream.handler
+val realtime_binding : Middleware.t -> UniversalRouter.Endpoint.t * Dream.handler
+
+(** Bind explicitly mounted public resources, leaving page handlers to the app. *)
+val with_providers :
+  router:'state UniversalRouter.t ->
+  ?middleware:(string * Dream.middleware) list ->
+  (UniversalRouter.Endpoint.t * Dream.handler) list -> t -> t
+
 val with_pre_start : (unit -> unit) -> t -> t
 
 val run : t -> unit

@@ -633,6 +633,40 @@ let resource = (~middleware=[], ~visibility=Public, endpoint: Endpoint.t) => {
   endpoint: Some(endpoint),
 };
 
+/* A factory keeps reusable fragments polymorphic in the page store type.
+   Mounts use normal groups, including their visibility and guard inheritance. */
+type fragment('state) = Fragment(unit => list(routeConfig('state)));
+let fragment = build => Fragment(build);
+let mount = (~path="", ~middleware=[], ~visibility=Public, Fragment(build)) => {
+  if (path != "") {validatePattern(normalizeRoutePath(path));};
+  group(~path, ~middleware, ~visibility, build(), ());
+};
+
+module Health = {
+  let ready = get("/readyz");
+  let routes = () => fragment(() => [resource(ready)]);
+};
+
+module Assets = {
+  let files = staticFiles("/static/**");
+  let script = staticFiles("/app.js");
+  let style = staticFiles("/style.css");
+  let favicon = get("/favicon.ico");
+  let routes = () => fragment(() =>
+    [resource(files), resource(script), resource(style), resource(favicon)]
+  );
+};
+
+module Realtime = {
+  let events = websocket("/_events");
+  let frame = post("/api/resync/frame");
+  let routes = (~edge=false, ()) => fragment(() =>
+    edge
+      ? [resource(events), resource(~visibility=Internal, frame)]
+      : [resource(events)]
+  );
+};
+
 let restrict = (parent, child) => switch (parent, child) {
 | (TestOnly, _) | (_, TestOnly) => TestOnly
 | (Internal, _) | (_, Internal) => Internal

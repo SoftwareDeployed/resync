@@ -13,9 +13,14 @@ let router: UniversalRouter.t(LlmChatStore.t) =
     ),
     ~notFound=(module NotFoundPage),
     [
-      UniversalRouter.resource(SnapshotRoutes.create),
-      UniversalRouter.resource(SnapshotRoutes.show),
-      UniversalRouter.resource(SnapshotRoutes.fork),
+      UniversalRouter.mount(UniversalRouter.Health.routes()),
+      UniversalRouter.group(~middleware=["visitor"], [
+        UniversalRouter.mount(UniversalRouter.Assets.routes()),
+        UniversalRouter.mount(UniversalRouter.Realtime.routes()),
+        UniversalRouter.resource(SnapshotRoutes.create),
+        UniversalRouter.resource(SnapshotRoutes.show),
+        UniversalRouter.resource(SnapshotRoutes.fork),
+      ], ()),
       UniversalRouter.index(
         ~id="chat",
         ~page=(module ChatPage),

@@ -52,9 +52,53 @@ let frames = () => {
   Alcotest.check(Alcotest.int, "opt-in requires authentication", 403, status(true, key));
 };
 
+let mounted = () => {
+  open UniversalRouter;
+  let router: t(unit) = create([
+    mount(Health.routes()),
+    group(~middleware=["visitor"], [
+      mount(~path="/room", Realtime.routes(~edge=true, ())),
+      mount(~path="/ui", Assets.routes()),
+    ], ()),
+  ]);
+  let runtime = Middleware_behavior_test.make_runtime(
+    Middleware_behavior_test.Fake_adapter.create(()),
+  );
+  let visits = ref(0);
+  let guard = next => request => {
+    incr(visits);
+    next(request);
+  };
+  let middleware = [("visitor", guard)];
+  let bindings = [
+    Server_builder.health_binding,
+    Server_builder.realtime_binding(runtime),
+    ...Server_builder.asset_bindings(~doc_root=".")
+  ];
+  let public = UniversalRouterDream.endpointRoutes(~router, ~middleware, bindings);
+  let run = (routes, verb, target) =>
+    Dream.router(routes, Dream.request(~method_=verb, ~target, "")) |> Lwt_main.run;
+  let status = response => Dream.status_to_int(Dream.status(response));
+  let check = Alcotest.check(Alcotest.int);
+  let ready = run(public, `GET, "/readyz");
+  check("health", 200, status(ready));
+  Alcotest.check(Alcotest.string, "probe", "ok", Dream.body(ready) |> Lwt_main.run);
+  check("unscoped health", 0, visits^);
+  check("mounted asset", 204, status(run(public, `GET, "/ui/favicon.ico")));
+  check("socket needs upgrade", 426, status(run(public, `GET, "/room/_events")));
+  check("inherited guard", 2, visits^);
+  check("no implicit socket", 404, status(run(public, `GET, "/_events")));
+  check("frame excluded", 404, status(run(public, `POST, "/room/api/resync/frame")));
+  let internal = UniversalRouterDream.endpointRoutes(~router, ~middleware, ~visibility=Internal,
+    [(Realtime.frame, Edge_transport.handle(runtime, ~token=String.make(48, 'a')))]);
+  check("mounted frame requires authentication", 403, status(run(internal, `POST, "/room/api/resync/frame")));
+  check("internal guard", 3, visits^);
+};
+
 let suite = (
   "Cloudflare compatibility",
   [
+    Alcotest.test_case("mounted providers and inherited guards", `Quick, mounted),
     Alcotest.test_case("explicit server opt-in", `Quick, flag),
     Alcotest.test_case("SDK probe and redirect isolation", `Quick, probes),
     Alcotest.test_case("private route needs both opt-ins", `Quick, frames),

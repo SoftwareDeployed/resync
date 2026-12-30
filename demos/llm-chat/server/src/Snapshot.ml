@@ -90,7 +90,7 @@ let show _request token transcript =
 
 let fork request _token id = Dream.redirect ~headers request (UniversalRouter.publicPath ("/" ^ id))
 
-let routes = UniversalRouterDream.endpointRoutes ~router:Routes.router [
+let bindings = [
   SnapshotRoutes.create, create;
   SnapshotRoutes.show, with_snapshot read show;
   SnapshotRoutes.fork, with_snapshot copy fork;

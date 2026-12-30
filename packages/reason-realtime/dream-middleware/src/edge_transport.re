@@ -77,4 +77,4 @@ let handle = (t: Middleware.t, ~token, request) =>
   };
 
 let route = (t, ~token) =>
-  Dream.post("/api/resync/frame", handle(t, ~token));
+  Dream.post(UniversalRouter.Realtime.frame.path, handle(t, ~token));
