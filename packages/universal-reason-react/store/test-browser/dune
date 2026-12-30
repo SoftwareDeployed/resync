@@ -1,6 +1,6 @@
 (library
  (name store_browser_test)
- (modules StoreBrowserTest StoreHookOrderApp StoreMutationHookApp StorePolicyApp StoreTestServer)
+ (modules StoreBrowserTest RealtimeEventTest StoreHookOrderApp StoreMutationHookApp StorePolicyApp StoreTestServer)
  (wrapped false)
  (libraries reason-react melange.dom melange.js playwright_js universal_reason_react_store_js)
  (modes melange)

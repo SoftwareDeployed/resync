@@ -15,7 +15,7 @@ Goal: a lost connection must stop play and offer recovery. The longer-term targe
 
 ## Current stack
 
-Merge in dependency order: [#13](https://github.com/SoftwareDeployed/resync/pull/13) → [#14](https://github.com/SoftwareDeployed/resync/pull/14) → [#16](https://github.com/SoftwareDeployed/resync/pull/16) → [#17](https://github.com/SoftwareDeployed/resync/pull/17) → [#18](https://github.com/SoftwareDeployed/resync/pull/18) → [#19](https://github.com/SoftwareDeployed/resync/pull/19) → [#20](https://github.com/SoftwareDeployed/resync/pull/20) → [#22](https://github.com/SoftwareDeployed/resync/pull/22) → [#25](https://github.com/SoftwareDeployed/resync/pull/25) → [#26](https://github.com/SoftwareDeployed/resync/pull/26) → [#27](https://github.com/SoftwareDeployed/resync/pull/27) → [#28](https://github.com/SoftwareDeployed/resync/pull/28) → `resync/scoped-action-guards`. #13 supplies the generated `RouteHandles.Stream.href()` and Dream binding for poker as part of the six-demo router stack. #14 adds the corresponding edge transport inventory. Review A–D against #14, not against `main`, to exclude the earlier stack from the poker diff.
+Merge in dependency order: [#13](https://github.com/SoftwareDeployed/resync/pull/13) → [#14](https://github.com/SoftwareDeployed/resync/pull/14) → [#16](https://github.com/SoftwareDeployed/resync/pull/16) → [#17](https://github.com/SoftwareDeployed/resync/pull/17) → [#18](https://github.com/SoftwareDeployed/resync/pull/18) → [#19](https://github.com/SoftwareDeployed/resync/pull/19) → [#20](https://github.com/SoftwareDeployed/resync/pull/20) → [#22](https://github.com/SoftwareDeployed/resync/pull/22) → [#25](https://github.com/SoftwareDeployed/resync/pull/25) → [#26](https://github.com/SoftwareDeployed/resync/pull/26) → [#27](https://github.com/SoftwareDeployed/resync/pull/27) → [#28](https://github.com/SoftwareDeployed/resync/pull/28) → [#29](https://github.com/SoftwareDeployed/resync/pull/29) → `resync/event-deduplication`. #13 supplies the generated `RouteHandles.Stream.href()` and Dream binding for poker as part of the six-demo router stack. #14 adds the corresponding edge transport inventory. Review A–D against #14, not against `main`, to exclude the earlier stack from the poker diff.
 
 Do not replay [#7](https://github.com/SoftwareDeployed/resync/pull/7): its equity commit `82f8a2c` has the same stable patch ID as `800fcfb`, already merged through [#15](https://github.com/SoftwareDeployed/resync/pull/15). The older PR branch also carries unrelated pre-rebase history. No branch needs to be deleted or rewritten.
 
@@ -94,12 +94,12 @@ The target is **one committed effect per authenticated key within the ledger's r
 - [x] Bound in-memory receipts and document retention for both backends. Keep the ordered session's last processed sequence independent of reply eviction. Persist it even for business rejections in PostgreSQL. Reject stale positions after eviction or restart; resync if the outcome is unavailable. Do not promise restart protection for memory-only stores.
 - [x] Run the same duplicate, conflict, concurrent delivery, failure, scope-isolation and expiry cases against both backends. Verify `NoAck`, cancellation and late failures cannot repeat a committed effect or overwrite a successful receipt.
 
-### R3 — Deduplicate inbound events per subscriber · after R2
+### R3 — Deduplicate inbound events per subscriber · stacked on [#29](https://github.com/SoftwareDeployed/resync/pull/29)
 
-- [ ] Assign `eventId` at the source of a change, including generated PostgreSQL notifications and Dream custom events. Preserve the ID through adapters, edge forwarding, batches and retransmission. Do not derive it from a row ID, payload, timestamp or `actionId`.
-- [ ] In `RealtimeClient.Socket.routeMessage`, deliver each identified patch/custom event once per active subscription within a bounded window. Isolate viewers and channels; preserve every legitimate listener on a shared socket. Keep snapshots, acks, heartbeats and legacy frames without IDs on their existing paths.
-- [ ] Retain deduplication state across transport reconnects for a live subscription, release it on disposal or identity change, and use an authoritative snapshot when a revision gap cannot be repaired. Document the limits for unversioned sources. Deploy compatible readers before requiring IDs from producers.
-- [ ] Test duplicate events within and across batches, two different events from one action, identical payloads with distinct IDs, two listeners on one channel, reconnect, disposal, scope replacement and legacy frames. Run schema codegen, store, query and video-chat regressions.
+- [x] Assign `eventId` at the source of a change, including generated PostgreSQL notifications and Dream custom events. Preserve the ID through adapters, edge forwarding, batches and retransmission. Do not derive it from a row ID, payload, timestamp or `actionId`.
+- [x] In `RealtimeClient.Socket.routeMessage`, deliver each identified patch/custom event once per active subscription within a bounded window. Isolate viewers and channels; preserve every legitimate listener on a shared socket. Keep snapshots, acks, heartbeats and legacy frames without IDs on their existing paths.
+- [x] Retain deduplication state across transport reconnects for a live subscription, release it on disposal or identity change, and use an authoritative snapshot when a revision gap cannot be repaired. Document the limits for unversioned sources. Deploy compatible readers before requiring IDs from producers.
+- [x] Test duplicate events within and across batches, two different events from one action, identical payloads with distinct IDs, two listeners on one channel, reconnect, disposal, scope replacement and legacy frames. Run schema codegen, store, query and video-chat regressions.
 
 ## Poker integration
 
@@ -142,6 +142,8 @@ dune exec packages/universal-reason-react/store/test/store_runtime_test.exe
 dune exec packages/reason-realtime/dream-middleware/test/dream_middleware_test.exe
 dune runtest packages/reason-realtime/cloudflare/test
 dune exec packages/realtime-schema/test/realtime_schema_codegen_test.exe
+# Only with DB_URL pointing to a disposable local PostgreSQL database:
+dune exec packages/reason-realtime/pgnotify-adapter/test/pgnotify_adapter_test.exe
 pnpm run store:test:browser
 pnpm run video-chat:test:browser
 

@@ -62,54 +62,16 @@ let get_bool key json =
   match assoc key json with Some (`Bool v) -> Some v | _ -> None
 
 let patch_json kind payload =
-  `Assoc [("kind", `String kind); ("payload", payload)] |> Yojson.Basic.to_string
-
-let fields_with_channel channel fields =
-  ("channel", `String channel) :: List.remove_assoc "channel" fields
-
-let patch_fields_with_channel channel fields =
-  let fields =
-    List.filter
-      (fun (key, _) -> key <> "type" && key <> "channel" && key <> "timestamp")
-      fields
-  in
-  [
-    ("type", `String "patch");
-    ("channel", `String channel);
-    ("timestamp", `Float (Unix.gettimeofday () *. 1000.0));
-  ] @ fields
+  Middleware.patch_event (`Assoc [("kind", `String kind); ("payload", payload)])
 
 let wrap_message ~channel msg =
   match Yojson.Basic.from_string msg with
   | `Assoc fields ->
-    (try
-      let type_field = List.assoc "type" fields in
-      match type_field with
-      | `String ("media" | "error" | "patch") ->
-        if type_field = `String "patch" && not (List.mem_assoc "payload" fields) then
-          `Assoc (patch_fields_with_channel channel fields) |> Yojson.Basic.to_string
-        else
-          `Assoc (fields_with_channel channel fields) |> Yojson.Basic.to_string
-      | _ ->
-        `Assoc [
-          ("type", `String "patch");
-          ("channel", `String channel);
-          ("timestamp", `Float (Unix.gettimeofday () *. 1000.0));
-          ("payload", `Assoc fields);
-        ] |> Yojson.Basic.to_string
-      with Not_found ->
-        `Assoc [
-          ("type", `String "patch");
-          ("channel", `String channel);
-          ("timestamp", `Float (Unix.gettimeofday () *. 1000.0));
-          ("payload", `Assoc fields);
-        ] |> Yojson.Basic.to_string)
+      Yojson.Basic.to_string (`Assoc (("channel", `String channel) :: List.remove_assoc "channel" fields))
   | _ -> msg
 
-let broadcast_to_peers broadcast_fn peers msg =
-  Lwt_list.iter_s (fun peer_id ->
-    broadcast_fn peer_id (fun ~channel _ -> wrap_message ~channel msg)
-  ) peers
+let broadcast_to_peers broadcast_fn peers render =
+  Lwt_list.iter_s (fun peer_id -> broadcast_fn peer_id render) peers
 
 let broadcast_fns : (string, (string -> (channel:string -> string -> string) -> unit Lwt.t)) Hashtbl.t = Hashtbl.create 16
 
@@ -135,7 +97,7 @@ let handle_mutation broadcast_fn _request ~action_id ~mutation_name:_ action =
           let* () = Lwt_list.iter_s (fun existing_peer_id ->
             let peer_info_msg = patch_json "peer_joined"
               (`Assoc [("room_id", `String room_id); ("peer_id", `String existing_peer_id); ("joined_at", `Float (Unix.gettimeofday ()))]) in
-            broadcast_fn peer_id (fun ~channel _ -> wrap_message ~channel peer_info_msg)
+            broadcast_fn peer_id peer_info_msg
           ) all_peers in
           Lwt.return (Ack (Ok ()))
         end
@@ -181,7 +143,7 @@ let handle_mutation broadcast_fn _request ~action_id ~mutation_name:_ action =
           in
           (match VideoChat_adapter.add_message adapter ~room_id ~id ~sender_id:peer_id ~text with
           | Some msg ->
-            let chat_patch = `Assoc [
+            let chat_patch = Middleware.patch_event (`Assoc [
               ("type", `String "patch");
               ("table", `String "chat_messages");
               ("action", `String "INSERT");
@@ -192,7 +154,7 @@ let handle_mutation broadcast_fn _request ~action_id ~mutation_name:_ action =
                 ("text", `String msg.text);
                 ("sent_at", `Float msg.sent_at)
               ]);
-            ] |> Yojson.Basic.to_string in
+            ]) in
             let peers = VideoChat_adapter.get_peers adapter ~room_id in
             (* An ack only retires the pending action. Both stores need the
                same confirmed insert before they replay pending actions. *)

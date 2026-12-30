@@ -203,7 +203,48 @@ Create the websocket route for `Dream.router`.
 let broadcast: (Middleware.t, string, string) => Lwt.t(unit);
 ```
 
-Broadcast a payload to all connected clients subscribed to the channel.
+Broadcast an adapter payload to all connected clients subscribed to the channel.
+Dream copies a source patch's `eventId` and optional `revision` to the
+outer frame. It does not invent a new ID when a legacy adapter redelivers
+an unidentified notification.
+
+#### Producing patches and custom events
+
+Create a renderer **once per change**, then pass it to the handler's
+`broadcast_fn` for each authorized channel. Each renderer allocates a
+fresh UUID, even for identical data. For example, one committed action
+could emit both a patch and a stream event:
+
+```reason
+let patch = Middleware.patch_event(rowJson);
+let chunk = Middleware.custom_event(chunkJson);
+let* () = broadcast_fn(channel, patch);
+let* () = broadcast_fn(channel, chunk);
+broadcast_fn(otherAuthorizedChannel, chunk);
+```
+
+Reuse the renderer or serialized frame on retransmission. With an outbox,
+persist one UUID per event and supply it as `~event_id` to the renderer
+on each attempt. Supplied IDs must pass the same UUID validation as
+`actionId`, but must **not** reuse the action ID. Hand-written broadcasts
+without an ID receive one per `broadcast_fn` call before fan-out. Repeating
+that call with an unkeyed frame is a new emission. Raw sends and media
+frames are not an event ID service.
+
+**Optional ordering.** Only set `~revision` on `Middleware.patch_event`
+when every patch in this channel advances one contiguous counter. Pass
+`~snapshot_revision=(~channel, data) => ...` to `Middleware.create` or
+`Server_builder.with_middleware`. Return `Some(n)` from the **same read**
+that produced the snapshot, or `None` for an unversioned channel. Use
+nonnegative integers no larger than 2⁵³ − 1. A game hand number, a row
+version shared by several patches, and a timestamp are not patch counters.
+Custom events never consume a patch revision. The snapshot-only edge
+transport carries the snapshot revision; it does not relay patch or
+custom events or accept browser-originated broadcasts.
+
+Roll out [compatible readers](universal-reason-react.store.md#inbound-events)
+before the updated middleware and producers. Enable contiguous revisions
+only once every snapshot path for that channel supplies the counter.
 
 #### `Server_builder`
 
@@ -292,7 +333,7 @@ rather than settling the wrong caller.
 The [Resync migration plan](poker-realtime-plan.md) adds privacy and
 participant lifecycle to ordinary subscriptions on the shared WebSocket.
 It does not require a separate session runtime or a second action ledger.
-UUID routing and the scoped guard are available. Participant attachment, command frames on the shared socket and event deduplication are still planned.
+UUID routing, scoped guards and per-subscription event deduplication are available. Participant attachment and command handling on the shared socket are still planned.
 
 **Authorization and delivery.** A `select` identifies a subscription; it
 does not grant access. Authenticate the participant before sending a

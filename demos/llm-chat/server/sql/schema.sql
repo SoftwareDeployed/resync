@@ -133,7 +133,7 @@ DECLARE
   payload text;
 BEGIN
   IF TG_OP = 'DELETE' THEN item := OLD; ELSE item := NEW; END IF;
-  payload := json_build_object('type', 'patch', 'table', 'threads', 'id', item.id,
+  payload := json_build_object('type', 'patch', 'table', 'threads', 'eventId', gen_random_uuid()::text, 'id', item.id,
     'action', TG_OP, 'data', CASE WHEN TG_OP <> 'DELETE' THEN json_build_object(
       'id', item.id, 'title', item.title, 'updated_at', extract(epoch FROM item.updated_at) * 1000) END)::text;
   FOR target IN
@@ -153,7 +153,7 @@ DECLARE
   payload text;
 BEGIN
   IF TG_OP = 'DELETE' THEN item := OLD; ELSE item := NEW; END IF;
-  payload := json_build_object('type', 'patch', 'table', 'messages', 'id', item.id,
+  payload := json_build_object('type', 'patch', 'table', 'messages', 'eventId', gen_random_uuid()::text, 'id', item.id,
     'action', TG_OP, 'data', CASE WHEN TG_OP <> 'DELETE' THEN json_build_object(
       'id', item.id, 'thread_id', item.thread_id, 'role', item.role, 'content', item.content,
       'created_at', extract(epoch FROM item.created_at) * 1000) END)::text;

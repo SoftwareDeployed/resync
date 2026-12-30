@@ -305,7 +305,13 @@ module PolicyTest = {
           commands := (commands^)->Js.Array.concat(~other=[|field("action")|])
         | "mutation" when field("channel") == "todos" =>
           let id = field("actionId");
+          /* Same event before and after a real reconnect. A later deliberate
+             dispatch emits another event with identical content. */
+          let chunk = eventId => send(socket,
+            {|{"type":"custom","channel":"todos","eventId":"|} ++ eventId ++ {|","payload":"chunk"}|}
+          );
           if (field("action") == "add todo") {
+            chunk(RealtimeEventTest.id);
             incr(replays);
             ack(socket, id);
           } else {
@@ -313,7 +319,10 @@ module PolicyTest = {
             switch (Array.length(attempts^)) {
             | 1 => drop(socket)->ignore
             | 2 => () /* Lose a reply after reconnect to exercise the retry timer. */
-            | _ => ack(socket, id)
+            | _ =>
+              chunk(RealtimeEventTest.id);
+              chunk(RealtimeEventTest.other);
+              ack(socket, id);
             };
           };
         | _ => ()
@@ -1049,8 +1058,10 @@ module PrivateProbe = StoreOffline.Synced.MakeWithPolicy({
     onConfirmed: _ => (),
     onDisconnect: _ => (),
   });
-  let scopeKeyOfState = _ => "seat";
+  let scopeKeyOfState = state => state == "other-seat" ? "other" : "seat";
   let subscriptionOfState = _ => Some("seat:table");
+  let decodePatch = _ => Some(());
+  let updateOfPatch = (_, state) => state ++ ":patched";
   let reduce = (~state as _, ~action as _) => failwith("Optimistic private action");
 });
 
@@ -1146,7 +1157,7 @@ let testPrivateOnline = () => {
   let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
   Mux.setManual(mux);
   mux.owner.isConnecting = true;
-  let origin = Mux.subscribe(
+  let origin = Mux.subscribeChecked(
     ~channel="seat:table",
     ~onClose=P.stopCommands,
     ~onPatch=P.handlePatch,
@@ -1175,10 +1186,23 @@ let testPrivateOnline = () => {
   mux.owner.websocket = Some(testWire(~readyState=1, ~send, ~close=() => (), ()));
   let rejected = promise => promise |> then_(_ => resolve(false)) |> catch(_ => resolve(true));
   let dispatch = () => P.dispatchForMutation("bet");
-  let snapshot = value => P.handleSnapshot(Melange_json.Primitives.string_to_json(value));
+  let snapshot = (revision, value) =>
+    Socket.receiveFrame(mux.owner, {|{"type":"snapshot","channel":"table","revision":|}
+      ++ string_of_int(revision) ++ {|,"payload":"|} ++ value ++ {|"}|});
+  let patch = n =>
+    Socket.receiveFrame(mux.owner, RealtimeEventTest.frame(
+      ~channel="table", ~revision=n, "patch", Some(UUID.make()),
+    ));
   let premature = rejected(dispatch());
   let noEarlyWrite = writes^ == 0;
-  snapshot("100");
+  snapshot(1, "90");
+  patch(3.);
+  snapshot(3, "other-seat");
+  patch(4.);
+  let blocked = rejected(dispatch());
+  let protected = confirmed^ == "90" && writes^ == 0 && Mux.needsSnapshot(origin)
+    && !mux.owner.isClosing;
+  snapshot(4, "100");
   let first = dispatch();
   let id = P.lifecycle.pendingActionIdsRef.contents[0];
   Socket.receiveFrame(mux.owner, {|{"type":"ack","channel":"other","status":"ok","actionId":"|} ++ id ++ {|"}|});
@@ -1186,7 +1210,7 @@ let testPrivateOnline = () => {
   Socket.receiveFrame(mux.owner, {|{"type":"ack","channel":"table","status":"ok","actionId":"|} ++ id ++ {|"}|});
   let lost = rejected(dispatch());
   /* Commit arrived but its acknowledgement did not. */
-  snapshot("80");
+  snapshot(5, "80");
   Mux.disconnect(mux);
   let offline = rejected(dispatch());
   let queued = Mux.sendAction(~actionId=UUID.make(), ~action=ProbeSchema.action_to_json("bet"), mux);
@@ -1200,11 +1224,11 @@ let testPrivateOnline = () => {
     && P.status().pendingActions == 0 && Hashtbl.length(P.mutationWaiters) == 0;
   P.dispose();
   first
-  |> then_(_ => Js.Promise.all([|premature, lost, offline|]))
+  |> then_(_ => Js.Promise.all([|premature, blocked, lost, offline|]))
   |> then_(results =>
        BrowserTestUtils.assertTrue(
          ~label="Private commands require a snapshot and never replay after a lost ack",
-         noEarlyWrite && stillPending && safe && results == [|true, true, true|],
+         noEarlyWrite && protected && stillPending && safe && results == [|true, true, true, true|],
          ~details="Premature write, optimistic replay, cross-channel ack or an unsettled mutation",
        )
      );
@@ -1445,6 +1469,9 @@ let run = () => {
   |> then_(_ => testAckSettlement())
   |> then_(_ => testActionIds())
   |> then_(_ => testAckRouting())
+  |> then_(_ => RealtimeEventTest.delivery())
+  |> then_(_ => RealtimeEventTest.revisions(testWire))
+  |> then_(_ => RealtimeEventTest.eviction())
   |> then_(_ => testPrivateOnline())
   |> then_(_ => testBootFailure())
   |> then_(_ => testPrunableAckedActionIdsHandleMalformedUuid())

@@ -32,6 +32,22 @@ let rec repeat_lwt count callback =
 let suite =
   ( "pgnotify adapter",
     [
+      Alcotest.test_case "typed and legacy notifications retain source identity" `Quick (fun () ->
+        let open Yojson.Safe.Util in
+        let id = "019EBB8D-9185-74D6-A7B7-ED347907B650" in
+        List.iter (fun fields ->
+          let message = Yojson.Safe.to_string
+            (`Assoc (("eventId", `String id) :: ("revision", `Int 42) :: fields)) in
+          let read () =
+            Pgnotify_adapter.notification_to_message message |> Option.get |> Yojson.Safe.from_string
+          in
+          List.iter (fun patch ->
+            Alcotest.(check string) "eventId" id (member "eventId" patch |> to_string);
+            Alcotest.(check int) "revision" 42 (member "revision" patch |> to_int))
+            [read (); read ()])
+          [[ "type", `String "patch" ];
+           [ "table", `String "items"; "action", `String "INSERT"; "data", `Assoc [] ];
+           [ "table", `String "items"; "action", `String "DELETE"; "id", `Int 1 ]]);
       Alcotest.test_case "subscribed handler receives patch notification" `Quick (fun () ->
           let adapter = Pgnotify_adapter.create ~db_uri:(db_uri ()) () in
           let channel = "resync_test_patch" in
@@ -52,7 +68,7 @@ let suite =
                        (Printf.sprintf
                           "NOTIFY \"%s\", '%s'"
                           channel
-                          "{\"type\":\"patch\",\"payload\":{\"hello\":\"world\"}}")
+                          {|{"type":"patch","eventId":"550e8400-e29b-41d4-a716-446655440000","payload":{"hello":"world"}}|})
                    in
                    safe_finish sender;
                    result
@@ -66,8 +82,11 @@ let suite =
                Lwt.return result)
           in
           match result with
-          | Some message when String.contains message 'p' -> ()
-          | Some message -> Alcotest.fail ("Unexpected notification payload: " ^ message)
+          | Some message ->
+              let open Yojson.Safe.Util in
+              Alcotest.(check string) "LISTEN retained the producer UUID"
+                "550e8400-e29b-41d4-a716-446655440000"
+                (Yojson.Safe.from_string message |> member "eventId" |> to_string)
           | None -> Alcotest.fail "Expected notification to be delivered");
       Alcotest.test_case "unsubscribe stops later delivery" `Quick (fun () ->
           let adapter = Pgnotify_adapter.create ~db_uri:(db_uri ()) () in
@@ -158,20 +177,29 @@ let suite =
             received := Some message;
             Lwt.return_unit
           in
+          (* Disconnect from the server side. Calling finish on a descriptor
+             still watched by Lwt can abort libev before the adapter reconnects. *)
           let force_listener_disconnect () =
-            Lwt_mutex.with_lock adapter.Pgnotify_adapter.mutex (fun () ->
-                match !(adapter.Pgnotify_adapter.conn) with
-                | None -> Lwt.return_unit
-                | Some conn ->
-                    safe_finish conn;
-                    Lwt.return_unit)
+            let listener = Option.get !(adapter.Pgnotify_adapter.conn) in
+            let sender = make_sender_connection () in
+            Fun.protect ~finally:(fun () -> safe_finish sender) (fun () ->
+              let sql = Printf.sprintf "SELECT pg_terminate_backend(%d)" listener#backend_pid in
+              Alcotest.(check string) "terminated listener" "t" ((sender#exec sql)#getvalue 0 0));
+            let rec reconnected remaining =
+              match !(adapter.Pgnotify_adapter.conn) with
+              | Some conn when conn != listener -> Lwt.return_unit
+              | _ when remaining = 0 -> Alcotest.fail "LISTEN was not re-established"
+              | _ ->
+                  let* () = Lwt_unix.sleep 0.05 in
+                  reconnected (remaining - 1)
+            in
+            reconnected 60
           in
           let result =
             Lwt_main.run
               (let* () = Pgnotify_adapter.start adapter in
                let* () = Pgnotify_adapter.subscribe adapter ~channel ~handler in
                let* () = force_listener_disconnect () in
-               let* () = Lwt_unix.sleep 0.2 in
                let sender = make_sender_connection () in
                let _notify_result =
                  try
@@ -180,7 +208,7 @@ let suite =
                        (Printf.sprintf
                           "NOTIFY \"%s\", '%s'"
                           channel
-                          "{\"type\":\"patch\",\"payload\":{\"reconnected\":true}}")
+                          {|{"type":"patch","eventId":"550e8400-e29b-41d4-a716-446655440001","payload":{"reconnected":true}}|})
                    in
                    safe_finish sender;
                    result
@@ -194,7 +222,10 @@ let suite =
                Lwt.return result)
           in
           match result with
-          | Some message when String.contains message 'r' -> ()
-          | Some message -> Alcotest.fail ("Unexpected notification payload: " ^ message)
+          | Some message ->
+              let open Yojson.Safe.Util in
+              Alcotest.(check string) "source identity after reconnect"
+                "550e8400-e29b-41d4-a716-446655440001"
+                (Yojson.Safe.from_string message |> member "eventId" |> to_string)
           | None -> Alcotest.fail "Expected notification after listener reconnect");
     ] )

@@ -13,7 +13,7 @@ let snapshot = (t: Middleware.t, request, channel) => {
   let* data = t.load_snapshot(request, channel);
   Lwt.return((
     "snapshot",
-    Yojson.Basic.from_string(Middleware.wrap_snapshot(~channel, data)),
+    Yojson.Basic.from_string(Middleware.wrap_snapshot(~snapshot_revision=?t.snapshot_revision, ~channel, data)),
   ));
 };
 

@@ -21,6 +21,9 @@ val with_packed_adapter : Adapter.packed -> t -> t
 val with_middleware :
   resolve_subscription:(Dream.request -> string -> string option Lwt.t) ->
   load_snapshot:(Dream.request -> string -> string Lwt.t) ->
+  (* Extract the cursor from the same authoritative read as its payload.
+     Return None for channels without contiguous patch revisions. *)
+  ?snapshot_revision:(channel:string -> Yojson.Basic.t -> int option) ->
   (* Only adds the authenticated snapshot route when RESYNC_CLOUDFLARE=true.
      The direct WebSocket handler is always registered. *)
   ?edge_token:string ->

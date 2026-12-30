@@ -280,22 +280,22 @@ let notification_to_message payload =
     | `String "patch" -> Some (Yojson.Safe.to_string json)
     | _ ->
         let payload = parse_payload payload in
-        Some
-          ((match payload.action with
-          | "DELETE" ->
-              `Assoc
-                [ ("type", `String "patch");
-                  ("table", `String payload.table_);
-                  ("action", `String "DELETE");
-                  ("id", payload.id) ]
-          | _ ->
-              `Assoc
-                [ ("type", `String "patch");
-                  ("table", `String payload.table_);
-                  ("action", `String payload.action);
-                  ( "data",
-                    match payload.data with Some data -> data | None -> `Null ) ])
-          |> Yojson.Safe.to_string)
+        (* Untyped notifications still need normalization. Preserve source
+           metadata, including malformed fields, rather than silently turning
+           an invalid identified event into a legacy delivery. *)
+        let metadata =
+          List.filter_map
+            (fun key -> Option.map (fun value -> key, value) (List.assoc_opt key (to_assoc json)))
+            [ "eventId"; "revision" ]
+        in
+        let row =
+          match payload.action with
+          | "DELETE" -> "id", payload.id
+          | _ -> "data", Option.value payload.data ~default:`Null
+        in
+        Some (Yojson.Safe.to_string
+          (`Assoc (("type", `String "patch") :: ("table", `String payload.table_)
+                   :: ("action", `String payload.action) :: row :: metadata)))
   with
   | Yojson.Json_error _ -> None
   | Yojson.Safe.Util.Type_error _ -> None

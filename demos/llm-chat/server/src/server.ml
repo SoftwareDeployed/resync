@@ -139,16 +139,9 @@ let ollama_model () =
   | Some value when String.length value > 0 -> value
   | _ -> "llama3.1"
 
-let stream_event_json ~channel ~event fields =
-  Yojson.Basic.to_string
-    (`Assoc
-      [ ("type", `String "custom");
-        ("channel", `String channel);
-        ("payload", `Assoc (("event", `String event) :: fields)) ])
-
 let broadcast_stream_event ~broadcast_fn ~thread_id ~event fields =
-  let message = stream_event_json ~channel:thread_id ~event fields in
-  broadcast_fn thread_id (fun ~channel:_ _ -> message)
+  let render = Middleware.custom_event (`Assoc (("event", `String event) :: fields)) in
+  broadcast_fn thread_id render
 
 let send_stream_error ~broadcast_fn ~thread_id ~assistant_message_id error =
   broadcast_stream_event ~broadcast_fn ~thread_id ~event:"stream_error"
@@ -573,13 +566,7 @@ let handle_mutation with_background_db broadcast_fn request ~db ~action_id ~muta
   in
   (* The stream producer uses logical UUIDs. Route its envelope and delivery
      through the same authenticated channel as PostgreSQL notifications. *)
-  let broadcast_fn thread_id render =
-    let channel = scope ^ thread_id in
-    broadcast_fn channel (fun ~channel input ->
-      match Yojson.Basic.from_string (render ~channel input) with
-      | `Assoc fields -> Yojson.Basic.to_string (`Assoc (("channel", `String channel) :: List.remove_assoc "channel" fields))
-      | _ -> invalid_arg "Invalid stream event")
-  in
+  let broadcast_fn thread_id render = broadcast_fn (scope ^ thread_id) render in
   let kind =
     match assoc "kind" action with
     | Some (`String value) -> Ok value

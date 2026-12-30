@@ -26,6 +26,18 @@ let () = {
     assert(target(~current, Some(Json.string(String.uppercase_ascii(origin)))) == Some(origin));
     assert(target(~current, None) == Some(recent));
   });
+  test("the snapshot-only edge preserves revisions and never accepts browser events", () => {
+    let snapshot = Json.parseExn({|{"type":"snapshot","channel":"|} ++ origin
+      ++ {|","revision":42,"payload":{"cursor":42}}|});
+    let response = Js.Dict.empty();
+    Js.Dict.set(response, "snapshot", snapshot);
+    assert(reply(~channel=origin, ~command=Select, Json.object_(response)) == Selected(Json.stringify(snapshot)));
+    let fake = Json.parseExn({|{"type":"custom","eventId":"|} ++ key ++ {|","payload":"fake"}|});
+    switch (decode(fake)) {
+    | Invalid(_, _) => ()
+    | _ => failwith("accepted browser event")
+    };
+  });
   test("a missing membership or malformed channel never falls back to a peer", () => {
     assert(target(~current=[||], None) == None);
     assert(target(~current, Some(Json.string(key))) == None);
