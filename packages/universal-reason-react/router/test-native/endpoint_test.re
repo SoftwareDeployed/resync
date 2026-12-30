@@ -162,3 +162,51 @@ let () = {
   rejects(() => staticFiles("/assets/**/x"));
   ignore(create([resource(get("/fixed")), resource(get("/:id"))]));
 };
+
+module Frame = {
+  let make = (~children, ~params as _, ~searchParams as _, ()) => children;
+};
+
+/* The page handler renders the page Dream selected. A group without a page
+   that matches the same path is not a destination. */
+let () = {
+  let router: t(unit) = create([
+    group(~id="admin", ~path="admin", ~middleware=["auth"], ~layout=(module Frame), [
+      route(~id="settings", ~path="settings", ~page=(module Example), [], ()),
+    ], ()),
+    route(~id="slug", ~path=":slug", ~page=(module Example), [], ()),
+  ]);
+  let ids = (routes: list(routeConfig(unit))) => List.map((r: routeConfig(unit)) => r.id, routes);
+  let chain = pathname =>
+    switch (matchPath(~router, ~pathname, ())) {
+    | Some(result) => ids(result.routes)
+    | None => []
+    };
+  assert(chain("/admin") == [Some("slug")]);
+  assert(chain("/admin/settings") == [Some("admin"), Some("settings")]);
+  let log = ref("");
+  let seen = ref([]);
+  let app = UniversalRouterDream.app(
+    ~router,
+    ~getServerState=context => {
+      seen := ids(context.matchResult.routes);
+      Lwt.return(UniversalRouterDream.Redirect({location: "/ok", permanent: false}));
+    },
+    ~render=(~context as _, ~serverState as _, ()) => React.null,
+    (),
+  );
+  let auth = (next, request) => {
+    log := log^ ++ "auth";
+    next(request);
+  };
+  let routes = UniversalRouterDream.routes(~app, ~middleware=[("auth", auth)], []);
+  let visit = target => {
+    log := "";
+    seen := [];
+    Dream.router(routes, Dream.request(~method_=`GET, ~target, ""))
+    |> Lwt_main.run |> Dream.status |> Dream.status_to_int;
+  };
+  assert(visit("/admin") == 303 && log^ == "" && seen^ == [Some("slug")]);
+  assert(visit("/admin/settings") == 303 && log^ == "auth"
+    && seen^ == [Some("admin"), Some("settings")]);
+};
