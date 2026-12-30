@@ -15,7 +15,7 @@ Goal: a lost connection must stop play and offer recovery. The longer-term targe
 
 ## Current stack
 
-Merge in dependency order: [#13](https://github.com/SoftwareDeployed/resync/pull/13) → [#14](https://github.com/SoftwareDeployed/resync/pull/14) → [#16](https://github.com/SoftwareDeployed/resync/pull/16) → [#17](https://github.com/SoftwareDeployed/resync/pull/17) → [#18](https://github.com/SoftwareDeployed/resync/pull/18) → [#19](https://github.com/SoftwareDeployed/resync/pull/19) → [#20](https://github.com/SoftwareDeployed/resync/pull/20) → [#22](https://github.com/SoftwareDeployed/resync/pull/22) → [#25](https://github.com/SoftwareDeployed/resync/pull/25) → [#26](https://github.com/SoftwareDeployed/resync/pull/26) → [#27](https://github.com/SoftwareDeployed/resync/pull/27) → [#28](https://github.com/SoftwareDeployed/resync/pull/28) → [#29](https://github.com/SoftwareDeployed/resync/pull/29) → [#31](https://github.com/SoftwareDeployed/resync/pull/31) → `resync/review-followup`. #13 supplies the generated `RouteHandles.Stream.href()` and Dream binding for poker as part of the six-demo router stack. #14 adds the corresponding edge transport inventory. Review A–D against #14, not against `main`, to exclude the earlier stack from the poker diff.
+Merge in dependency order: [#13](https://github.com/SoftwareDeployed/resync/pull/13) → [#14](https://github.com/SoftwareDeployed/resync/pull/14) → [#16](https://github.com/SoftwareDeployed/resync/pull/16) → [#17](https://github.com/SoftwareDeployed/resync/pull/17) → [#18](https://github.com/SoftwareDeployed/resync/pull/18) → [#19](https://github.com/SoftwareDeployed/resync/pull/19) → [#20](https://github.com/SoftwareDeployed/resync/pull/20) → [#22](https://github.com/SoftwareDeployed/resync/pull/22) → [#25](https://github.com/SoftwareDeployed/resync/pull/25) → [#26](https://github.com/SoftwareDeployed/resync/pull/26) → [#27](https://github.com/SoftwareDeployed/resync/pull/27) → [#28](https://github.com/SoftwareDeployed/resync/pull/28) → [#29](https://github.com/SoftwareDeployed/resync/pull/29) → [#31](https://github.com/SoftwareDeployed/resync/pull/31) → [#32](https://github.com/SoftwareDeployed/resync/pull/32) → `poker/bridge-browser-suite`. #13 supplies the generated `RouteHandles.Stream.href()` and Dream binding for poker as part of the six-demo router stack. #14 adds the corresponding edge transport inventory. Review A–D against #14, not against `main`, to exclude the earlier stack from the poker diff.
 
 Do not replay [#7](https://github.com/SoftwareDeployed/resync/pull/7): its equity commit `82f8a2c` has the same stable patch ID as `800fcfb`, already merged through [#15](https://github.com/SoftwareDeployed/resync/pull/15). The older PR branch also carries unrelated pre-rebase history. No branch needs to be deleted or rewritten.
 
@@ -30,14 +30,14 @@ Do not replay [#7](https://github.com/SoftwareDeployed/resync/pull/7): its equit
 - [x] In `PokerProtocol.parse_frame`, distinguish transport ping from bounded versioned game intents. Reject extra ping fields. Preserve `parse_intent` for game-only callers.
 - [x] Send pong through the ordered `PokerStream` writer without invoking the game engine, journal or `PokerClock.activity`. Test parsing in `poker_protocol_test.ml`.
 - [x] Start a separate 15-second server lease only after the first ping. Expire a silent writer even without a close frame. Check the deadline before processing buffered input. Verify a replacement can reclaim the same host seat and a live duplicate is still refused (`persistence/session_test.ml`). Older non-pinging clients retain the original idle policy.
-- [ ] Before rollout, verify the full ten-minute player idle close with heartbeats running. Deploy B before clients that require pongs.
+- [x] Before rollout, verify the full ten-minute player idle close with heartbeats running. Deploy B before clients that require pongs. The Chromium suite's slow check (`POKER_BROWSER_SLOW=1`) saw code 4001 after 602 s on one socket, with 121 pongs and no gap above 5.1 s.
 
 ### C — `poker/reconnect-ui` → B · consume the bridge
 
 - [x] Add the Melange store dependency. Replace poker-owned WebSocket bindings with `openStream`; retain mount-aware `/api/poker/stream`, invite handling, restore-before-play, archive cleanup and the native SSR stub.
 - [x] Keep the existing manual Reconnect action accessible when disconnected, including when the empty-stack dialog previously covered the controls. Preserve the idle-specific message for code 4001.
 - [x] Pause the local server without closing the socket. Verify one Reconnect action, then resume and reconnect. Confirm the same private lobby invite, explicit leave across reload and the same hand and hole cards in a persisted solo game. Also check a fresh deal after reconnect in memory-only mode.
-- [ ] Exercise idle code 4001 and background-tab throttling in the browser. A 5 s tick with a strict >15 s threshold is not an exact 15 s deadline. Confirm no command is replayed after a lost acknowledgement.
+- [x] Exercise idle code 4001 and background-tab throttling in the browser. A 5 s tick with a strict >15 s threshold is not an exact 15 s deadline. Confirm no command is replayed after a lost acknowledgement. `demos/poker/tests/browser` pauses the server with an action in flight, freezes the tab past the threshold, and counts the frames sent after Reconnect, through the next deal.
 
 ### D — `poker/realtime-plan` → C · migration review and acceptance criteria
 
@@ -169,6 +169,12 @@ dune build @poker-app @poker-server
 dune runtest demos/poker/tests/native
 # Only with POKER_TEST_DB_URL pointing to an initialized disposable local DB:
 dune exec demos/poker/tests/native/persistence/session_test.exe
+
+# C and I: poker in Chromium (fixed loopback port 9865, memory mode, local opponent)
+dune build --build-dir _build_browser_tests @poker-browser-tests
+node ./demos/poker/tests/browser/generated/PokerBrowserTest.mjs
+# Add POKER_TEST_DB_URL (same disposable DB) for seat, hand and card restoration.
+# Add POKER_BROWSER_SLOW=1 for the real ten-minute idle close.
 ```
 
 For C and I also test an actual browser against a local table: stop server processing without closing its socket, observe the timeout, resume the server, reconnect and verify a new playable state. In a persisted private game, check seat ownership and hand history, not merely the presence of an open socket.

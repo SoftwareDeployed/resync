@@ -528,7 +528,8 @@ let make = () => {
                ? <div className="hand-flow-actions">
                    <span className="next-hand-status" role="status"> {React.string(status)} </span>
                    {connectionState == Connecting ? React.null :
-                      <button className="primary-action" type_="button" autoFocus={wasShowingBust.current} onClick={_ => reloadTable()}>
+                      /* Mount a new button: reusing Restart skips React's autoFocus. */
+                      <button key="reconnect" className="primary-action" type_="button" autoFocus={wasShowingBust.current} onClick={_ => reloadTable()}>
                         {React.string("Reconnect")}
                       </button>}
                  </div>
