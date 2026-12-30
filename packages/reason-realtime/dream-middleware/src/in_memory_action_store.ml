@@ -2,13 +2,19 @@ open Mutation_result
 
 (* Install the shared result before running the callback, even if it yields.
    Only the original caller may run an after-commit effect. *)
-let tbl : (string * string, Mutation_result.t Lwt.t) Hashtbl.t = Hashtbl.create 128
+type receipts = (string * string, Mutation_result.t Lwt.t) Hashtbl.t
+
+let create () : receipts = Hashtbl.create 128
+
+(* Keep the Action_store.S instance process-wide for existing callers.
+   No-DB middleware creates a separate receipt table per runtime. *)
+let tbl = create ()
 
 let replay = function
   | Ack_after_commit _ -> Ack (Ok ())
   | result -> result
 
-let with_guard _db ~mutation_name ~action_id callback =
+let with_receipts tbl ~mutation_name ~action_id callback =
   let key = mutation_name, action_id in
   match Hashtbl.find_opt tbl key with
   | Some result -> Lwt.protected result
@@ -26,6 +32,9 @@ let with_guard _db ~mutation_name ~action_id callback =
         Hashtbl.remove tbl key;
         Lwt.wakeup_exn resolver exn;
         Lwt.fail exn)
+
+let with_guard _db ~mutation_name ~action_id callback =
+  with_receipts tbl ~mutation_name ~action_id callback
 
 let record_failed _db ~mutation_name ~action_id ~msg =
   (* Exception reporting can race a retry. Never overwrite an active claim

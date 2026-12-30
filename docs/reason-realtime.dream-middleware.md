@@ -151,7 +151,7 @@ let create: (
 
 Build middleware and provide callbacks for subscription resolution, snapshot loading, and optional action execution. If `~dispatch_mutation` is provided, it is tried first for every mutation frame; only mutations it returns `None` for fall through to `~handle_mutation`.
 
-Use `~handle_mutation_without_db` only when the server intentionally has no `Dream.sql` pool, such as an in-memory demo transport. It is selected when neither `~dispatch_mutation` nor DB-backed `~handle_mutation` is configured. The middleware still guards duplicate `{mutation_name, action_id}` pairs in memory and replays the previous ack, but those action statuses are not durable across process restarts.
+Use `~handle_mutation_without_db` only when the server intentionally has no `Dream.sql` pool, such as an in-memory demo transport. It is selected when neither `~dispatch_mutation` nor DB-backed `~handle_mutation` is configured. Each middleware runtime keeps its own in-memory receipts keyed by mutation name and normalized UUID. Concurrent and later retries receive the same acknowledgement, not another copy of the `Ack_after_commit` callback. A no-DB handler exception is replayed as an error; `NoAck` releases the key for retry. These receipts do not survive a restart or coordinate separate processes.
 
 #### `Middleware.route`
 
