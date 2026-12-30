@@ -337,12 +337,17 @@ module Mixed = {
       onConfirmed: value => confirmed := value,
       onDisconnect: value => code := value,
     });
-    module Broken = (val make(~name="broken", ~owner=shared, ~channel="private", ~policy=privatePolicy,
-      ~encode=_ => failwith("send failed"), ()));
+    module Broken = (val make(~name="broken", ~owner=shared, ~channel="private", ~policy=privatePolicy, ()));
     let _ = Broken.hydrateStore();
     let* () = send(~frame=snapshot, id + 1);
     let* _ = wait("send failure ready", _ => confirmed^ != "");
-    let* failed = expectRejection(Broken.dispatchForMutation("fail"));
+    /* Force a real send failure: encoder errors now reject without ending the binding. */
+    let websocket = transport.owner.websocket;
+    let pending = Fun.protect(~finally=() => transport.owner.websocket = websocket, () => {
+      transport.owner.websocket = None;
+      Broken.dispatchForMutation("fail");
+    });
+    let* failed = expectRejection(pending);
     expect(failed && code^ == 1006 && Mux.closeCode(transport) == 4000, "logical close reason");
     Broken.dispose();
     confirmed := "";

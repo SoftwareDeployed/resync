@@ -1030,6 +1030,11 @@ module Synced = {
       },
     }, Schema.session);
 
+    let encodeAction = action =>
+      try(Ok(Schema.action_to_json(action))) {
+      | error => Error(Printexc.to_string(error))
+      };
+
     let sendCommand = (id, action) =>
       switch (Controller.getConnectionHandle()) {
       | Some((_, subscription)) when Mux.needsSnapshot(subscription) =>
@@ -1037,25 +1042,29 @@ module Synced = {
            alive to receive the pending recovery snapshot. */
         Error("Waiting for an authoritative snapshot")
       | Some((handle, subscription)) when commandReady^ =>
-        let sequence = commandSequence^ +. 1.;
-        let sent = try {
-          sequence <= 9007199254740991. && Mux.sendPositionedCommand(
-            ~subscription, ~actionId=id, ~sequence, ~action=Schema.action_to_json(action), handle,
-          );
-        } {
-        | _ => false
-        };
-        if (sent) {
-          commandSequence := sequence;
-          Hashtbl.replace(commands, id, action);
-          Controller.scheduleAckTimeout(id, () =>
-            if (Hashtbl.mem(commands, id)) {endCommandSubscription(~reason="timeout", handle, subscription)}
-          );
-          StoreRuntimeLifecycle.markActionPending(lifecycle, id);
-          Ok(id);
-        } else {
-          endCommandSubscription(handle, subscription);
-          Error(hasSession ? "Session ended; command outcome unknown" : "Command was not sent");
+        switch (encodeAction(action)) {
+        | Error(reason) => Error(reason)
+        | Ok(payload) =>
+          let sequence = commandSequence^ +. 1.;
+          let sent = try {
+            sequence <= 9007199254740991. && Mux.sendPositionedCommand(
+              ~subscription, ~actionId=id, ~sequence, ~action=payload, handle,
+            );
+          } {
+          | _ => false
+          };
+          if (sent) {
+            commandSequence := sequence;
+            Hashtbl.replace(commands, id, action);
+            Controller.scheduleAckTimeout(id, () =>
+              if (Hashtbl.mem(commands, id)) {endCommandSubscription(~reason="timeout", handle, subscription)}
+            );
+            StoreRuntimeLifecycle.markActionPending(lifecycle, id);
+            Ok(id);
+          } else {
+            endCommandSubscription(handle, subscription);
+            Error(hasSession ? "Session ended; command outcome unknown" : "Command was not sent");
+          };
         };
       | _ => Error("No confirmed session")
       };
@@ -1281,9 +1290,7 @@ module Synced = {
       | _ when !UUID.isValidKey(record.id) => Error("actionId must be a valid UUID")
       | None => Ok(false)
       | Some((handle, subscription)) =>
-        switch (try(Ok(Schema.action_to_json(record.action))) {
-                | error => Error(Printexc.to_string(error))
-                }) {
+        switch (encodeAction(record.action)) {
         | Error(message) => Error(message)
         | Ok(payload) =>
           /* A socket can close between readyState and send. Keep the
@@ -1411,10 +1418,9 @@ module Synced = {
             ~action,
             ~validate=Schema.validate,
           );
-        switch (validationResult) {
-        | Deny(reason) => Error(reason)
-        | Allow when privateOnline => sendCommand(actionId, action)
-        | Allow =>
+        /* Offline dispatch may never reach the transport, so check the codec
+           before publishing an optimistic action. */
+        let enqueue = () => {
           let nextState = Schema.reduce(~state=currentState, ~action);
           let ledgerRecord =
             StoreActionLedger.make(
@@ -1441,6 +1447,20 @@ module Synced = {
                  Js.Promise.resolve();
                });
           Ok(actionId);
+        };
+        switch (validationResult) {
+        | Deny(reason) => Error(reason)
+        | Allow when privateOnline => sendCommand(actionId, action)
+        | Allow =>
+          switch (encodeAction(action)) {
+          | Error(reason) =>
+            /* Nothing was applied. Report it as a failed action: a plain
+               dispatch has no promise to carry the error. */
+            emitEvent(StoreEvents.ActionFailed({actionId, action: Some(action), message: reason}));
+            Schema.onActionError(reason);
+            Error(reason);
+          | Ok(_) => enqueue()
+          }
         };
       | None => Error("Store is not mounted")
       };

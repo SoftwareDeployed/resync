@@ -1134,6 +1134,8 @@ module PrivateProbe = StoreOffline.Synced.MakeWithPolicy({
   let decodePatch = _ => Some(());
   let updateOfPatch = (_, state) => state ++ ":patched";
   let reduce = (~state as _, ~action as _) => failwith("Optimistic private action");
+  let action_to_json = action =>
+    action == "invalid" ? failwith("cannot encode") : ProbeSchema.action_to_json(action);
 });
 
 /* A typed stand-in for just the browser socket. Exercise the actual
@@ -1316,12 +1318,20 @@ let testPrivateOnline = () => {
     if (state == "100" && confirmed^ == state) {immediate := Some(dispatch())};
   snapshot(4, "100");
   onPrivateConfirmation := _ => ();
-  let first = Option.get(immediate^);
+  let firstRejected = rejected(Option.get(immediate^));
   let id = P.lifecycle.pendingActionIdsRef.contents[0];
+  let codecError = P.dispatchForMutation("invalid")
+    |> then_(_ => resolve("accepted"))
+    |> catch(error => resolve(switch (Js.Exn.anyToExnInternal(error)) {
+         | Failure(message) => message
+         | _ => "unexpected exception"
+       }));
   Socket.receiveFrame(mux.owner, {|{"type":"ack","channel":"other","status":"ok","actionId":"|} ++ id ++ {|"}|});
   let stillPending = P.status().pendingActions == 1 && confirmed^ == "100" && writes^ == 1;
   Socket.receiveFrame(mux.owner, {|{"type":"ack","channel":"table","status":"ok","actionId":"|} ++ id ++ {|"}|});
   let lost = rejected(dispatch());
+  /* The wire probe only records keys for consecutive sequence numbers. */
+  let continued = stillPending && writes^ == 2 && Array.length(keys^) == 2;
   /* Commit arrived but its acknowledgement did not. */
   snapshot(5, "80");
   Mux.disconnect(mux);
@@ -1336,7 +1346,14 @@ let testPrivateOnline = () => {
     && P.Controller.getBroadcastChannel() == None && P.status().pendingPersistence == 0
     && P.status().pendingActions == 0 && Hashtbl.length(P.mutationWaiters) == 0;
   P.dispose();
-  first
+  codecError
+  |> then_(message => firstRejected |> then_(failed =>
+       BrowserTestUtils.assertTrue(
+         ~label="Private codec errors preserve pending commands and the next command sequence",
+         message == Printexc.to_string(Failure("cannot encode")) && !failed && continued,
+         ~details=message ++ ", command writes=" ++ string_of_int(writes^),
+       )
+     ))
   |> then_(_ => Js.Promise.all([|premature, blocked, lost, offline|]))
   |> then_(results =>
        BrowserTestUtils.assertTrue(
@@ -1367,6 +1384,51 @@ let testSettlementDisposal = () => {
     !current() && events^ == 0 && Hashtbl.length(P.commands) == 0,
     ~details="A command effect escaped its session",
   );
+};
+
+let testOfflineActionCodec = () => {
+  let failures = ref([||]);
+  module P = StoreOffline.Synced.Make({
+    include ProbeSchema;
+    let cache = `None;
+    let reduce = (~state as _, ~action) => action;
+    let action_to_json = action =>
+      action == "invalid" ? failwith("cannot encode") : ProbeSchema.action_to_json(action);
+    let onActionError = message => failures := (failures^)->Js.Array.concat(~other=[|message|]);
+  });
+  let state = ref("initial");
+  P.sourceRef := Some({
+    get: () => state^, set: next => state := next, update: _ => (), revision: () => 0,
+  });
+  let rejected = ref(false);
+  let _ = P.dispatchForMutation("invalid") |> catch(error => {
+    rejected := switch (Js.Exn.anyToExnInternal(error)) {
+    | Failure(message) => message == Printexc.to_string(Failure("cannot encode"))
+    | _ => false
+    };
+    resolve();
+  });
+  /* Check on the next microtask rather than waiting on a potentially stuck mutation. */
+  resolve() |> then_(() => {
+    let pending = P.status().pendingActions;
+    let unchanged = state^ == "initial" && pending == 0 && Hashtbl.length(P.pendingActions) == 0
+      && Hashtbl.length(P.mutationWaiters) == 0;
+    /* A plain dispatch has no promise, so the error callback is its only signal. */
+    P.dispatch("invalid");
+    let codecError = Printexc.to_string(Failure("cannot encode"));
+    let notified = failures^ == [|codecError, codecError|] && state^ == "initial"
+      && P.status().pendingActions == 0;
+    let details = "state=" ++ state^ ++ ", pending=" ++ string_of_int(pending)
+      ++ ", error callbacks=" ++ string_of_int(Array.length(failures^));
+    P.dispatch("valid");
+    let queued = state^ == "valid" && P.status().pendingActions == 1;
+    P.dispose();
+    BrowserTestUtils.assertTrue(
+      ~label="Offline dispatch rejects codec errors before optimistic updates and queues valid actions",
+      rejected^ && unchanged && notified && queued,
+      ~details,
+    );
+  });
 };
 
 let testLateLedgerWrite = () => {
@@ -1625,6 +1687,7 @@ let run = () => {
   |> then_(_ => testWhenIdleWaitsForPendingActionSettlement())
   |> then_(_ => testPersistenceOpsRunInOrder())
   |> then_(_ => testPersistenceFailure())
+  |> then_(_ => testOfflineActionCodec())
   |> then_(_ => testLateLedgerWrite())
   |> then_(_ => testAckSettlement())
   |> then_(_ => testActionIds())
