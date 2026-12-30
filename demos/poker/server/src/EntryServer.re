@@ -5,7 +5,7 @@ let getServerState =
   Lwt.return(UniversalRouterDream.State());
 };
 
-let render = (~context, ~serverState: unit, ()) => {
+let render = (~resync, ~context, ~serverState: unit, ()) => {
   let UniversalRouterDream.{basePath, pathname: serverPathname, search: serverSearch} = context;
   let app =
     <UniversalRouter
@@ -15,8 +15,11 @@ let render = (~context, ~serverState: unit, ()) => {
       serverPathname
       serverSearch
     />;
+  let document = Routes.router.document;
+  let transport = resync ? "resync" : "bridge";
+  let head = Some(<meta name="poker-transport" content=transport />);
   UniversalRouter.renderDocument(
-    ~router=Routes.router,
+    ~router={...Routes.router, document: {...document, head}},
     ~children=app,
     ~basePath,
     ~pathname=serverPathname,
@@ -27,4 +30,5 @@ let render = (~context, ~serverState: unit, ()) => {
   );
 };
 
-let app = UniversalRouterDream.app(~router=Routes.router, ~getServerState, ~render, ());
+let app = (~resync, ()) =>
+  UniversalRouterDream.app(~router=Routes.router, ~getServerState, ~render=render(~resync), ());

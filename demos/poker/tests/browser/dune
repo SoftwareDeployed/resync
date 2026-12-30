@@ -1,6 +1,8 @@
+(copy_files (files ../../ui/src/PokerAdmission.re))
+
 (library
  (name poker_browser_test)
- (modules PokerProbe PokerBrowserTest PokerTestServer)
+ (modules PokerProbe PokerBrowserTest PokerTestServer PokerAdmission)
  (wrapped false)
  (libraries melange.js playwright_js)
  (modes melange)

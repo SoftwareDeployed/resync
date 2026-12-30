@@ -46,8 +46,10 @@ let no_store_file root path mime request =
   Dream.set_header response "Cache-Control" "no-store";
   Lwt.return response
 
+let app = EntryServer.app ~resync:(Sys.getenv_opt "POKER_TRANSPORT" = Some "resync") ()
+
 let ssr request =
-  let* response = UniversalRouterDream.handler ~app:EntryServer.app request in
+  let* response = UniversalRouterDream.handler ~app request in
   Dream.set_header response "Content-Type" "text/html; charset=utf-8";
   Dream.set_header response "Cache-Control" "no-store";
   Lwt.return response

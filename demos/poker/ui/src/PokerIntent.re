@@ -14,6 +14,17 @@ let intent = (kind, fields) =>
     ),
   );
 
+type command =
+  | Leave
+  | Deal
+  | Restart
+  | Mode(bool)
+  | Action(PokerTypes.action)
+  | Time(int)
+  | Resume
+  | Return(bool)
+  | Replay(int, int);
+
 let restore = token => intent("restore", [|("token", Js.Json.string(token))|]);
 let join = code => intent("join", [|("code", Js.Json.string(code))|]);
 let replay = (number, id) => intent("replay", [|
@@ -50,3 +61,14 @@ let act = action => {
     };
   intent("action", [|("action", jsonObject(fields))|]);
 };
+
+let encode = fun
+  | Leave => leave()
+  | Deal => deal()
+  | Restart => restart()
+  | Mode(jev) => selectMode(jev ? "jev" : "local")
+  | Action(action) => act(action)
+  | Time(turn) => requestTime(turn)
+  | Resume => resume()
+  | Return(post) => returnToPlay(~post)
+  | Replay(number, id) => replay(number, id);
