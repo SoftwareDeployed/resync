@@ -1030,6 +1030,11 @@ module Synced = {
       },
     }, Schema.session);
 
+    let encodeAction = action =>
+      try(Ok(Schema.action_to_json(action))) {
+      | error => Error(Printexc.to_string(error))
+      };
+
     let sendCommand = (id, action) =>
       switch (Controller.getConnectionHandle()) {
       | Some((_, subscription)) when Mux.needsSnapshot(subscription) =>
@@ -1037,25 +1042,29 @@ module Synced = {
            alive to receive the pending recovery snapshot. */
         Error("Waiting for an authoritative snapshot")
       | Some((handle, subscription)) when commandReady^ =>
-        let sequence = commandSequence^ +. 1.;
-        let sent = try {
-          sequence <= 9007199254740991. && Mux.sendPositionedCommand(
-            ~subscription, ~actionId=id, ~sequence, ~action=Schema.action_to_json(action), handle,
-          );
-        } {
-        | _ => false
-        };
-        if (sent) {
-          commandSequence := sequence;
-          Hashtbl.replace(commands, id, action);
-          Controller.scheduleAckTimeout(id, () =>
-            if (Hashtbl.mem(commands, id)) {endCommandSubscription(~reason="timeout", handle, subscription)}
-          );
-          StoreRuntimeLifecycle.markActionPending(lifecycle, id);
-          Ok(id);
-        } else {
-          endCommandSubscription(handle, subscription);
-          Error(hasSession ? "Session ended; command outcome unknown" : "Command was not sent");
+        switch (encodeAction(action)) {
+        | Error(reason) => Error(reason)
+        | Ok(payload) =>
+          let sequence = commandSequence^ +. 1.;
+          let sent = try {
+            sequence <= 9007199254740991. && Mux.sendPositionedCommand(
+              ~subscription, ~actionId=id, ~sequence, ~action=payload, handle,
+            );
+          } {
+          | _ => false
+          };
+          if (sent) {
+            commandSequence := sequence;
+            Hashtbl.replace(commands, id, action);
+            Controller.scheduleAckTimeout(id, () =>
+              if (Hashtbl.mem(commands, id)) {endCommandSubscription(~reason="timeout", handle, subscription)}
+            );
+            StoreRuntimeLifecycle.markActionPending(lifecycle, id);
+            Ok(id);
+          } else {
+            endCommandSubscription(handle, subscription);
+            Error(hasSession ? "Session ended; command outcome unknown" : "Command was not sent");
+          };
         };
       | _ => Error("No confirmed session")
       };
@@ -1274,11 +1283,6 @@ module Synced = {
       actions.set(nextState);
       refreshOptimisticState();
     };
-
-    let encodeAction = action =>
-      try(Ok(Schema.action_to_json(action))) {
-      | error => Error(Printexc.to_string(error))
-      };
 
     let sendToTransport = (record: StoreCache.action_record(action)) =>
       switch (Controller.getConnectionHandle()) {
