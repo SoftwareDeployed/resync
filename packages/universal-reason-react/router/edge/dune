@@ -21,7 +21,7 @@
  (libraries route_manifest_gen yojson))
 
 (rule
- (targets routes.json)
+ (targets routes.json transport.json)
  (deps
   (:manifests
    ../../../../demos/llm-chat/routes/routes.json
