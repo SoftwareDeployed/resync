@@ -1,0 +1,16 @@
+/* A connection owns exactly one scheduled drain. Closing is idempotent
+   and prevents a delayed writer or scheduler from reviving the queue. */
+type t;
+type outcome = [ | `Sent | `Timeout | `Error];
+
+let send: (~sleep: float => Lwt.t(unit)=?, string => Lwt.t(unit), string) => Lwt.t(outcome);
+let create: (
+  ~schedule: (unit => Lwt.t(unit)) => unit=?,
+  ~write: string => Lwt.t(outcome),
+  ~on_failure: unit => Lwt.t(unit),
+  unit,
+) => t;
+
+let enqueue: (t, string) => Lwt.t(unit);
+let close: t => unit;
+let is_closed: t => bool;

@@ -1,7 +1,12 @@
 (library
  (name reason_realtime_dream_middleware)
  (public_name resync.reason_realtime_dream_middleware)
- (modules Adapter Middleware Cloudflare_compat Edge_transport Mutation_result Action_store Sql_action_store In_memory_action_store Server_builder Mutation_json)
+ (modules
+  Adapter Middleware Cloudflare_compat Edge_transport
+  Realtime_frame Realtime_dispatch Realtime_actions
+  Realtime_delivery Realtime_membership Realtime_connection
+  Mutation_result Action_store Sql_action_store In_memory_action_store
+  Server_builder Mutation_json)
  (modules_without_implementation action_store)
  (wrapped false)
   (libraries universal_reason_react_router_native universal_reason_react_uuid_native dream eqaf lwt.unix caqti caqti.classic caqti-lwt)

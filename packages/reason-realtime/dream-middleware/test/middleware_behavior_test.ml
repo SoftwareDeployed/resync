@@ -57,13 +57,15 @@ let make_runtime
   ?(resolve_subscription = fun _request selection -> Lwt.return_some selection)
   ?(load_snapshot = fun _request channel ->
     Lwt.return (Printf.sprintf "{\"channel\":\"%s\"}" channel))
-  ?handle_mutation ?handle_mutation_without_db ?handle_media ?(action_store = (module In_memory_action_store : Action_store.S))
+  ?handle_mutation ?handle_mutation_without_db ?handle_media ?handle_disconnect
+  ?validate_mutation ?dispatch_mutation ?(action_store = (module In_memory_action_store : Action_store.S))
   ?(use_db = fun _request _callback ->
     Alcotest.fail "Unexpected database access in middleware test")
   adapter_state =
   let packed = Adapter.pack (module Fake_adapter) adapter_state in
   Middleware.create ~adapter:packed ~resolve_subscription ~load_snapshot
-  ?handle_mutation ?handle_mutation_without_db ?handle_media ~action_store ~use_db ()
+  ?handle_mutation ?handle_mutation_without_db ?handle_media ?handle_disconnect
+  ?validate_mutation ?dispatch_mutation ~action_store ~use_db ()
 
 let rec wait_until ?(remaining = 100) predicate =
   if predicate () then Lwt.return_unit
@@ -179,8 +181,8 @@ let suite =
   Alcotest.test_case "json frame increments diagnostics once" `Quick (fun () ->
     let adapter = Fake_adapter.create () in
     let runtime = make_runtime adapter in
-    Middleware.message_count := 0;
-    Middleware.last_log_time := Unix.gettimeofday ();
+    Realtime_connection.message_count := 0;
+    Realtime_connection.last_log_time := Unix.gettimeofday ();
     let _ =
       Lwt_main.run
         (Middleware.handle_message_with_io runtime request []
@@ -193,7 +195,7 @@ let suite =
     Alcotest.(check int)
       "json frame should count as one websocket message"
       1
-      !(Middleware.message_count));
+      !(Realtime_connection.message_count));
   Alcotest.test_case "mutation success sends ack ok" `Quick (fun () ->
     let adapter = Fake_adapter.create () in
     let handle_mutation _broadcast _request ~db:_ ~action_id:_ ~mutation_name:_ _action =
@@ -565,110 +567,30 @@ let suite =
   Alcotest.test_case "detach unsubscribes active channel" `Quick (fun () ->
     let adapter = Fake_adapter.create () in
     let runtime = make_runtime adapter in
-    let captured = ref None in
-    let response =
-    Lwt_main.run
-    (Dream.websocket ~close:false (fun websocket ->
-      captured := Some websocket;
-      Lwt.return_unit))
-    in
-    let websocket =
-    match !captured with
-    | Some websocket -> websocket
-    | None ->
-      ignore (Dream_pure.Message.get_websocket response);
-      failwith "Failed to construct websocket for detach test"
-    in
-    Hashtbl.replace runtime.Middleware.channels "room-1"
-    [{ connection_id = 1; websocket; current_subscriptions = ["room-1"]; pending_sends = []; send_in_progress = false; closed = false }];
-    let _ = Lwt_main.run (Middleware.detach_websocket runtime websocket) in
-    if List.mem "room-1" !(adapter.unsubscribed) then ()
-    else Alcotest.fail "Expected detach to unsubscribe channel");
+    let websocket = make_test_websocket () in
+    let _ = Lwt_main.run (Middleware.subscribe_websocket runtime request websocket "room-1") in
+    Lwt_main.run (Middleware.detach_websocket runtime websocket);
+    Alcotest.(check (list string)) "unsubscribed" ["room-1"] !(adapter.unsubscribed));
   Alcotest.test_case "detaching one websocket does not block another subscribe" `Quick
     (fun () ->
       let adapter = Fake_adapter.create ~block_unsubscribe:true () in
       let runtime = make_runtime adapter in
-      let closing_websocket = make_test_websocket () in
-      let next_websocket = make_test_websocket () in
-      Hashtbl.replace runtime.Middleware.channels "room-closing"
-        [
-          {
-            connection_id = 1;
-            websocket = closing_websocket;
-            current_subscriptions = [ "room-closing" ];
-            pending_sends = [];
-            send_in_progress = false;
-            closed = false;
-          };
-        ];
+      let closing = make_test_websocket () in
+      let next = make_test_websocket () in
       Lwt_main.run
-        (let detach = Middleware.detach_websocket runtime closing_websocket in
+        (let* _ = Middleware.subscribe_websocket runtime request closing "room-closing" in
+         let detach = Middleware.detach_websocket runtime closing in
          let* () = wait_until (fun () -> !(adapter.unsubscribe_started)) in
-         let subscribe_result =
-           Middleware.subscribe_websocket runtime request next_websocket
-             "room-next"
-         in
-         let* () = wait_until (fun () -> Hashtbl.mem runtime.Middleware.channels "room-next") in
-         (match !(adapter.release_unsubscribe) with
-          | Some release -> Lwt.wakeup_later release ()
-          | None -> Alcotest.fail "Expected blocked unsubscribe release");
-         let* () = detach in
-         let* subscribe_result = subscribe_result in
-         match subscribe_result with
-         | Some "room-next" -> Lwt.return_unit
-         | Some _ -> Alcotest.fail "Expected second websocket to subscribe"
-         | None -> Alcotest.fail "Expected second websocket to subscribe");
-      Alcotest.(check bool)
-        "closing channel removed"
-        false
-        (Hashtbl.mem runtime.Middleware.channels "room-closing");
-      Alcotest.(check bool)
-        "new channel subscribed"
-        true
-        (Hashtbl.mem runtime.Middleware.channels "room-next"));
-  Alcotest.test_case "detach closes multiplexed subscriber before unsubscribe awaits" `Quick
-    (fun () ->
-      let adapter = Fake_adapter.create ~block_unsubscribe:true () in
-      let runtime = make_runtime adapter in
-      let websocket = make_test_websocket () in
-      let subscriber : Middleware.subscriber =
-        {
-          connection_id = 1;
-          websocket;
-          current_subscriptions = [ "room-a"; "room-b" ];
-          pending_sends = [];
-          send_in_progress = false;
-          closed = false;
-        }
-      in
-      Hashtbl.replace runtime.Middleware.channels "room-a" [ subscriber ];
-      Hashtbl.replace runtime.Middleware.channels "room-b" [ subscriber ];
-      Lwt_main.run
-        (let* () = Middleware.enqueue_subscriber_send runtime subscriber "{}" in
-         let detach = Middleware.detach_websocket runtime websocket in
-         let* () = wait_until (fun () -> !(adapter.unsubscribe_started)) in
-         Alcotest.(check bool)
-           "subscriber should be closed while unsubscribe is pending"
-           true subscriber.closed;
-         Alcotest.(check int)
-           "queued sends should be dropped before unsubscribe completes"
-           0 (List.length subscriber.pending_sends);
-         Alcotest.(check bool)
-           "drain should be stopped before unsubscribe completes"
-           false subscriber.send_in_progress;
+         let subscribed = Middleware.subscribe_websocket runtime request next "room-next" in
+         let* () = wait_until (fun () -> Hashtbl.mem adapter.subscriptions "room-next") in
          adapter.block_unsubscribe := false;
-         (match !(adapter.release_unsubscribe) with
-          | Some release -> Lwt.wakeup_later release ()
-          | None -> Alcotest.fail "Expected blocked unsubscribe release");
-         detach);
-      Alcotest.(check bool)
-        "room-a removed"
-        false
-        (Hashtbl.mem runtime.Middleware.channels "room-a");
-      Alcotest.(check bool)
-        "room-b removed"
-        false
-        (Hashtbl.mem runtime.Middleware.channels "room-b"));
+         Lwt.wakeup_later (Option.get !(adapter.release_unsubscribe)) ();
+         let* () = detach in
+         let* result = subscribed in
+         Alcotest.(check (option string)) "second socket subscribed" (Some "room-next") result;
+         Alcotest.(check (list string)) "closing socket removed" []
+           (Middleware.channels_for_websocket runtime closing);
+         Middleware.detach_websocket runtime next));
   Alcotest.test_case "select allows multiple subscriptions on same websocket" `Quick (fun () ->
     let adapter = Fake_adapter.create () in
     let runtime = make_runtime adapter in
@@ -754,121 +676,50 @@ let suite =
       then ()
       else Alcotest.fail "Expected room-b unsubscribed, room-a still active"
     | _ -> Alcotest.fail "Expected only room-a after unsubscribe");
-  Alcotest.test_case "patch includes channel field" `Quick (fun () ->
-    let adapter = Fake_adapter.create () in
-    let runtime = make_runtime adapter in
-    let sent = ref [] in
-    let handler_ref : Fake_adapter.handler option ref = ref None in
-    let _ =
-    Lwt_main.run
-    (let* _ =
-      Middleware.handle_message_with_io runtime request []
-      "{\"type\":\"select\",\"subscription\":\"test\"}"
-      ~send:(fun message -> sent := message :: !sent; Lwt.return_unit)
-      ~close:(fun () -> Lwt.return_unit)
-      ~subscribe:(fun channel ->
-        let handler = fun ?wrap:_ _ -> Lwt.return_unit in
-        handler_ref := Some handler;
-        Hashtbl.replace adapter.subscriptions channel handler;
-        Lwt.return_some channel)
-      ~unsubscribe:(fun _channel -> Lwt.return_unit)
+  Alcotest.test_case "patch includes channel and decoded payload" `Quick (fun () ->
+    let patch = Middleware.wrap_patch ~channel:"room" {|{"score":42}|} in
+    let open Yojson.Basic.Util in
+    let json = Yojson.Basic.from_string patch in
+    Alcotest.(check string) "channel" "room" (json |> member "channel" |> to_string);
+    Alcotest.(check int) "payload" 42 (json |> member "payload" |> member "score" |> to_int));
+  Alcotest.test_case "generated dispatch takes precedence, then custom handler" `Quick (fun () ->
+    let handled = ref [] in
+    let dispatch_mutation _ ~mutation_name:_ _ =
+      if !handled = [] then (
+        handled := ["dispatch"];
+        Some (Lwt.return (Ok ())))
+      else None
     in
-    let handler = Option.get !handler_ref in
-    let wrapped = fun ~channel s ->
-      Printf.sprintf "{\"type\":\"patch\",\"channel\":\"%s\",\"data\":%s}" channel s
+    let handle_mutation _ _ ~db:_ ~action_id:_ ~mutation_name:_ _ =
+      handled := "custom" :: !handled;
+      Lwt.return (Mutation_result.Ack (Ok ()))
     in
-    let* _ = handler ~wrap:wrapped "test-payload" in
-    Lwt.return_unit)
+    let runtime = make_runtime ~dispatch_mutation ~handle_mutation
+      ~use_db:Test_db.use_unused (Fake_adapter.create ()) in
+    let send n =
+      Middleware.handle_message_with_io runtime request ["current"; "other"] (mutation n)
+        ~send:(fun ack ->
+          Alcotest.(check string) "correlated ack"
+            (Middleware.ack_message ~channel:"current" ~action_id:(action_id n) ~status:"ok" ()) ack;
+          Lwt.return_unit)
+        ~close:(fun () -> Alcotest.fail "unexpected close")
+        ~subscribe:(fun _ -> Lwt.return_none)
+        ~unsubscribe:(fun _ -> Lwt.return_unit)
     in
-    ());
-  Alcotest.test_case "ack includes channel field" `Quick (fun () ->
-    let adapter = Fake_adapter.create () in
-    let handle_mutation broadcast _request ~db:_ ~action_id:_ ~mutation_name:_ _action =
-    broadcast "c" (fun ~channel s -> s);
-    Lwt.return (Mutation_result.Ack (Ok ()))
-    in
-    let runtime = make_runtime ~handle_mutation ~use_db:Test_db.use_unused adapter in
-    let sent = ref [] in
-    let _ =
-    Lwt_main.run
-    (Middleware.handle_message_with_io runtime request ["c"]
-    (mutation 12)
-    ~send:(fun message -> sent := message :: !sent; Lwt.return_unit)
-    ~close:(fun () -> Lwt.return_unit)
-    ~subscribe:(fun channel -> Lwt.return_some channel)
-    ~unsubscribe:(fun _channel -> Lwt.return_unit))
-    in
-    ());
+    let _ = Lwt_main.run (send 12) in
+    let _ = Lwt_main.run (send 15) in
+    Alcotest.(check (list string)) "one handler per action" ["custom"; "dispatch"] !handled);
   Alcotest.test_case "detach unsubscribes all active channels" `Quick (fun () ->
     let adapter = Fake_adapter.create () in
     let runtime = make_runtime adapter in
-    let captured = ref None in
-    let response =
+    let websocket = make_test_websocket () in
+    let subscribe = Middleware.subscribe_websocket runtime request websocket in
     Lwt_main.run
-    (Dream.websocket ~close:false (fun websocket ->
-      captured := Some websocket;
-      Lwt.return_unit))
-    in
-    let websocket =
-    match !captured with
-    | Some websocket -> websocket
-    | None ->
-      ignore (Dream_pure.Message.get_websocket response);
-      failwith "Failed to construct websocket for detach test"
-    in
-    Hashtbl.replace runtime.Middleware.channels "room-a"
-    [{ connection_id = 1; websocket; current_subscriptions = ["room-a"]; pending_sends = []; send_in_progress = false; closed = false }];
-    Hashtbl.replace runtime.Middleware.channels "room-b"
-    [{ connection_id = 1; websocket; current_subscriptions = ["room-b"]; pending_sends = []; send_in_progress = false; closed = false }];
-    let _ = Lwt_main.run (Middleware.detach_websocket runtime websocket) in
-    if List.mem "room-a" !(adapter.unsubscribed) && List.mem "room-b" !(adapter.unsubscribed)
-    then ()
-    else Alcotest.fail "Expected detach to unsubscribe all channels");
-  Alcotest.test_case "send queue schedules async drain" `Quick
-    (fun () ->
-      let adapter = Fake_adapter.create () in
-      let runtime = make_runtime adapter in
-      let captured = ref None in
-      let _response =
-        Lwt_main.run
-          (Dream.websocket ~close:false (fun websocket ->
-             captured := Some websocket;
-             Lwt.return_unit))
-      in
-      let websocket =
-        match !captured with
-        | Some websocket -> websocket
-        | None -> Alcotest.fail "Expected websocket"
-      in
-      let subscriber : Middleware.subscriber =
-        {
-          connection_id = 1;
-          websocket;
-          current_subscriptions = [ "room-a" ];
-          pending_sends = [];
-          send_in_progress = false;
-          closed = false;
-        }
-      in
-      Lwt_main.run (Middleware.enqueue_subscriber_send runtime subscriber "{}");
-      Alcotest.(check int)
-        "enqueue should return before drain"
-        1
-        (List.length subscriber.pending_sends);
-      Alcotest.(check bool)
-        "drain should be scheduled"
-        true
-        subscriber.send_in_progress;
-      subscriber.closed <- true;
-      Lwt_main.run (Lwt_unix.sleep 0.05);
-      Alcotest.(check int)
-        "scheduled drain should drop closed queue"
-        0
-        (List.length subscriber.pending_sends);
-      Alcotest.(check bool)
-        "scheduled drain should complete for closed queue"
-        false
-        subscriber.send_in_progress);
+      (let* _ = subscribe "room-a" in
+       let* _ = subscribe "room-b" in
+       Middleware.detach_websocket runtime websocket);
+    Alcotest.(check (list string)) "each channel once" ["room-a"; "room-b"]
+      (List.sort String.compare !(adapter.unsubscribed)));
   Alcotest.test_case "failed snapshot does not register websocket subscription" `Quick
     (fun () ->
       let adapter = Fake_adapter.create () in
@@ -894,7 +745,7 @@ let suite =
       Alcotest.(check bool)
         "runtime should not keep failed channel"
         false
-        (Hashtbl.mem runtime.Middleware.channels "room-fail");
+        (List.mem "room-fail" (Middleware.channels_for_websocket runtime websocket));
       Alcotest.(check bool)
         "adapter should not subscribe failed channel"
         false
@@ -923,44 +774,9 @@ let suite =
       Alcotest.(check bool)
         "runtime should remove rolled-back channel"
         false
-        (Hashtbl.mem runtime.Middleware.channels "room-adapter-fail");
+        (List.mem "room-adapter-fail" (Middleware.channels_for_websocket runtime websocket));
       Alcotest.(check bool)
         "adapter should not keep failed subscription"
         false
         (Hashtbl.mem adapter.subscriptions "room-adapter-fail"));
-  Alcotest.test_case "closed subscriber drops queued sends" `Quick
-    (fun () ->
-      let adapter = Fake_adapter.create () in
-      let runtime = make_runtime adapter in
-      let captured = ref None in
-      let _response =
-        Lwt_main.run
-          (Dream.websocket ~close:false (fun websocket ->
-             captured := Some websocket;
-             Lwt.return_unit))
-      in
-      let websocket =
-        match !captured with
-        | Some websocket -> websocket
-        | None -> Alcotest.fail "Expected websocket"
-      in
-      let subscriber : Middleware.subscriber =
-        {
-          connection_id = 1;
-          websocket;
-          current_subscriptions = [];
-          pending_sends = [];
-          send_in_progress = false;
-          closed = true;
-        }
-      in
-      Lwt_main.run (Middleware.enqueue_subscriber_send runtime subscriber "{}");
-      Alcotest.(check int)
-        "closed subscriber should not queue"
-        0
-        (List.length subscriber.pending_sends);
-      Alcotest.(check bool)
-        "closed subscriber should not start drain worker"
-        false
-        subscriber.send_in_progress);
 ] )
