@@ -942,8 +942,9 @@ let watched = () => {
     check("told once when the client leaves", told);
     /* The owner of the request may be gone before its socket is open. */
     let left = Weak.create(1);
+    let heard = ref(0);
     let* () = {
-      let* ws = watched_by(stop => {stop(4401); () => ()}, t);
+      let* ws = watched_by(stop => {stop(4401); () => incr(heard)}, t);
       Weak.set(left, 0, Some(ws));
       let* code = close_code(ws);
       check("closed before it was used", code == 4401);
@@ -952,6 +953,8 @@ let watched = () => {
     let* () = Lwt.pause();
     Gc.full_major();
     check("and not kept", !Weak.check(left, 0));
+    let* once = eventually(() => heard^ == 1);
+    check("its watcher hears of the end all the same", once);
     let* _ = opened(t);
     Lwt.return_unit;
   }), [ordinary, managed]);

@@ -119,13 +119,18 @@ let rec keep_checking = (t, socket, {SessionStore.ends, _} as entry) => {
   };
 };
 
+/* Closes a socket that no session could end. The client connects again. */
+let refuse = close => {
+  close(session_ended);
+  () => ();
+};
+
 /* The request opened a socket. Answers with what to call when it has ended.
    One that took too long to open is closed before anything is read from it,
    and the client connects again. */
 let watch = (t, socket, entry, close) =>
   if (is_over(socket) || monotonic() >= good_until(t, entry)) {
-    close(session_ended);
-    () => ();
+    refuse(close);
   } else {
     socket.close = Some(close);
     Lwt.async(() => keep_checking(t, socket, entry));

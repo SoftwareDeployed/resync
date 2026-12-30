@@ -124,10 +124,13 @@ let close = websocket =>
     },
   );
 
-let rec receive = (~handle, ~detach, websocket, id, channels) => {
+let rec receive = (~handle, ~detach, ~stopped, websocket, id, channels) => {
   let* message = Dream.receive(websocket);
   switch (message) {
   | None => detach(websocket, id)
+  /* Dream hands over a message that the close cut short as if it were whole.
+     Whoever sent it is gone. */
+  | Some(_) when stopped^ => detach(websocket, id)
   | Some("") =>
     let* () = detach(websocket, id);
     close(websocket);
@@ -140,7 +143,7 @@ let rec receive = (~handle, ~detach, websocket, id, channels) => {
       },
     );
     let* () = Lwt.pause();
-    receive(~handle, ~detach, websocket, id, next);
+    receive(~handle, ~detach, ~stopped, websocket, id, next);
   };
 };
 
@@ -190,6 +193,8 @@ let managed = (~heartbeat=_ => false, ~setup, request) =>
         Lwt.async(() => Lwt.catch(() => Dream.close_websocket(~code, socket), _ => Lwt.return_unit));
       };
     ended := watch(request, stop);
+    /* Stopped by the watcher itself, before there was anything to call. */
+    if (stopped^) {ended^()};
     let serve = () => {
       /* A failed ordinary queue is evicted, not a transport failure.
          Wait for unlink before giving the next input a fresh FIFO. */
@@ -300,12 +305,14 @@ let websocket = (~handle, ~detach, request) =>
   Dream.websocket(~close=false, socket => {
     let id = opened();
     /* Closing ends the reads below, which detach the socket as usual. */
-    let ended = watch(request, code =>
-      Lwt.async(() => Lwt.catch(() => Dream.close_websocket(~code, socket), _ => Lwt.return_unit))
-    );
+    let stopped = ref(false);
+    let ended = watch(request, code => {
+      stopped := true;
+      Lwt.async(() => Lwt.catch(() => Dream.close_websocket(~code, socket), _ => Lwt.return_unit));
+    });
     Lwt.finalize(
       () => Lwt.catch(
-        () => receive(~handle=handle(request), ~detach, socket, id, []),
+        () => receive(~handle=handle(request), ~detach, ~stopped, socket, id, []),
         exn => {
           Printf.eprintf("[resync] conn=%d fatal error: %s\n%!", id, Printexc.to_string(exn));
           detached(id);

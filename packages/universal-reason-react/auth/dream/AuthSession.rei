@@ -41,7 +41,9 @@ type store =
     each of their sockets every [recheck] seconds, 30 by default. They close
     it when the answer says that the session has ended, or when there is no
     answer after another [recheck] seconds. A socket opened by a page of
-    another site or of a sibling subdomain that carries the cookie gets 403. */
+    another site or of a sibling subdomain that carries the cookie gets 403.
+    One opened by the very request that signs in closes at once, and the
+    client connects again with the new cookie. */
 let middleware:
   (
     ~store: store=?,

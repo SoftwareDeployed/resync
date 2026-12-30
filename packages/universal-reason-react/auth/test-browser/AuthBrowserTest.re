@@ -53,15 +53,15 @@ let inbox_after_news = (page, words) => {
   read(page, "inbox");
 };
 let count = (text, words) => Array.length(Js.String.split(~sep=words, text)) - 1;
-let rec opened = (page, ~times, attempts) => {
+let rec opened = (~channel="news", page, ~times, attempts) => {
   let* text = read(page, "inbox");
-  if (count(text, "[news open]") >= times) {
+  if (count(text, "[" ++ channel ++ " open]") >= times) {
     P.resolve();
   } else if (attempts == 0) {
     P.reject(Failure("no new connection: " ++ text));
   } else {
     let* () = BrowserTestUtils.sleep(100);
-    opened(page, ~times, attempts - 1);
+    opened(~channel, page, ~times, attempts - 1);
   };
 };
 
@@ -130,6 +130,35 @@ let run = browser => {
   Playwright.closeContext(context);
 };
 
+/* Two tabs of one user, who signs out in the first and then in again. The
+   second still names her, but its sockets opened while nobody was signed in. */
+let same_user_again = browser => {
+  let* context = Playwright.newContext(browser);
+  let* first = visit(context, site ++ "/");
+  let* () = opened(first, ~times=1, 100);
+  let* () = Playwright.click(first, "#ada");
+  let* () = opened(~channel="inbox-ada", first, ~times=1, 100);
+  let* second = visit(context, site ++ "/");
+  let* () = opened(second, ~times=1, 100);
+  let* () = Playwright.click(second, "#refresh");
+  let* () = opened(~channel="inbox-ada", second, ~times=2, 100);
+  let* () = Playwright.click(first, "#out");
+  let* () = opened(second, ~times=3, 100);
+  let* () = Playwright.click(first, "#ada");
+  let* () = opened(~channel="inbox-ada", first, ~times=2, 100);
+  let* text = read(second, "inbox");
+  let* () = check("signed out and in again elsewhere, a tab's sockets are nobody's",
+    count(text, "[inbox-ada open]") == 2, ~details=text);
+  let* () = Playwright.click(second, "#refresh");
+  let* () = opened(~channel="inbox-ada", second, ~times=3, 100);
+  let* () = check("a refresh makes them hers", true);
+  let* () = Playwright.click(second, "#refresh");
+  let* () = BrowserTestUtils.sleep(2000);
+  let* text = read(second, "inbox");
+  let* () = check("and the next one leaves them alone", count(text, "[news open]") == 4, ~details=text);
+  Playwright.closeContext(context);
+};
+
 let start = () =>
   TestServer.buildAndStart(
     ~buildArgs=[|
@@ -158,6 +187,7 @@ let () = {
     let* browser = Playwright.launch(Playwright.chromium, Playwright.makeLaunchOptions(~headless=true, ()));
     let* code =
       run(browser)
+      |> P.then_(() => same_user_again(browser))
       |> P.then_(() => P.resolve(0))
       |> P.catch(error => {
            Js.log2("[FAIL]", error);

@@ -338,9 +338,11 @@ host, need different names: `AuthSession.middleware ~cookie:"shop.session" ()`.
 - **Your other routes.** `SameSite=Lax` keeps other sites from sending the
   cookie with a POST, but not a sibling subdomain. Use
   `AuthSession.same_origin` as shown above.
-- **Other tabs.** Their sockets connect again as whoever the cookie now names,
-  but their `Auth.t` hears nothing. If a page shows who is signed in, call
-  `AuthClient.refresh` when it becomes visible.
+- **Other tabs.** After a sign-out in one tab, the sockets of the others connect
+  again as whoever the cookie names at that moment. They do not notice a sign-in
+  that follows, and neither does their `Auth.t`. Call `AuthClient.refresh` when a
+  page becomes visible: it updates the holder and connects the sockets again
+  where needed.
 - **Data in the browser.** Stores keep snapshots and unsent actions in
   IndexedDB by scope key. Put the user's id in the scope key of a store that
   holds private data. Otherwise the next user of the browser sees the last

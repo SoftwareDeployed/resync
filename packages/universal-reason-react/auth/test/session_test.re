@@ -846,6 +846,37 @@ let sockets_end_with_the_session = () => {
   Alcotest.(check(int))("signing in as somebody else closes it too", 4401, run(closing(next)));
 };
 
+/* A message can arrive in pieces. When the socket closes before the last one,
+   Dream hands over what there is as if it were all. */
+let unfinished_message = () => {
+  let {app, writers, _} = realtime();
+  let tab = browser();
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  let ws = socket(tab, app);
+  let write = {|{"type":"mutation","actionId":"7f5f3c1e-6d1f-4c4e-9b0a-1d2c3b4a5f61","action":{"kind":"post"}}|};
+  Lwt_main.run(Message.send(~end_of_message=`Continues, fst(ws), write));
+  ignore(send(tab, app, `POST, "/auth/sign-out"));
+  Alcotest.(check(int))("the socket closes", 4401, Lwt_main.run(closing(ws)));
+  Lwt_main.run(Lwt_unix.sleep(0.05));
+  Alcotest.(check(list(string)))("and the write is dropped", [], writers^);
+};
+
+/* A middleware of the application signs in whoever opens the socket. */
+let socket_of_a_sign_in = () => {
+  let between = (inner, request) =>
+    switch (AuthSession.user(request)) {
+    | Some(_) => inner(request)
+    | None => Lwt.bind(AuthSession.sign_in(request, _ => Lwt.return_ok(ada)), _ => inner(request))
+    };
+  let {app, _} = realtime(~between, ());
+  let tab = browser();
+  Alcotest.(check(int))("it closes at once", 4401, Lwt_main.run(closing(socket(tab, app))));
+  let ws = socket(tab, app);
+  Alcotest.check(frame, "the next one is hers", snapshot("inbox:ada"), Lwt_main.run(subscribe(ws, "inbox:ada")));
+  ignore(send(tab, app, `POST, "/auth/sign-out"));
+  Alcotest.(check(int))("and ends with her session", 4401, Lwt_main.run(closing(ws)));
+};
+
 let sockets_end_everywhere = () => {
   let {app, _} = realtime();
   let phone = browser() and laptop = browser() and other = browser();
@@ -1034,6 +1065,8 @@ let () =
         [
           Alcotest.test_case("sockets end with the session", `Quick, sockets_end_with_the_session),
           Alcotest.test_case("sockets end everywhere", `Quick, sockets_end_everywhere),
+          Alcotest.test_case("a message cut short", `Quick, unfinished_message),
+          Alcotest.test_case("the socket of a sign-in", `Quick, socket_of_a_sign_in),
           Alcotest.test_case("sign-out while a socket opens", `Quick, sign_out_while_a_socket_opens),
           Alcotest.test_case("sockets end with the lifetime", `Quick, sockets_end_with_the_lifetime),
           Alcotest.test_case("sockets that open late", `Quick, sockets_that_open_late),

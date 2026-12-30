@@ -217,7 +217,7 @@ module Socket = {
       ~onPatch, ~onSnapshot, ~onAck, ~eventUrl, ~baseUrl, (),
     );
 
-  let reconnectAll = () => ();
+  let reconnect = (~all as _) => ();
 };
 
 [@melange_only]
@@ -370,6 +370,8 @@ module Socket = {
     mutable baseUrl: string,
     mutable isConnecting: bool,
     mutable isClosing: bool,
+    /* Has lost its connection since [reconnect] last looked. */
+    mutable interrupted: bool,
   };
 
   [@mel.scope "Reflect"] external deleteState: (Js.Dict.t('a), string) => bool = "deleteProperty";
@@ -396,6 +398,7 @@ module Socket = {
     connectionState: {last_ping: Js.Date.now(), last_pong: Js.Date.now()},
     isConnecting: false,
     isClosing: false,
+    interrupted: false,
   };
 
   let getOrCreateStateByKey = (~key: string, ~eventUrl: string, ~baseUrl: string) =>
@@ -771,6 +774,7 @@ module Socket = {
   let rec disconnected = (state, code) =>
     if (!state.isClosing) {
       state.closeCode = code;
+      state.interrupted = true;
       disposeState(state);
       let subs = Js.Dict.entries(state.subscriptions);
       /* Install the single retry before invoking user code. A reentrant
@@ -1068,14 +1072,17 @@ module Socket = {
     );
 
   /* A socket stays whoever its cookies said when it opened. Open the shared
-     ones again after they changed. Private sessions carry their own
-     credential and are left alone. */
-  let reconnectAll = () =>
-    Js.Dict.values(globalStatesRef.contents)->Js.Array.forEach(~f=state =>
-      if (state.isConnecting || Option.is_some(state.websocket)) {
+     ones again: all of them after the cookies changed, and otherwise those
+     that lost their connection since the last time. The cookies may have
+     changed and changed back while they opened. Private sessions carry their
+     own credential and are left alone. */
+  let reconnect = (~all) =>
+    Js.Dict.values(globalStatesRef.contents)->Js.Array.forEach(~f=state => {
+      if ((all || state.interrupted) && (state.isConnecting || Option.is_some(state.websocket))) {
         disconnected(state, 1000);
-      }
-    );
+      };
+      state.interrupted = false;
+    });
 
   let sendAction = (~handle: connection_handle, ~actionId: string, ~action: StoreJson.json) =>
     handle.sendWrite(~actionId, ~sequence=None, ~action);

@@ -241,6 +241,9 @@ let sign_in = (request, check) => {
         session.name = Some(name);
         session.state = Auth.Authenticated(user);
         session.answer = Set(token);
+        /* This request is not among the sockets of the new session. If it goes
+           on to open one, the client has to come back with the cookie. */
+        Dream.set_field(request, Realtime_connection.watcher, SessionSockets.refuse);
         Lwt.return(checked);
       } else if (more > 0) {
         attempt(more - 1);
