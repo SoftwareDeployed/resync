@@ -1,6 +1,6 @@
 (library
  (name store_browser_test)
- (modules StoreBrowserTest StoreHookOrderApp StoreMutationHookApp StoreTestServer)
+ (modules StoreBrowserTest StoreHookOrderApp StoreMutationHookApp StorePolicyApp StoreTestServer)
  (wrapped false)
  (libraries reason-react melange.dom melange.js playwright_js universal_reason_react_store_js)
  (modes melange)
@@ -68,8 +68,19 @@
   (write-file %{target} "<!doctype html><html><body><div id=\"root\"></div><script src=\"./StoreMutationHookApp.bundle.js\"></script></body></html>")))
 
 (rule
+ (target StorePolicyApp.bundle.js)
+ (deps
+  (package resync)
+  (:entrypoint dist/packages/universal-reason-react/store/test-browser/StorePolicyApp.mjs))
+ (mode (promote (until-clean) (into generated)))
+ (alias store-browser-tests)
+ (action
+  (run pnpm --config.verify-deps-before-run=false exec esbuild %{entrypoint} --bundle --format=iife --platform=browser --outfile=%{target})))
+
+(rule
  (targets .build_stamp)
  (deps
+  StorePolicyApp.bundle.js
   dist/packages/universal-reason-react/store/test-browser/StoreBrowserTest.mjs
   dist/packages/universal-reason-react/store/test-browser/StoreHookOrderApp.mjs
   dist/packages/universal-reason-react/store/test-browser/StoreMutationHookApp.mjs

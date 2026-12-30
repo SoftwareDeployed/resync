@@ -213,6 +213,66 @@ let rec waitForExactText = (~page, ~selector, ~expected, ~label, ~attemptsLeft) 
        }
      );
 
+/* Real browser store, with the peer controlled by Playwright. A private
+   command is deliberately never acknowledged. Only the normal offline
+   store should replay its seeded action after the next mount. */
+module PolicyTest = {
+  type socket;
+  [@mel.send] external routeWebSocket: (Playwright.page, string, socket => unit) => Js.Promise.t(unit) = "routeWebSocket";
+  [@mel.send] external onMessage: (socket, string => unit) => unit = "onMessage";
+  [@mel.send] external send: (socket, string) => unit = "send";
+  [@mel.send] external addScript: (Playwright.page, {. "path": string}) => Js.Promise.t(unit) = "addScriptTag";
+  let (let*) = (promise, f) => then_(f, promise);
+
+  let run = browser => {
+    let commands = ref([||]);
+    let replays = ref(0);
+    let connections = ref(0);
+    let* page = Playwright.newPage(browser);
+    let* () = routeWebSocket(page, "**/_events", socket => {
+      incr(connections);
+      onMessage(socket, frame => {
+        let json = StoreJson.parse(frame);
+        let field = fieldName =>
+          StoreJson.requiredField(~json, ~fieldName, ~decode=Melange_json.Primitives.string_of_json);
+        switch (field("type")) {
+        | "ping" => send(socket, {|{"type":"pong"}|})
+        | "select" when field("subscription") == "private" =>
+          send(socket, {|{"type":"snapshot","channel":"private","payload":"confirmed"}|})
+        | "command" =>
+          commands := (commands^)->Js.Array.concat(~other=[|field("action")|])
+        | "mutation" =>
+          if (field("action") == "add todo") {incr(replays)};
+          send(socket, StoreJson.stringify(value => value, StoreJson.Object.make(dict => {
+            StoreJson.Object.setString(dict, "type", "ack");
+            StoreJson.Object.setString(dict, "channel", "todos");
+            StoreJson.Object.setString(dict, "actionId", field("actionId"));
+            StoreJson.Object.setString(dict, "status", "ok");
+          })));
+        | _ => ()
+        };
+      });
+    });
+    let* _ = Playwright.goto(page, StoreTestServer.baseUrl ++ "/readyz");
+    let* () = addScript(page, {"path": Playwright.cwd()
+      ++ "/packages/universal-reason-react/store/test-browser/generated/StorePolicyApp.bundle.js"});
+    let* _ = Playwright.waitForSelectorWithTimeout(
+      page, "body[data-policy-result]", ~timeout=15000,
+    );
+    let* outcome = BrowserTestUtils.bodyText(page);
+    let* () = BrowserTestUtils.assertTrue(
+      ~label="Mounted private sessions isolate storage, time out and dispose",
+      outcome == "Policy checks passed",
+      ~details=outcome,
+    );
+    BrowserTestUtils.assertTrue(
+      ~label="No private retransmission; the default synced store still replays a pending todo",
+      commands^ == [|"timeout", "dispose"|] && replays^ == 1 && connections^ == 3,
+      ~details="Unexpected private sends, automatic reconnect, or missing todo replay",
+    );
+  };
+};
+
 let testUseMutationResultBrowserState = (~browser) => {
   let url =
     "file://"
@@ -745,7 +805,7 @@ let testSharedOwner = () => {
      subscriptions, real decoder, owner teardown and late-close guards. */
   owner.owner.isConnecting = true;
   independent.owner.isConnecting = true;
-  owner.owner.manual = true;
+  Mux.setManual(owner);
   let updates = ref(0);
   let snapshots = ref(0);
   let acks = ref(0);
@@ -866,7 +926,7 @@ let testWhenIdleWaitsForPendingActionSettlement = () => {
 
 /* Exercise the actual synced runtime without a socket. No IndexedDB exists
    in the test runner, so writes reject, including the terminal ledger write. */
-module AckProbe = StoreOffline.Synced.Make({
+module ProbeSchema = {
   type state = string;
   type action = string;
   type store = string;
@@ -905,7 +965,89 @@ module AckProbe = StoreOffline.Synced.Make({
   let validate = None;
   let queries = None;
   let cache = `IndexedDB;
+};
+
+module AckProbe = StoreOffline.Synced.Make(ProbeSchema);
+module PrivateProbe = StoreOffline.Synced.MakeWithPolicy({
+  include ProbeSchema;
+  let cache = `None;
+  let policy = StoreOffline.Synced.PrivateOnline({
+    onConfirmed: _ => (),
+    onDisconnect: _ => (),
+  });
+  let scopeKeyOfState = _ => "seat";
+  let subscriptionOfState = _ => Some("seat:table");
+  let reduce = (~state as _, ~action as _) => failwith("Optimistic private action");
 });
+
+/* A typed stand-in for just the browser socket. Exercise the actual
+   dispatcher, frame writer, acknowledgement handling and close path. */
+[@mel.obj]
+external testWire: (~readyState: int, ~send: (string => unit), ~close: (unit => unit), unit) => WebSocket.t = "";
+
+let testPrivateOnline = () => {
+  module P = PrivateProbe;
+  let confirmed = ref("initial");
+  P.sourceRef := Some({
+    get: () => confirmed^,
+    set: next => confirmed := next,
+    update: f => confirmed := f(confirmed^),
+    revision: () => 0,
+  });
+  let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
+  Mux.setManual(mux);
+  mux.owner.isConnecting = true;
+  let _ = Mux.subscribe(
+    ~channel="seat:table",
+    ~onClose=P.stopCommands,
+    ~onPatch=P.handlePatch,
+    ~onSnapshot=P.handleSnapshot,
+    ~onAck=(id, status, error) => P.handleAck(~shouldApplySideEffects=() => true, id, status, error),
+    mux,
+  );
+  P.Controller.setConnectionHandle(Some(mux));
+  let writes = ref(0);
+  let send = frame => {
+    let json = StoreJson.tryParse(frame)->Option.get;
+    let field = fieldName =>
+      StoreJson.requiredField(~json, ~fieldName, ~decode=Melange_json.Primitives.string_of_json);
+    if (field("type") == "command" && field("channel") == "table") {incr(writes)};
+  };
+  mux.owner.websocket = Some(testWire(~readyState=1, ~send, ~close=() => (), ()));
+  let rejected = promise => promise |> then_(_ => resolve(false)) |> catch(_ => resolve(true));
+  let dispatch = () => P.dispatchForMutation("bet");
+  let snapshot = value => P.handleSnapshot(Melange_json.Primitives.string_to_json(value));
+  let premature = rejected(dispatch());
+  let noEarlyWrite = writes^ == 0;
+  snapshot("100");
+  let first = dispatch();
+  let id = P.lifecycle.pendingActionIdsRef.contents[0];
+  Socket.receiveFrame(mux.owner, {|{"type":"ack","channel":"other","status":"ok","actionId":"|} ++ id ++ {|"}|});
+  let stillPending = P.status().pendingActions == 1 && confirmed^ == "100" && writes^ == 1;
+  P.handleAck(~shouldApplySideEffects=() => true, id, "ok", None);
+  let lost = rejected(dispatch());
+  /* Commit arrived but its acknowledgement did not. */
+  snapshot("80");
+  Mux.disconnect(mux);
+  let offline = rejected(dispatch());
+  let queued = Mux.sendAction(~actionId="stale", ~action=ProbeSchema.action_to_json("bet"), mux);
+  mux.owner.onConnected();
+  let safe = !queued && Array.length(mux.pending) == 0 && writes^ == 2
+    && confirmed^ == "80" && P.serializeSnapshot("80") == "null"
+    && Hashtbl.length(P.pendingActions) == 0 && Hashtbl.length(P.commands) == 0
+    && P.Controller.getBroadcastChannel() == None && P.status().pendingPersistence == 0
+    && P.status().pendingActions == 0 && Hashtbl.length(P.mutationWaiters) == 0;
+  P.dispose();
+  first
+  |> then_(_ => Js.Promise.all([|premature, lost, offline|]))
+  |> then_(results =>
+       BrowserTestUtils.assertTrue(
+         ~label="Private commands require a snapshot and never replay after a lost ack",
+         noEarlyWrite && stillPending && safe && results == [|true, true, true|],
+         ~details="Premature write, optimistic replay, cross-channel ack or an unsettled mutation",
+       )
+     );
+};
 
 let testAckSettlement = () => {
   let state = ref("initial");
@@ -1140,6 +1282,7 @@ let run = () => {
   |> then_(_ => testPersistenceOpsRunInOrder())
   |> then_(_ => testPersistenceFailure())
   |> then_(_ => testAckSettlement())
+  |> then_(_ => testPrivateOnline())
   |> then_(_ => testBootFailure())
   |> then_(_ => testPrunableAckedActionIdsHandleMalformedUuid())
   |> then_(_ => testPrunableAckedActionIdsHandleCurrentUuidTimestamp())
@@ -1169,6 +1312,7 @@ let run = () => {
             |> then_(_ => testCrossTabBroadcast(~browser))
             |> then_(_ => testOptionalQueryHooksPreserveHookOrder(~browser))
             |> then_(_ => testUseMutationResultBrowserState(~browser))
+            |> then_(_ => PolicyTest.run(browser))
             |> then_(_ => browser->Playwright.close)
           )
      })

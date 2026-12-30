@@ -43,7 +43,7 @@ module Multiplexed = {
     !t.disposed && Socket.sendOwnedFrame(t.owner, frame);
 
   let sendAction = (~actionId, ~action, t) => {
-    if (t.disposed) {
+    if (t.disposed || t.owner.manual) {
       false;
     } else if (sendFrame(~frame=RealtimeClient.mutationFrameString(actionId, action), t)) {
       t.pending = removePendingMutation(~actionId, t.pending);
@@ -53,6 +53,15 @@ module Multiplexed = {
       false;
     };
   };
+
+  /* Manual scopes never enqueue or fan out acks, including when callers
+     share this handle with other subscriptions. */
+  let setManual = t => {
+    t.owner.manual = true;
+    t.pending = [||];
+  };
+  let closeCode = t => t.owner.closeCode;
+  let disconnect = t => if (!t.disposed) {Socket.disconnected(t.owner, 1006)};
 
   let make = (~eventUrl, ~baseUrl) => {
     let owner = Socket.createOwner(~eventUrl, ~baseUrl, ~key="");
@@ -113,6 +122,9 @@ module Multiplexed = {
 module Multiplexed = {
   type t = unit;
   type subscription_handle = { channel: string, id: int };
+  let setManual = _t => ();
+  let closeCode = _t => 1006;
+  let disconnect = _t => ();
   let make = (~eventUrl as _, ~baseUrl as _) => ();
   let subscribe =
       (
