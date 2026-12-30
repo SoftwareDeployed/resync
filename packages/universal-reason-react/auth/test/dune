@@ -20,10 +20,15 @@
  (modules session_test)
  (libraries
   alcotest
+  bigstringaf
   dream
+  dream-pure
+  dream.server
   lwt.unix
   melange-json-native
   reason_realtime_dream_middleware
+  server-reason-react.react
+  universal_reason_react_router_native
   universal_reason_react_auth_dream
   universal_reason_react_auth_native
   yojson)

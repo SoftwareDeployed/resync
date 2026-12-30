@@ -9,7 +9,6 @@ type t = {
   mounted_health : bool;
   extra_routes : Dream.route list;
   pre_start : (unit -> unit) list;
-  dream_middlewares : Dream.middleware list;  (* newest first *)
 }
 
 let getenv ~var ~default =
@@ -59,7 +58,6 @@ let make
     mounted_health = false;
     extra_routes = [];
     pre_start = [];
-    dream_middlewares = [];
   }
 
 let doc_root t = t.doc_root
@@ -138,25 +136,6 @@ let with_providers ~router ?page ?(middleware = []) bindings t =
 
 let with_pre_start f t = { t with pre_start = f :: t.pre_start }
 
-let with_dream_middleware middleware t =
-  { t with dream_middlewares = middleware :: t.dream_middlewares }
-
-let handler t =
-  (* Compatibility for apps not yet mounting Health explicitly. *)
-  let health = if t.mounted_health then [] else
-    let router = UniversalRouter.(create [mount (Health.routes ())]) in
-    UniversalRouterDream.endpointRoutes ~router [health_binding]
-  in
-  let all_routes =
-    match List.rev t.dream_middlewares with
-    | [] -> t.middleware @ health @ t.extra_routes
-    | middlewares ->
-        (* The readiness probe stays outside, so a middleware that refuses
-           requests or opens a session cannot affect health checks. *)
-        health @ [ Dream.scope "/" middlewares (t.middleware @ t.extra_routes) ]
-  in
-  Cloudflare_compat.wrap ~enabled:t.cloudflare ~ready (Dream.router all_routes)
-
 let run t =
   (match t.adapter with
    | Some adapter ->
@@ -166,7 +145,13 @@ let run t =
             Printf.eprintf "Failed to connect notification listener: %s\n%!" msg)
    | None -> ());
   List.iter (fun f -> f ()) (List.rev t.pre_start);
-  let app = handler t in
+  (* Compatibility for apps not yet mounting Health explicitly. *)
+  let health = if t.mounted_health then [] else
+    let router = UniversalRouter.(create [mount (Health.routes ())]) in
+    UniversalRouterDream.endpointRoutes ~router [health_binding]
+  in
+  let all_routes = t.middleware @ health @ t.extra_routes in
+  let app = Cloudflare_compat.wrap ~enabled:t.cloudflare ~ready (Dream.router all_routes) in
   let with_pool =
     match t.db_uri with
     | Some db_uri -> Dream.sql_pool ~size:10 db_uri @@ app

@@ -58,17 +58,4 @@ val with_providers :
 
 val with_pre_start : (unit -> unit) -> t -> t
 
-val with_dream_middleware : Dream.middleware -> t -> t
-(** Wrap the realtime endpoint and every route added with [with_routes] in a
-    Dream middleware. The first middleware added is the outermost. The
-    readiness probe [/readyz] is not wrapped, so a middleware that refuses
-    requests cannot fail a health check. Middlewares run inside the SQL pool,
-    so one may use [Dream.sql]. *)
-
-val handler : t -> Dream.handler
-(** Everything [run] serves as one handler: the realtime endpoint, [/readyz],
-    the added routes and the Dream middlewares around them. It leaves out the
-    SQL pool, the logger and the listening socket. Use it to test a server in
-    process. *)
-
 val run : t -> unit

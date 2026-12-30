@@ -10,7 +10,9 @@
   caqti
   caqti-driver-postgresql
   caqti-lwt
+  digestif
   dream
+  dream-pure
   lwt.unix
   reason_realtime_dream_middleware
   universal_reason_react_auth_dream

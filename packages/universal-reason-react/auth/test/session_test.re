@@ -29,14 +29,13 @@ let remember = (browser, header) => {
 
 /* [origin] is the Origin header to send, or [None] to leave it out. [host]
    is the Host header. */
-let send =
+let request =
     (
       ~origin=Some("http://" ++ host),
       ~host=host,
       ~headers=[],
       ~body="",
       browser,
-      app,
       method_,
       target,
     ) => {
@@ -52,12 +51,16 @@ let send =
     | Some(value) => [("Origin", value)]
     | None => []
     };
-  let request =
-    Dream.request(~method_, ~target, ~headers=[("Host", host)] @ origin @ headers @ cookie, body);
-  let response = Lwt_main.run(app(request));
+  Dream.request(~method_, ~target, ~headers=[("Host", host)] @ origin @ headers @ cookie, body);
+};
+/* The browser's side of an answer that may still be on its way. */
+let finish = (browser, response) => {
+  let response = Lwt_main.run(response);
   List.iter(remember(browser), Dream.headers(response, "Set-Cookie"));
   response;
 };
+let send = (~origin=?, ~host=?, ~headers=?, ~body=?, browser, app, method_, target) =>
+  finish(browser, app(request(~origin?, ~host?, ~headers?, ~body?, browser, method_, target)));
 
 let status = response => Dream.status_to_int(Dream.status(response));
 let body = response => Lwt_main.run(Dream.body(response));
@@ -88,6 +91,7 @@ let identify = request =>
   );
 
 let pages = [
+  Dream.get("/broken", _ => Lwt.fail_with("broken")),
   Dream.get("/me", AuthSession.require((user, _) => Dream.respond(user.Auth.id))),
   Dream.get(
     "/dashboard",
@@ -117,12 +121,12 @@ let pages = [
   ),
 ];
 
-let server = (~store=?, ~secret=?, ~path=?, ()) =>
-  Server_builder.make(~doc_root=".", ())
-  |> AuthSession.with_sessions(~store?, ~secret?)
-  |> Server_builder.with_routes(AuthSession.routes(~path?, ~sign_in=identify, ()) @ pages)
-  |> Server_builder.handler;
-
+let server = (~path=?, ~cookie=?, ~lifetime=?, ~secure=?, ()) => {
+  let session = AuthSession.middleware(~cookie?, ~lifetime?, ~secure?, ());
+  Dream.router([
+    Dream.scope("/", [session], AuthSession.routes(~path?, ~sign_in=identify, ()) @ pages),
+  ]);
+};
 /* JSON compared as values, so the order of object fields does not matter. */
 let same_json = (label, expected, actual) =>
   Alcotest.(check(string))(
@@ -137,6 +141,8 @@ let auth_state =
       Format.pp_print_string(ppf, Melange_json.to_string(Auth.auth_state_to_json(state))),
     (==),
   );
+
+let whoami = (browser, app) => body(send(browser, app, `GET, "/whoami"));
 
 /* The body of a session route, read with the codec a client would use. */
 let check_state = (label, expected, response) =>
@@ -157,13 +163,13 @@ let anonymous_by_default = () => {
     Some("application/json"),
     Dream.header(response, "Content-Type"),
   );
-  Alcotest.(check(string))("handlers see nobody", "nobody", body(send(tab, app, `GET, "/whoami")));
+  Alcotest.(check(string))("handlers see nobody", "nobody", whoami(tab, app));
+  /* A session per visitor would let anyone fill the store. */
+  Alcotest.(check(int))("a visitor gets no cookie", 0, List.length(tab.cookies));
 };
 
 let sign_in_and_out = () => {
   let app = server() and tab = browser();
-  ignore(send(tab, app, `GET, "/auth/session"));
-  let before = tab.cookies;
   let response = send(~body="ada", tab, app, `POST, "/auth/sign-in");
   check_status("sign-in answers", 200, response);
   check_state("the answer is the new state", Auth.Authenticated(ada), response);
@@ -173,7 +179,7 @@ let sign_in_and_out = () => {
     {|["Authenticated",{"id":"ada","role":"admin"}]|},
     json(response),
   );
-  Alcotest.(check(bool))("the session cookie changed", true, tab.cookies != before && tab.cookies != []);
+  Alcotest.(check(list(string)))("one cookie", ["resync.session"], List.map(fst, tab.cookies));
   check_state("later requests are signed in", Auth.Authenticated(ada), send(tab, app, `GET, "/auth/session"));
   Alcotest.(check(string))("handlers see the user", "ada", body(send(tab, app, `GET, "/whoami")));
   let response = send(tab, app, `POST, "/auth/sign-out");
@@ -182,6 +188,7 @@ let sign_in_and_out = () => {
   check_not_stored("nor the sign-out answer", response);
   check_state("later requests are anonymous", Auth.Anonymous, send(tab, app, `GET, "/auth/session"));
   Alcotest.(check(string))("handlers see nobody again", "nobody", body(send(tab, app, `GET, "/whoami")));
+  Alcotest.(check(int))("and the cookie is gone", 0, List.length(tab.cookies));
 };
 
 let rejected_sign_in = () => {
@@ -227,85 +234,283 @@ let cross_site_posts = () => {
   Alcotest.(check(string))("is ignored", "ada", body(send(tab, app, `GET, "/whoami")));
 };
 
-/* The Set-Cookie header of the session, as the server wrote it. */
-let session_cookie = response =>
-  List.find_opt(
-    cookie => String.length(cookie) >= 14 && String.sub(cookie, 0, 14) == "dream.session=",
-    Dream.headers(response, "Set-Cookie"),
-  );
+/* The one Set-Cookie header of an answer: its name, and its attributes in
+   lower case. */
+let written = response =>
+  switch (Dream.headers(response, "Set-Cookie")) {
+  | [cookie] =>
+    let parts = List.map(String.trim, String.split_on_char(';', cookie));
+    let name = List.hd(String.split_on_char('=', List.hd(parts)));
+    let attributes = List.map(String.lowercase_ascii, List.tl(parts));
+    (name, List.sort(compare, attributes));
+  | cookies => Alcotest.fail(string_of_int(List.length(cookies)) ++ " cookies")
+  };
 
-let is_secure = cookie =>
-  List.exists(
-    attribute => String.lowercase_ascii(String.trim(attribute)) == "secure",
-    String.split_on_char(';', cookie),
-  );
-
-let secure_behind_a_proxy = () => {
+let cookie_attributes = () => {
   let app = server();
-  let visit = headers => session_cookie(send(~headers, browser(), app, `GET, "/auth/session"));
-  let secure = headers => Option.map(is_secure, visit(headers));
-  Alcotest.(check(option(bool)))("plain HTTP: not Secure", Some(false), secure([]));
-  Alcotest.(check(option(bool)))(
-    "an https page behind a proxy: Secure",
-    Some(true),
-    secure([("X-Forwarded-Proto", "https")]),
+  let sign_in = (~headers=[], ~origin="http://app.test", browser) =>
+    send(~headers, ~origin=Some(origin), ~body="ada", browser, app, `POST, "/auth/sign-in");
+  let shape = Alcotest.(pair(string, list(string)));
+  let plain = ["httponly", "max-age=1209600", "path=/", "samesite=lax"];
+  let secure = List.sort(compare, ["secure", ...plain]);
+  Alcotest.check(shape, "plain HTTP", ("resync.session", plain), written(sign_in(browser())));
+  let https = [("X-Forwarded-Proto", "https")];
+  let tab = browser();
+  Alcotest.check(
+    shape,
+    "behind a proxy that ends TLS",
+    ("__Host-resync.session", secure),
+    written(sign_in(~headers=https, ~origin="https://app.test", tab)),
   );
-  Alcotest.(check(option(bool)))(
+  Alcotest.check(
+    shape,
     "the first hop is the browser's",
-    Some(true),
-    secure([("X-Forwarded-Proto", "HTTPS, http")]),
+    ("__Host-resync.session", secure),
+    written(sign_in(~headers=[("X-Forwarded-Proto", "HTTPS, http")], ~origin="https://app.test", browser())),
   );
-  Alcotest.(check(option(bool)))(
-    "an http page behind a proxy: not Secure",
-    Some(false),
-    secure([("X-Forwarded-Proto", "http")]),
+  Alcotest.(check(string))("and it signs in", "ada", body(send(~headers=https, tab, app, `GET, "/whoami")));
+  /* A sibling subdomain can set the plain name for this host, not the other. */
+  let planted = {cookies: List.map(((_, value)) => ("resync.session", value), tab.cookies)};
+  Alcotest.(check(string))(
+    "over https only the protected name counts",
+    "nobody",
+    body(send(~headers=https, planted, app, `GET, "/whoami")),
   );
-  /* A cookie of the application is its own business. */
-  let themed = send(~headers=[("X-Forwarded-Proto", "https")], browser(), app, `GET, "/theme");
-  let theme =
-    List.find_opt(
-      cookie => String.length(cookie) >= 6 && String.sub(cookie, 0, 6) == "theme=",
-      Dream.headers(themed, "Set-Cookie"),
+  let response = send(~headers=https, ~origin=Some("https://app.test"), tab, app, `POST, "/auth/sign-out");
+  let (name, attributes) = written(response);
+  Alcotest.(check(string))("sign-out removes the same cookie", "__Host-resync.session", name);
+  Alcotest.(check(bool))("at once", true, List.mem("max-age=0", attributes));
+  /* A server that was told needs no header, and no header talks it out of it. */
+  let app = server(~secure=true, ()) and tab = browser();
+  let sign_in = (~headers=[], browser) =>
+    send(~headers, ~origin=Some("https://app.test"), ~body="ada", browser, app, `POST, "/auth/sign-in");
+  let expected = ("__Host-resync.session", secure);
+  Alcotest.check(shape, "told to be secure", expected, written(sign_in(tab)));
+  Alcotest.check(
+    shape, "whatever a proxy says", expected,
+    written(sign_in(~headers=[("X-Forwarded-Proto", "http")], browser())),
+  );
+  Alcotest.(check(string))("it signs in", "ada", whoami(tab, app));
+  let planted = {cookies: List.map(((_, value)) => ("resync.session", value), tab.cookies)};
+  Alcotest.(check(string))("never by the plain name", "nobody", whoami(planted, app));
+  check_status(
+    "an http page is another site",
+    400,
+    send(~origin=Some("http://app.test"), ~body="ada", tab, app, `POST, "/auth/sign-in"),
+  );
+};
+
+/* A page sends several requests at a time. One that left before the sign-in
+   and is answered after it must not take the new cookie away. */
+let answers_out_of_order = () => {
+  let (gate, go_on) = Lwt.wait();
+  let session = AuthSession.middleware();
+  let app =
+    Dream.router([
+      Dream.scope("/", [session], AuthSession.routes(~sign_in=identify, ()) @ pages @ [
+        Dream.get("/slow", request =>
+          Lwt.bind(gate, () =>
+            Dream.respond(Option.fold(~none="nobody", ~some=user => user.Auth.id, AuthSession.user(request)))
+          )
+        ),
+      ]),
+    ]);
+  let tab = browser();
+  ignore(send(~body="bob", tab, app, `POST, "/auth/sign-in"));
+  let earlier = {cookies: tab.cookies};
+  let slow = app(request(tab, `GET, "/slow"));
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  let signed_in = tab.cookies;
+  Alcotest.(check(bool))("still on its way", true, Lwt.is_sleeping(slow));
+  Lwt.wakeup_later(go_on, ());
+  let slow = finish(tab, slow);
+  Alcotest.(check(string))("it was bob's request", "bob", body(slow));
+  Alcotest.(check(list(string)))("its answer sets no cookie", [], Dream.headers(slow, "Set-Cookie"));
+  Alcotest.(check(bool))("the browser keeps the new one", true, tab.cookies == signed_in);
+  Alcotest.(check(string))("and the new session", "ada", whoami(tab, app));
+  Alcotest.(check(string))("the earlier one is over", "nobody", whoami(earlier, app));
+};
+
+/* Every request with a cookie is noted while it is served. */
+let requests_are_forgotten = () => {
+  let app = server() and tab = browser();
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  let served = Weak.create(3);
+  let serve = (at, target) => {
+    let request = request(tab, `GET, target);
+    Weak.set(served, at, Some(request));
+    ignore(Lwt_main.run(Lwt.catch(() => app(request), _ => Dream.respond(""))));
+  };
+  serve(0, "/whoami");
+  serve(1, "/missing");
+  serve(2, "/broken");
+  Gc.full_major();
+  let kept = List.init(3, Weak.check(served));
+  /* Used once more, so that it was there all along. */
+  Alcotest.(check(string))("the server still knows ada", "ada", whoami(tab, app));
+  Alcotest.(check(list(bool)))("but none of her requests", [false, false, false], kept);
+};
+
+let tokens = () => {
+  let app = server();
+  let token = browser => List.assoc("resync.session", browser.cookies);
+  let first = browser() and second = browser();
+  ignore(send(~body="ada", first, app, `POST, "/auth/sign-in"));
+  ignore(send(~body="ada", second, app, `POST, "/auth/sign-in"));
+  Alcotest.(check(int))("256 random bits", 43, String.length(token(first)));
+  Alcotest.(check(bool))("never the same", true, token(first) != token(second));
+  List.iter(
+    value => {
+      let response = send({cookies: [("resync.session", value)]}, app, `GET, "/whoami");
+      Alcotest.(check(string))("an unknown token is nobody", "nobody", body(response));
+      Alcotest.(check(list(string)))("and gets no cookie", [], Dream.headers(response, "Set-Cookie"));
+    },
+    ["x", String.make(43, 'A'), String.make(100000, 'A'), String.sub(token(first), 0, 42)],
+  );
+};
+
+/* A copy of the cookie is worth nothing once the session has ended, and
+   using it does not make the session last longer. */
+let sessions_end = () => {
+  let app = server() and tab = browser();
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  let copy = {cookies: tab.cookies};
+  Alcotest.(check(string))("a copy works while the session lives", "ada", whoami(copy, app));
+  ignore(send(tab, app, `POST, "/auth/sign-out"));
+  Alcotest.(check(string))("not after sign-out", "nobody", whoami(copy, app));
+  let app = server(~lifetime=1.2, ()) and tab = browser();
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  let copy = {cookies: tab.cookies};
+  let rec use = remaining =>
+    if (remaining > 0) {
+      Lwt_main.run(Lwt_unix.sleep(0.35));
+      ignore(whoami(copy, app));
+      use(remaining - 1);
+    };
+  Alcotest.(check(string))("signed in", "ada", whoami(copy, app));
+  use(4);
+  Alcotest.(check(string))("nor after its lifetime, however much it is used", "nobody", whoami(copy, app));
+  let rejects = build =>
+    switch (build()) {
+    | exception (Invalid_argument(_)) => ()
+    | _ => Alcotest.fail("accepted")
+    };
+  rejects(() => AuthSession.middleware(~lifetime=0., ()));
+  rejects(() => AuthSession.middleware(~lifetime=nan, ()));
+  rejects(() => AuthSession.middleware(~recheck=0., ()));
+};
+
+let everywhere = () => {
+  let session = AuthSession.middleware();
+  let app =
+    Dream.router([
+      Dream.scope("/", [session], AuthSession.routes(~sign_in=identify, ()) @ pages @ [
+        Dream.post("/reset/:id", request =>
+          Lwt.bind(AuthSession.sign_out_everywhere(request, ~user_id=Dream.param(request, "id")), () =>
+            Dream.respond(
+              switch (AuthSession.user(request)) {
+              | Some(user) => user.Auth.id
+              | None => "nobody"
+              },
+            )
+          )
+        ),
+      ]),
+    ]);
+  let phone = browser() and laptop = browser() and other = browser();
+  ignore(send(~body="ada", phone, app, `POST, "/auth/sign-in"));
+  ignore(send(~body="ada", laptop, app, `POST, "/auth/sign-in"));
+  ignore(send(~body="bob", other, app, `POST, "/auth/sign-in"));
+  Alcotest.(check(string))("bob stays signed in", "bob", body(send(other, app, `POST, "/reset/ada")));
+  Alcotest.(check(string))("ada's phone is signed out", "nobody", whoami(phone, app));
+  Alcotest.(check(string))("and her laptop", "nobody", whoami(laptop, app));
+  Alcotest.(check(string))("not bob", "bob", whoami(other, app));
+  Alcotest.(check(string))("one's own session ends at once", "nobody", body(send(other, app, `POST, "/reset/bob")));
+  Alcotest.(check(int))("with its cookie", 0, List.length(other.cookies));
+};
+
+/* Somebody who knows the old password signs in again and again. The check of
+   one of these sign-ins reads the account just before the password changes,
+   and ends after all sessions were ended. */
+let overtaken_sign_in = () => {
+  let password = ref("old") and role = ref("admin");
+  let hold = ref(Lwt.return_unit) and checks = ref(0);
+  /* Reads the account, then takes its time with the password. */
+  let check = request => {
+    incr(checks);
+    let expected = password^ and user = {Auth.id: "ada", role: role^} and wait = hold^;
+    Lwt.bind(Dream.body(request), given =>
+      Lwt.map(() => given == expected ? Ok(user) : Error("wrong password"), wait)
     );
-  Alcotest.(check(option(bool)))("other cookies are left alone", Some(false), Option.map(is_secure, theme));
-  let lookalike =
-    List.find_opt(
-      cookie => String.starts_with(~prefix="my.dream.session=", cookie),
-      Dream.headers(themed, "Set-Cookie"),
+  };
+  let account = _ => Lwt.return_ok({Auth.id: "ada", role: role^});
+  let everywhere = request => AuthSession.sign_out_everywhere(request, ~user_id="ada");
+  let answer = request =>
+    Dream.respond(
+      switch (AuthSession.user(request)) {
+      | Some(user) => user.Auth.id ++ " " ++ user.role
+      | None => "nobody"
+      },
     );
-  Alcotest.(check(option(bool)))(
-    "also one with a similar name",
-    Some(false),
-    Option.map(is_secure, lookalike),
-  );
-  Alcotest.(check(option(bool)))(
-    "next to a Secure session cookie",
-    Some(true),
-    Option.map(is_secure, session_cookie(themed)),
-  );
-  /* The cookie written at sign-in is the one the browser keeps. */
-  let response =
-    send(
-      ~headers=[("X-Forwarded-Proto", "https")],
-      ~origin=Some("https://app.test"),
-      ~body="ada",
-      browser(),
-      app,
-      `POST,
-      "/auth/sign-in",
+  let session = AuthSession.middleware();
+  let app =
+    Dream.router([
+      Dream.scope("/", [session], AuthSession.routes(~sign_in=check, ()) @ [
+        Dream.get("/who", answer),
+        /* Changes the password and keeps this browser signed in. */
+        Dream.post("/password", request => {
+          password := "new";
+          Lwt.bind(everywhere(request), () =>
+            Lwt.bind(AuthSession.sign_in(request, account), _ => answer(request))
+          );
+        }),
+        Dream.post("/demote", request => {
+          role := "member";
+          Lwt.bind(everywhere(request), () => answer(request));
+        }),
+        /* The interface says not to do this. */
+        Dream.post("/inside", request =>
+          Lwt.bind(
+            AuthSession.sign_in(request, request => Lwt.bind(everywhere(request), () => account(request))),
+            _ => answer(request),
+          )
+        ),
+      ]),
+    ]);
+  let who = browser => body(send(browser, app, `GET, "/who"));
+  /* Starts a sign-in, lets [change] happen while its check runs, ends it. */
+  let overtaken = (browser, password, change) => {
+    let (gate, go_on) = Lwt.wait();
+    hold := gate;
+    checks := 0;
+    let late = app(request(~body=password, browser, `POST, "/auth/sign-in"));
+    change();
+    hold := Lwt.return_unit;
+    Alcotest.(check(bool))("the sign-in is under way", true, Lwt.is_sleeping(late));
+    Lwt.wakeup_later(go_on, ());
+    let late = finish(browser, late);
+    Alcotest.(check(int))("its check runs again", 2, checks^);
+    late;
+  };
+  let thief = browser() and owner = browser() and phone = browser();
+  let late =
+    overtaken(thief, "old", () =>
+      Alcotest.(check(string))("the password changes", "ada admin", body(send(owner, app, `POST, "/password")))
     );
-  check_status("sign-in through the proxy", 200, response);
-  Alcotest.(check(option(bool)))("its cookie is Secure", Some(true), Option.map(is_secure, session_cookie(response)));
-  Alcotest.(check(int))(
-    "and is written once",
-    1,
-    List.length(
-      List.filter(
-        cookie => String.length(cookie) >= 14 && String.sub(cookie, 0, 14) == "dream.session=",
-        Dream.headers(response, "Set-Cookie"),
-      ),
-    ),
-  );
+  check_status("the old password no longer counts", 401, late);
+  Alcotest.(check(list(string)))("no cookie", [], Dream.headers(late, "Set-Cookie"));
+  Alcotest.(check(string))("no session", "nobody", who(thief));
+  Alcotest.(check(string))("the owner stays signed in", "ada admin", who(owner));
+  let late =
+    overtaken(phone, "new", () =>
+      Alcotest.(check(string))("the account is demoted", "nobody", body(send(owner, app, `POST, "/demote")))
+    );
+  check_state("the sign-in gets the new role", Auth.Authenticated({id: "ada", role: "member"}), late);
+  Alcotest.(check(string))("and keeps it", "ada member", who(phone));
+  switch (send(phone, app, `POST, "/inside")) {
+  | exception (Failure(_)) => ()
+  | _ => Alcotest.fail("a check that ends the sessions it is about to add to went through")
+  };
 };
 
 /* What a browser and a proxy can send with a POST, and whether it is let in. */
@@ -365,6 +570,17 @@ let same_origin = () => {
     post(~origin=Some("https://app.test"), [("X-Forwarded-Proto", "https")]),
   );
   check("host names compare without case", 200, post(~origin=Some("http://APP.test"), []));
+  /* Names that a URL parser can cut short, or read past. */
+  check("a name that begins with this address", 400, post(~origin=Some("http://1.2.3.4.evil.test"), ~host="1.2.3.4", []));
+  check(
+    "two names that begin with the same address",
+    400,
+    post(~origin=Some("http://1.2.3.4.a.app.test"), ~host="1.2.3.4.b.app.test", []),
+  );
+  check("the address itself", 200, post(~origin=Some("http://1.2.3.4:8080"), ~host="1.2.3.4:8080", []));
+  check("this name as a user of another", 400, post(~origin=Some("http://app.test@evil.test"), []));
+  check("an IPv6 address", 200, post(~origin=Some("http://[::1]:8080"), ~host="[::1]:8080", []));
+  check("another one", 400, post(~origin=Some("http://[::2]:8080"), ~host="[::1]:8080", []));
   check("an Origin that is not a URL", 400, post(~origin=Some("app.test"), []));
   check("a page that is neither http nor https", 400, post(~origin=Some("ftp://app.test"), []));
   /* On routes of the application, and without the session middleware. */
@@ -405,52 +621,24 @@ let guards = () => {
   Alcotest.(check(string))("the right role passes", "ada", body(send(tab, app, `GET, "/admin")));
 };
 
-let other_stores_and_paths = () => {
-  let app = server(~store=AuthSession.Cookie, ~secret="0123456789abcdef0123456789abcdef", ~path="/api/auth", ());
+/* Two applications under one host, such as two demos behind one Worker. */
+let paths_and_names = () => {
+  let one = server(~path="/api/auth", ~cookie="one.session", ()) and two = server();
   let tab = browser();
-  check_status("the default path is gone", 404, send(tab, app, `GET, "/auth/session"));
-  check_state("custom path", Auth.Anonymous, send(tab, app, `GET, "/api/auth/session"));
-  check_state("cookie store signs in", Auth.Authenticated(ada), send(~body="ada", tab, app, `POST, "/api/auth/sign-in"));
-  Alcotest.(check(string))("and remembers", "ada", body(send(tab, app, `GET, "/whoami")));
-  /* A second server with the same secret reads the same cookie. */
-  let twin = server(~store=AuthSession.Cookie, ~secret="0123456789abcdef0123456789abcdef", ());
-  Alcotest.(check(string))("a server with the same secret agrees", "ada", body(send(tab, twin, `GET, "/whoami")));
-};
-
-/* The cookie store keeps nothing on the server, so it cannot take back a
-   cookie it has handed out. The guide says so; this keeps it honest. */
-let cookie_store_keeps_no_record = () => {
-  let secret = "0123456789abcdef0123456789abcdef";
-  let app = server(~store=AuthSession.Cookie, ~secret, ());
-  let tab = browser();
-  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
-  let copied = {cookies: tab.cookies};
-  check_state("sign-out answers anonymous", Auth.Anonymous, send(tab, app, `POST, "/auth/sign-out"));
-  Alcotest.(check(string))("the browser is signed out", "nobody", body(send(tab, app, `GET, "/whoami")));
-  Alcotest.(check(string))(
-    "a copy of the old cookie still signs in",
-    "ada",
-    body(send(copied, app, `GET, "/whoami")),
-  );
-  /* The stores that keep sessions on the server do take it back. */
-  let app = server() and tab = browser();
-  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
-  let copied = {cookies: tab.cookies};
-  ignore(send(tab, app, `POST, "/auth/sign-out"));
-  Alcotest.(check(string))(
-    "the memory store forgets the old session",
-    "nobody",
-    body(send(copied, app, `GET, "/whoami")),
-  );
+  check_status("the default path is gone", 404, send(tab, one, `GET, "/auth/session"));
+  check_state("custom path", Auth.Authenticated(ada), send(~body="ada", tab, one, `POST, "/api/auth/sign-in"));
+  ignore(send(~body="bob", tab, two, `POST, "/auth/sign-in"));
+  Alcotest.(check(string))("the first keeps its session", "ada", whoami(tab, one));
+  Alcotest.(check(string))("the second has its own", "bob", whoami(tab, two));
 };
 
 let middleware_alone = () => {
   let app = AuthSession.middleware((), Dream.router(AuthSession.routes(~sign_in=identify, ()) @ pages));
   let tab = browser();
   ignore(send(~body="bob", tab, app, `POST, "/auth/sign-in"));
-  Alcotest.(check(string))("works without Server_builder", "bob", body(send(tab, app, `GET, "/whoami")));
+  Alcotest.(check(string))("works around a router", "bob", whoami(tab, app));
   let direct = AuthSession.middleware((), request =>
-    Lwt.bind(AuthSession.sign_in(request, ada), () =>
+    Lwt.bind(AuthSession.sign_in(request, _ => Lwt.return_ok(ada)), _ =>
       Dream.respond(
         switch (AuthSession.state(request)) {
         | Auth.Authenticated(user) => user.id
@@ -460,32 +648,282 @@ let middleware_alone = () => {
     )
   );
   Alcotest.(check(string))("sign_in is visible in the same request", "ada", body(send(browser(), direct, `GET, "/")));
+  switch (AuthSession.user(Dream.request(""))) {
+  | exception (Failure(_)) => ()
+  | _ => Alcotest.fail("answered without the middleware")
+  };
 };
 
-let middleware_order = () => {
-  let tag = (name, inner, request) =>
-    Lwt.map(
-      response => {
-        Dream.add_header(response, "X-Order", name);
-        response;
-      },
-      inner(request),
+/* An application as its server mounts it: the route tree names the session,
+   and the sign-in routes share the one middleware value. */
+module HomePage = {
+  let make = (~params as _, ~searchParams as _, ()) => React.null;
+};
+let in_a_route_tree = () => {
+  let page = UniversalRouter.get("/account");
+  let router: UniversalRouter.t(unit) =
+    UniversalRouter.(
+      create([
+        mount(Health.routes()),
+        group(~middleware=["session"], [
+          mount(fragment(() => [resource(page)])),
+          index(~id="home", ~page=(module HomePage), ()),
+        ], ()),
+      ])
     );
+  /* Server rendering reads the same session. */
+  let rendered =
+    UniversalRouterDream.app(
+      ~router,
+      ~getServerState=context =>
+        Lwt.return(UniversalRouterDream.Redirect({
+          location: "/as/" ++ Option.fold(~none="nobody", ~some=user => user.Auth.id, AuthSession.user(context.request)),
+          permanent: false,
+        })),
+      ~render=(~context as _, ~serverState as _, ()) => React.null,
+      (),
+    );
+  let session = AuthSession.middleware();
   let app =
-    Server_builder.make(~doc_root=".", ())
-    |> Server_builder.with_dream_middleware(tag("first"))
-    |> Server_builder.with_dream_middleware(tag("second"))
-    |> Server_builder.with_routes([Dream.get("/", _ => Dream.respond("ok"))])
-    |> Server_builder.handler;
-  let response = send(browser(), app, `GET, "/");
-  /* The innermost middleware adds its header first. */
-  Alcotest.(check(list(string)))("first added is outermost", ["second", "first"], Dream.headers(response, "X-Order"));
-  let probe = send(browser(), app, `GET, "/readyz");
-  check_status("readiness is still served", 200, probe);
-  Alcotest.(check(list(string)))("outside the middlewares", [], Dream.headers(probe, "X-Order"));
+    Dream.router(
+      UniversalRouterDream.mount(
+        ~router,
+        ~page=UniversalRouterDream.handler(~app=rendered),
+        ~middleware=[("session", session)],
+        [
+          Server_builder.health_binding,
+          (page, AuthSession.require((user, _) => Dream.respond(user.Auth.id))),
+        ],
+      )
+      @ [Dream.scope("/", [session], AuthSession.routes(~sign_in=identify, ()))],
+    );
   let tab = browser();
-  check_status("with sessions on", 200, send(tab, server(), `GET, "/readyz"));
-  Alcotest.(check(int))("a probe opens no session", 0, List.length(tab.cookies));
+  let probe = send(tab, app, `GET, "/readyz");
+  check_status("the probe", 200, probe);
+  Alcotest.(check(list(string)))("opens no session", [], Dream.headers(probe, "Set-Cookie"));
+  check_status("the page needs a user", 401, send(tab, app, `GET, "/account"));
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  Alcotest.(check(string))("and sees the one who signed in", "ada", body(send(tab, app, `GET, "/account")));
+  Alcotest.(check(option(string)))("so does a rendered page", Some("/as/ada"),
+    Dream.header(send(tab, app, `GET, "/"), "Location"));
+};
+
+/* A page over TLS, on a wildcard route. */
+let wildcard_over_tls = () => {
+  let session = AuthSession.middleware();
+  let app =
+    Dream.router([
+      Dream.scope("/", [session], AuthSession.routes(~sign_in=identify, ()) @ [
+        Dream.get("/files/**", AuthSession.require((user, _) => Dream.respond(user.Auth.id))),
+      ]),
+    ]);
+  let call = (~cookie=[], ~body="", method_, target) => {
+    let request =
+      Dream.request(~method_, ~target, ~headers=[("Host", host), ("Origin", "https://" ++ host)] @ cookie, body);
+    Dream__server.Helpers.set_tls(request, true);
+    Lwt_main.run(app(request));
+  };
+  let signed_in = call(~body="ada", `POST, "/auth/sign-in");
+  let (name, attributes) = written(signed_in);
+  Alcotest.(check(string))("the protected name", "__Host-resync.session", name);
+  Alcotest.(check(bool))("is Secure", true, List.mem("secure", attributes));
+  let pair = List.hd(String.split_on_char(';', List.hd(Dream.headers(signed_in, "Set-Cookie"))));
+  Alcotest.(check(string))("signs in there too", "ada", body(call(~cookie=[("Cookie", pair)], `GET, "/files/a/b.txt")));
+};
+
+/* Realtime: the endpoint of the framework, with a private channel per user. */
+module Adapter_stub = {
+  type t = unit;
+  let start = () => Lwt.return_unit;
+  let stop = () => Lwt.return_unit;
+  let subscribe = (_, ~channel as _, ~handler as _) => Lwt.return_unit;
+  let unsubscribe = (_, ~channel as _) => Lwt.return_unit;
+};
+module Stream = Dream_pure.Stream;
+module Message = Dream_pure.Message;
+
+type realtime = {
+  app: Dream.handler,
+  broadcast: (string, string) => Lwt.t(unit),
+  writers: ref(list(string)),
+};
+let realtime = (~lifetime=?, ~recheck=?, ~between=inner => inner, ()) => {
+  let writers = ref([]);
+  let name = request =>
+    switch (AuthSession.user(request)) {
+    | Some(user) => user.Auth.id
+    | None => "nobody"
+    };
+  let endpoint =
+    Middleware.create(
+      ~adapter=Adapter.pack((module Adapter_stub), ()),
+      ~resolve_subscription=(request, channel) =>
+        Lwt.return(channel == "inbox:" ++ name(request) ? Some(channel) : None),
+      ~load_snapshot=(_, channel) => Lwt.return("\"" ++ channel ++ "\""),
+      ~handle_mutation_without_db=(_, request, ~action_id as _, ~mutation_name as _, _) => {
+        writers := [name(request), ...writers^];
+        Lwt.return(Mutation_result.Ack(Ok()));
+      },
+      (),
+    );
+  let session = AuthSession.middleware(~lifetime?, ~recheck?, ());
+  let app =
+    Dream.router([
+      Dream.scope("/", [session], AuthSession.routes(~sign_in=identify, ()) @ pages
+        @ [
+          Dream.scope("/", [between], [Middleware.route("/_events", endpoint)]),
+          Dream.post("/close/:id", request =>
+            Lwt.bind(AuthSession.sign_out_everywhere(request, ~user_id=Dream.param(request, "id")), () =>
+              Dream.empty(`No_Content)
+            )
+          ),
+        ]),
+    ]);
+  {app, broadcast: (channel, payload) => Middleware.broadcast(endpoint, channel, payload), writers};
+};
+
+let connect = (~headers=[], ~origin="http://app.test", tab, app) =>
+  send(~headers=[("Upgrade", "websocket"), ...headers], ~origin=Some(origin), tab, app, `GET, "/_events");
+let socket = (tab, app) =>
+  switch (Message.get_websocket(connect(tab, app))) {
+  | Some(socket) => socket
+  | None => Alcotest.fail("no websocket")
+  };
+let within = promise =>
+  Lwt.pick([promise, Lwt.bind(Lwt_unix.sleep(3.), () => Lwt.fail_with("nothing within 3 s"))]);
+let receive = socket => within(Message.receive(fst(socket)));
+let say = (socket, frame) => Message.send(fst(socket), frame);
+let subscribe = (socket, channel) =>
+  Lwt.bind(say(socket, {|{"type":"select","subscription":"|} ++ channel ++ {|"}|}), () => receive(socket));
+/* The code the server closes with. Anything it sends before that is an
+   error. */
+let closing = socket => {
+  let (closed, resolve) = Lwt.wait();
+  let rec read = () =>
+    Stream.read(
+      fst(socket),
+      ~data=(data, at, length, _, _) => {
+        let text = Bigstringaf.substring(data, ~off=at, ~len=length);
+        Lwt.wakeup_later_exn(resolve, Failure("a frame before the close: " ++ text));
+      },
+      ~flush=read,
+      ~ping=(_, _, _) => read(),
+      ~pong=(_, _, _) => read(),
+      ~close=code => Lwt.wakeup_later(resolve, code),
+      ~exn=Lwt.wakeup_later_exn(resolve),
+    );
+  read();
+  within(closed);
+};
+let snapshot = channel =>
+  Some({|{"type":"snapshot","channel":"|} ++ channel ++ {|","payload":"|} ++ channel ++ {|"}|});
+let frame = Alcotest.(option(string));
+
+let sockets_end_with_the_session = () => {
+  let {app, broadcast, writers} = realtime();
+  let tab = browser();
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  let first = socket(tab, app) and second = socket(tab, app);
+  let run = Lwt_main.run;
+  Alcotest.check(frame, "ada reads her inbox", snapshot("inbox:ada"), run(subscribe(first, "inbox:ada")));
+  Alcotest.check(frame, "in two tabs", snapshot("inbox:ada"), run(subscribe(second, "inbox:ada")));
+  let write = {|{"type":"mutation","actionId":"7f5f3c1e-6d1f-4c4e-9b0a-1d2c3b4a5f60","action":{"kind":"post"}}|};
+  run(say(first, write));
+  ignore(run(receive(first)));
+  Alcotest.(check(list(string)))("and writes", ["ada"], writers^);
+  ignore(send(tab, app, `POST, "/auth/sign-out"));
+  /* The new user of this browser, before the old page notices anything. */
+  ignore(send(~body="bob", tab, app, `POST, "/auth/sign-in"));
+  run(Lwt.catch(() => say(first, String.map(c => c == '7' ? '8' : c, write)), _ => Lwt.return_unit));
+  run(broadcast("inbox:ada", {|{"type":"custom","payload":"private"}|}));
+  Alcotest.(check(int))("sign-out closes the socket", 4401, run(closing(first)));
+  Alcotest.(check(int))("every one of them", 4401, run(closing(second)));
+  run(Lwt_unix.sleep(0.05));
+  Alcotest.(check(list(string)))("nothing is written as ada any more", ["ada"], writers^);
+  let next = socket(tab, app);
+  Alcotest.check(frame, "a new socket is bob's", snapshot("inbox:bob"), run(subscribe(next, "inbox:bob")));
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  Alcotest.(check(int))("signing in as somebody else closes it too", 4401, run(closing(next)));
+};
+
+let sockets_end_everywhere = () => {
+  let {app, _} = realtime();
+  let phone = browser() and laptop = browser() and other = browser();
+  ignore(send(~body="ada", phone, app, `POST, "/auth/sign-in"));
+  ignore(send(~body="ada", laptop, app, `POST, "/auth/sign-in"));
+  ignore(send(~body="bob", other, app, `POST, "/auth/sign-in"));
+  let first = socket(phone, app) and second = socket(laptop, app) and bobs = socket(other, app);
+  ignore(send(other, app, `POST, "/close/ada"));
+  Alcotest.(check(int))("ada's phone", 4401, Lwt_main.run(closing(first)));
+  Alcotest.(check(int))("and her laptop", 4401, Lwt_main.run(closing(second)));
+  Alcotest.check(frame, "not bob's", snapshot("inbox:bob"), Lwt_main.run(subscribe(bobs, "inbox:bob")));
+};
+
+/* The session is there when the request arrives and gone when the socket
+   opens, because a middleware of the application waits in between. */
+let sign_out_while_a_socket_opens = () => {
+  let (gate, go_on) = Lwt.wait();
+  let {app, _} = realtime(~between=(inner, request) => Lwt.bind(gate, () => inner(request)), ());
+  let tab = browser();
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  let opening = app(request(~headers=[("Upgrade", "websocket")], tab, `GET, "/_events"));
+  ignore(send(tab, app, `POST, "/auth/sign-out"));
+  Lwt.wakeup_later(go_on, ());
+  switch (Message.get_websocket(Lwt_main.run(opening))) {
+  | Some(ws) => Alcotest.(check(int))("it closes as soon as it is open", 4401, Lwt_main.run(closing(ws)))
+  | None => Alcotest.fail("no websocket")
+  };
+};
+
+let sockets_end_with_the_lifetime = () => {
+  /* Checked at the end itself, long before the next regular check. */
+  let {app, _} = realtime(~lifetime=1.2, ());
+  let tab = browser();
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  let ws = socket(tab, app);
+  Alcotest.check(frame, "open", snapshot("inbox:ada"), Lwt_main.run(subscribe(ws, "inbox:ada")));
+  Alcotest.(check(int))("closed at the end", 4401, Lwt_main.run(closing(ws)));
+};
+
+/* A middleware of the application waits before the socket opens. Meanwhile
+   the lifetime runs out, or what was known about the session gets too old. */
+let sockets_that_open_late = () => {
+  let opens = (~lifetime=?, ~recheck=?, seconds) => {
+    let between = (inner, request) => Lwt.bind(Lwt_unix.sleep(seconds), () => inner(request));
+    let {app, _} = realtime(~lifetime?, ~recheck?, ~between, ());
+    let tab = browser();
+    ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+    let ws = socket(tab, app);
+    let late = Lwt.map(() => 0, Lwt_unix.sleep(0.3));
+    Lwt_main.run(Lwt.pick([closing(ws), late]));
+  };
+  Alcotest.(check(int))("after the end", 4401, opens(~lifetime=1.2, 1.5));
+  Alcotest.(check(int))("later than the next check", 4401, opens(~recheck=0.4, 0.6));
+  Alcotest.(check(int))("in time", 0, opens(~recheck=1.5, 0.2));
+};
+
+let sockets_of_other_sites = () => {
+  let {app, _} = realtime();
+  let tab = browser();
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  check_status("another site", 403, connect(~origin="http://evil.test", tab, app));
+  check_status("a sibling subdomain", 403, connect(~origin="http://evil.app.test", tab, app));
+  check_status(
+    "whatever Origin claims",
+    403,
+    connect(~headers=[("Sec-Fetch-Site", "same-site")], tab, app),
+  );
+  Alcotest.(check(bool))("this site", true, Message.get_websocket(connect(tab, app)) != None);
+  Alcotest.(check(bool))(
+    "and anybody without a session",
+    true,
+    Message.get_websocket(connect(~origin="http://evil.test", browser(), app)) != None,
+  );
+  /* A refused subscription gets no answer, so ask for an open one after it. */
+  let ws = socket(browser(), app);
+  Lwt_main.run(say(ws, {|{"type":"select","subscription":"inbox:ada"}|}));
+  Alcotest.check(frame, "who reads nothing private", snapshot("inbox:nobody"),
+    Lwt_main.run(subscribe(ws, "inbox:nobody")));
 };
 
 /* A state record of an application, deriving its codec from Auth's. */
@@ -564,22 +1002,6 @@ let client_on_the_server = () => {
   Alcotest.(check(bool))("and the holder is untouched", false, Auth.is_authenticated(auth));
 };
 
-/* A session field that is not a state means nobody is signed in. */
-let damaged_session = () => {
-  let app =
-    AuthSession.middleware((), request =>
-      Lwt.bind(Dream.set_session_field(request, "resync.auth", "not a state"), () =>
-        Dream.respond(
-          switch (AuthSession.user(request)) {
-          | Some(user) => user.Auth.id
-          | None => "nobody"
-          },
-        )
-      )
-    );
-  Alcotest.(check(string))("reads as anonymous", "nobody", body(send(browser(), app, `GET, "/")));
-};
-
 let () =
   Alcotest.run(
     "sessions",
@@ -593,17 +1015,30 @@ let () =
           Alcotest.test_case("separate browsers", `Quick, sessions_are_separate),
           Alcotest.test_case("cross-site posts", `Quick, cross_site_posts),
           Alcotest.test_case("same origin", `Quick, same_origin),
-          Alcotest.test_case("secure behind a proxy", `Quick, secure_behind_a_proxy),
+          Alcotest.test_case("cookie attributes", `Quick, cookie_attributes),
+          Alcotest.test_case("answers out of order", `Quick, answers_out_of_order),
+          Alcotest.test_case("requests are forgotten", `Quick, requests_are_forgotten),
+          Alcotest.test_case("tokens", `Quick, tokens),
+          Alcotest.test_case("sessions end", `Quick, sessions_end),
+          Alcotest.test_case("sign out everywhere", `Quick, everywhere),
+          Alcotest.test_case("overtaken sign-in", `Quick, overtaken_sign_in),
           Alcotest.test_case("guards", `Quick, guards),
-          Alcotest.test_case("cookie store and custom path", `Quick, other_stores_and_paths),
-          Alcotest.test_case("what the cookie store cannot take back", `Quick, cookie_store_keeps_no_record),
+          Alcotest.test_case("paths and names", `Quick, paths_and_names),
           Alcotest.test_case("middleware alone", `Quick, middleware_alone),
-          Alcotest.test_case("damaged session", `Quick, damaged_session),
+          Alcotest.test_case("in a route tree", `Quick, in_a_route_tree),
+          Alcotest.test_case("wildcard route over TLS", `Quick, wildcard_over_tls),
         ],
       ),
       (
-        "server builder",
-        [Alcotest.test_case("middleware order", `Quick, middleware_order)],
+        "realtime",
+        [
+          Alcotest.test_case("sockets end with the session", `Quick, sockets_end_with_the_session),
+          Alcotest.test_case("sockets end everywhere", `Quick, sockets_end_everywhere),
+          Alcotest.test_case("sign-out while a socket opens", `Quick, sign_out_while_a_socket_opens),
+          Alcotest.test_case("sockets end with the lifetime", `Quick, sockets_end_with_the_lifetime),
+          Alcotest.test_case("sockets that open late", `Quick, sockets_that_open_late),
+          Alcotest.test_case("sockets of other sites", `Quick, sockets_of_other_sites),
+        ],
       ),
       (
         "auth",

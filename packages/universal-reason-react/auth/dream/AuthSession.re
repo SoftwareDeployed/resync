@@ -1,87 +1,206 @@
+open Lwt.Syntax;
+
 type store =
   | Memory
-  | Cookie
   | Sql;
 
 let two_weeks = 14.0 *. 24.0 *. 60.0 *. 60.0;
 
-/* One session field holds the state, as the JSON [Auth] derives. */
-let field = "resync.auth";
-
 let encode = state => Melange_json.to_string(Auth.auth_state_to_json(state));
 
-/* Text that is not a state, such as a field written by an older release,
-   means nobody is signed in. */
-let decode = text =>
-  switch (Auth.auth_state_of_json(Melange_json.of_string(text))) {
-  | state => state
-  | exception (Melange_json.Of_json_error(_)) => Auth.Anonymous
-  | exception (Melange_json.Of_string_error(_)) => Auth.Anonymous
-  };
-
-/* A proxy that ends TLS says what the browser used in X-Forwarded-Proto. A
-   client can send that header too, so it is only ever used to be stricter:
-   to mark the cookie Secure, and to refuse a request from an http page. */
-let forwarded_https = request =>
-  switch (Dream.header(request, "X-Forwarded-Proto")) {
-  | None => false
-  | Some(value) =>
-    switch (String.split_on_char(',', value)) {
-    | [first, ..._] => String.lowercase_ascii(String.trim(first)) == "https"
-    | [] => false
+/* Did the browser use https, as far as this request can tell? Dream knows
+   when it serves TLS itself. A proxy that ends TLS says so in
+   X-Forwarded-Proto. */
+let seen_https = request =>
+  Dream.tls(request)
+  || (
+    switch (Dream.header(request, "X-Forwarded-Proto")) {
+    | None => false
+    | Some(value) =>
+      let first = List.hd(String.split_on_char(',', value));
+      String.lowercase_ascii(String.trim(first)) == "https";
     }
+  );
+
+/* The scheme and the host and port of an http or https page. They are cut out
+   as text. A URL parser may take "1.2.3.4.evil.test" for the host 1.2.3.4
+   with something behind it. */
+let page_of = url => {
+  let url = String.lowercase_ascii(url);
+  let after = scheme => {
+    let prefix = scheme ++ "://";
+    let start = String.length(prefix);
+    String.starts_with(~prefix, url)
+      ? Some((
+          scheme,
+          List.hd(String.split_on_char('/', String.sub(url, start, String.length(url) - start))),
+        ))
+      : None;
   };
-
-/* Dream marks the session cookie Secure only when it serves TLS itself.
-   Behind a proxy that ends TLS it sees plain HTTP. */
-let behind_tls = request => !Dream.tls(request) && forwarded_https(request);
-
-let secure = cookie => {
-  let attributes = List.map(String.trim, String.split_on_char(';', cookie));
-  List.exists(attribute => String.lowercase_ascii(attribute) == "secure", attributes)
-    ? cookie : cookie ++ "; Secure";
+  switch (after("https")) {
+  | None => after("http")
+  | page => page
+  };
 };
 
-/* Only the session cookie is touched. Dream gives it this name, without a
-   prefix, whenever it does not serve TLS itself. */
-let is_session = cookie => String.starts_with(~prefix="dream.session=", cookie);
+let without = (suffix, text) =>
+  String.ends_with(~suffix, text)
+    ? String.sub(text, 0, String.length(text) - String.length(suffix)) : text;
 
-let secure_session_cookie = (inner, request) =>
-  if (behind_tls(request)) {
-    Lwt.map(
-      response => {
-        let cookies = Dream.headers(response, "Set-Cookie");
-        if (List.exists(is_session, cookies)) {
-          Dream.drop_header(response, "Set-Cookie");
-          List.iter(
-            cookie =>
-              Dream.add_header(response, "Set-Cookie", is_session(cookie) ? secure(cookie) : cookie),
-            cookies,
-          );
-        };
-        response;
-      },
-      inner(request),
-    );
-  } else {
-    inner(request);
-  };
+/* Did this site send the request? The browser's own verdict is exact where it
+   is sent. Without it, compare the page the request came from with the Host
+   it was sent to. A port left out is the default one of the page's scheme on
+   both sides, since the browser used that scheme to reach this host.
 
-let middleware = (~store=Memory, ~lifetime=two_weeks, ()) => {
-  let sessions =
-    switch (store) {
-    | Memory => Dream.memory_sessions(~lifetime, ())
-    | Cookie => Dream.cookie_sessions(~lifetime)
-    | Sql => Dream.sql_sessions(~lifetime)
+   This server's own scheme says nothing: behind a proxy that ends TLS it
+   sees plain HTTP for an https page, which is why Dream.origin_referrer_check
+   cannot be used here. An http page is refused only when the browser is
+   known to have used https. */
+let from_this_site = (~https, request) =>
+  switch (Dream.header(request, "Sec-Fetch-Site")) {
+  | Some("same-origin" | "none") => true
+  | Some(_) => false
+  | None =>
+    let source =
+      switch (Dream.header(request, "Origin")) {
+      | Some("null")
+      | None => Dream.header(request, "Referer")
+      | origin => origin
+      };
+    switch (Option.bind(source, page_of), Dream.header(request, "Host")) {
+    | (Some((scheme, page)), Some(host)) =>
+      let default_port = scheme == "https" ? ":443" : ":80";
+      page != ""
+      && without(default_port, page) == without(default_port, String.lowercase_ascii(host))
+      && (scheme == "https" || !https);
+    | _ => false
     };
-  inner => secure_session_cookie(sessions(inner));
+  };
+
+/* What [middleware] was made with. */
+type config = {
+  store: SessionStore.t,
+  sockets: SessionSockets.t,
+  lifetime: float,
+  cookie: string,
 };
 
-let state = request =>
-  switch (Dream.session_field(request, field)) {
-  | None => Auth.Anonymous
-  | Some(text) => decode(text)
+/* The session of one request. [name] is the hash of the token it brought,
+   also when the store knew no session by it: signing out removes whatever
+   there may be. */
+type session = {
+  config,
+  https: bool,
+  mutable name: option(string),
+  mutable state: Auth.auth_state,
+  mutable answer: cookie_change,
+}
+and cookie_change =
+  | Keep
+  | Set(string)
+  | Drop;
+
+let current: Dream.field(session) = Dream.new_field(~name="resync.auth", ());
+
+let session = request =>
+  switch (Dream.field(request, current)) {
+  | Some(session) => session
+  | None => failwith("AuthSession.middleware is not around this handler")
   };
+
+/* The cookie's name is part of it. Applications that share a table then do
+   not take each other's tokens. */
+let hash = (cookie, token) => Digestif.SHA256.(to_hex(digest_string(cookie ++ "=" ++ token)));
+/* 32 random bytes, in base64url without padding. */
+let token_length = 43;
+
+/* [__Host-] makes the browser refuse this cookie from a sibling subdomain
+   and over plain HTTP. It is only possible where the cookie is Secure. */
+let prefix = (~https) => https ? Some(`Host) : None;
+
+let read_cookie = (~https, cookie, request) =>
+  switch (
+    Dream.cookie(
+      ~prefix=prefix(~https), ~decrypt=false, ~path=Some("/"), ~secure=https, request, cookie,
+    )
+  ) {
+  | Some(token) when String.length(token) == token_length => Some(token)
+  | _ => None
+  };
+
+let write_cookie = (session, ~max_age, response, request, token) =>
+  Dream.set_cookie(
+    ~prefix=prefix(~https=session.https), ~encrypt=false, ~max_age, ~path=Some("/"),
+    ~secure=session.https, ~http_only=true, ~same_site=Some(`Lax),
+    response, request, session.config.cookie, token,
+  );
+
+/* A request without a live session is anonymous, and its answer never
+   touches the cookie: only a sign-in or a sign-out writes one. An answer
+   that is still on its way when the user signs in cannot undo it. */
+let middleware =
+    (
+      ~store=Memory, ~lifetime=two_weeks, ~cookie="resync.session", ~secure=?, ~recheck=30., (),
+    ) => {
+  if (!(lifetime > 0.)) {invalid_arg("AuthSession: lifetime must be positive")};
+  if (!(recheck > 0.)) {invalid_arg("AuthSession: recheck must be positive")};
+  let store =
+    switch (store) {
+    | Memory => SessionStore.memory(~lifetime)
+    | Sql => SessionStore.sql(~lifetime)
+    };
+  let sockets = SessionSockets.create(~store, ~recheck);
+  let config = {store, sockets, lifetime, cookie};
+  (inner, request) => {
+    let https = Option.value(secure, ~default=seen_https(request));
+    let token = read_cookie(~https, cookie, request);
+    /* A page of another site can open a WebSocket here, and a page of a
+       sibling subdomain even sends the cookie along. */
+    if (token != None && Dream.has_header(request, "Upgrade") && !from_this_site(~https, request)) {
+      Dream.warning(log => log(~request, "refused a WebSocket opened by another site"));
+      Dream.respond(~status=`Forbidden, "");
+    } else {
+      let name = Option.map(hash(cookie), token);
+      let socket = Option.map(SessionSockets.enter(sockets, request), name);
+      let serve = () => {
+        let* found =
+          switch (name) {
+          | None => Lwt.return_none
+          | Some(name) => store.find(request, name)
+          };
+        let session = {
+          config, https, name, answer: Keep,
+          state:
+            switch (found) {
+            | Some({user, _}) => Auth.Authenticated(user)
+            | None => Auth.Anonymous
+            },
+        };
+        Dream.set_field(request, current, session);
+        switch (socket, found) {
+        | (Some(socket), Some(entry)) =>
+          Dream.set_field(
+            request, Realtime_connection.watcher, SessionSockets.watch(sockets, socket, entry),
+          )
+        | _ => ()
+        };
+        let* response = inner(request);
+        switch (session.answer) {
+        | Keep => ()
+        | Set(token) => write_cookie(session, ~max_age=lifetime, response, request, token)
+        | Drop => write_cookie(session, ~max_age=0., response, request, "")
+        };
+        Lwt.return(response);
+      };
+      Lwt.finalize(serve, () => {
+        Option.iter(SessionSockets.answered(sockets), socket);
+        Lwt.return_unit;
+      });
+    };
+  };
+};
+
+let state = request => session(request).state;
 
 let user = request =>
   switch (state(request)) {
@@ -89,12 +208,74 @@ let user = request =>
   | Auth.Authenticated(user) => Some(user)
   };
 
-let sign_in = (request, user) =>
-  Lwt.bind(Dream.invalidate_session(request), () =>
-    Dream.set_session_field(request, field, encode(Auth.Authenticated(user)))
-  );
+/* The store comes first. A request that arrives in between finds nothing
+   there, and one that arrived before is among the sockets. */
+let finish = (session, request) =>
+  switch (session.name) {
+  | None => Lwt.return_unit
+  | Some(name) =>
+    let* () = session.config.store.remove(request, name);
+    session.name = None;
+    session.state = Auth.Anonymous;
+    SessionSockets.close(session.config.sockets, name);
+    Lwt.return_unit;
+  };
 
-let sign_out = request => Dream.invalidate_session(request);
+/* The check may have read the account just before a password or a role
+   changed. The store then refuses the session, and the check has to look at
+   the account again. */
+let sign_in = (request, check) => {
+  let session = session(request);
+  let {store, cookie, _} = session.config;
+  let rec attempt = more => {
+    let* mark = store.mark(request);
+    let* checked = check(request);
+    switch (checked) {
+    | Error(_) => Lwt.return(checked)
+    | Ok(user) =>
+      let token = Dream.to_base64url(Dream.random(32));
+      let name = hash(cookie, token);
+      let* added = store.add(request, name, user, ~mark);
+      if (added) {
+        let* () = finish(session, request);
+        session.name = Some(name);
+        session.state = Auth.Authenticated(user);
+        session.answer = Set(token);
+        Lwt.return(checked);
+      } else if (more > 0) {
+        attempt(more - 1);
+      } else {
+        Lwt.fail_with(
+          "AuthSession.sign_in: the user's sessions were ended during every check. "
+          ++ "Call sign_out_everywhere before sign_in, not in its check.",
+        );
+      };
+    };
+  };
+  attempt(2);
+};
+
+let sign_out = request => {
+  let session = session(request);
+  let* () = finish(session, request);
+  session.answer = Drop;
+  Lwt.return_unit;
+};
+
+let sign_out_everywhere = (request, ~user_id) => {
+  let session = session(request);
+  let {store, sockets, _} = session.config;
+  let* names = store.remove_user(request, user_id);
+  List.iter(SessionSockets.close(sockets), names);
+  switch (session.name) {
+  | Some(name) when List.mem(name, names) =>
+    session.name = None;
+    session.state = Auth.Anonymous;
+    session.answer = Drop;
+  | _ => ()
+  };
+  Lwt.return_unit;
+};
 
 let require = (~redirect_to=?, handler, request) =>
   switch (user(request), redirect_to) {
@@ -112,63 +293,18 @@ let require_role = (~role, ~redirect_to=?, handler) =>
     }
   );
 
-/* The host and port of a URL or of a Host header. */
-let authority = text => {
-  let uri = Uri.of_string(text);
-  Option.map(host => (String.lowercase_ascii(host), Uri.port(uri)), Uri.host(uri));
-};
-
-/* Did this site send the request? The browser's own verdict is exact where it
-   is sent. Without it, compare the page the request came from with the Host
-   it was sent to. The page has to be an http or https one. A port left out
-   is the default one of the page's scheme on both sides, since the browser
-   used that scheme to reach this host.
-
-   This server's own scheme says nothing: behind a proxy that ends TLS it
-   sees plain HTTP for an https page, which is why Dream.origin_referrer_check
-   cannot be used here. An http page is refused only when the browser is
-   known to have used https. */
-let from_this_site = request =>
-  switch (Dream.header(request, "Sec-Fetch-Site")) {
-  | Some("same-origin" | "none") => true
-  | Some(_) => false
-  | None =>
-    let source =
-      switch (Dream.header(request, "Origin")) {
-      | Some("null")
-      | None => Dream.header(request, "Referer")
-      | origin => origin
-      };
-    switch (source, Dream.header(request, "Host")) {
-    | (Some(source), Some(host)) =>
-      switch (authority(source), authority("//" ++ host)) {
-      | (Some((page, page_port)), Some((server, server_port))) =>
-        let scheme = Option.map(String.lowercase_ascii, Uri.scheme(Uri.of_string(source)));
-        let default =
-          switch (scheme) {
-          | Some("https") => Some(443)
-          | Some("http") => Some(80)
-          | _ => None
-          };
-        let port = written => written == None ? default : written;
-        let downgraded =
-          (Dream.tls(request) || forwarded_https(request)) && scheme == Some("http");
-        default != None
-        && page == server
-        && port(page_port) == port(server_port)
-        && !downgraded;
-      | _ => false
-      }
-    | _ => false
-    };
-  };
-
 let same_origin = (inner, request) =>
   switch (Dream.method(request)) {
   | `GET
   | `HEAD
   | `OPTIONS => inner(request)
-  | _ => from_this_site(request) ? inner(request) : Dream.respond(~status=`Bad_Request, "")
+  | _ =>
+    let https =
+      switch (Dream.field(request, current)) {
+      | Some(session) => session.https
+      | None => seen_https(request)
+      };
+    from_this_site(~https, request) ? inner(request) : Dream.respond(~status=`Bad_Request, "");
   };
 
 /* Who is signed in is between this server and one browser. No cache on the
@@ -181,17 +317,16 @@ let not_stored = response => {
 
 let respond = state => Lwt.map(not_stored, Dream.json(encode(state)));
 
-let routes = (~path="/auth", ~sign_in as identify, ()) => [
+let routes = (~path="/auth", ~sign_in as check, ()) => [
   Dream.get(path ++ "/session", request => respond(state(request))),
   Dream.scope(
     path,
     [same_origin],
     [
       Dream.post("/sign-in", request =>
-        Lwt.bind(identify(request), result =>
+        Lwt.bind(sign_in(request, check), result =>
           switch (result) {
-          | Ok(user) =>
-            Lwt.bind(sign_in(request, user), () => respond(Auth.Authenticated(user)))
+          | Ok(user) => respond(Auth.Authenticated(user))
           | Error(message) =>
             Lwt.map(
               not_stored,
@@ -209,13 +344,3 @@ let routes = (~path="/auth", ~sign_in as identify, ()) => [
     ],
   ),
 ];
-
-let with_sessions = (~store=?, ~lifetime=?, ~secret=?, builder) => {
-  /* The secret has to be set outside the session middleware that uses it. */
-  let builder =
-    switch (secret) {
-    | Some(secret) => Server_builder.with_dream_middleware(Dream.set_secret(secret), builder)
-    | None => builder
-    };
-  Server_builder.with_dream_middleware(middleware(~store?, ~lifetime?, ()), builder);
-};
