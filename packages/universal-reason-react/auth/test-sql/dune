@@ -1,0 +1,21 @@
+; Opt-in: the SQL session store against a real PostgreSQL. No alias runs it, so
+; the ordinary tests need no database.
+;
+;   AUTH_TEST_DB_URL=postgresql://user:password@localhost:5432/db \
+;     dune exec packages/universal-reason-react/auth/test-sql/sql_session_test.exe
+
+(executable
+ (name sql_session_test)
+ (libraries
+  caqti
+  caqti-driver-postgresql
+  caqti-lwt
+  digestif
+  dream
+  dream-pure
+  lwt.unix
+  reason_realtime_dream_middleware
+  universal_reason_react_auth_dream
+  universal_reason_react_auth_native
+  uri)
+ (modes native))

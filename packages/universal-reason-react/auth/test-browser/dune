@@ -1,0 +1,51 @@
+; Sessions in Chromium against a real server: cookies, sockets and origins as
+; a browser handles them. From the repository root:
+;
+;   dune build --build-dir _build_browser_tests @auth-browser-tests
+;   node ./packages/universal-reason-react/auth/test-browser/generated/AuthBrowserTest.mjs
+
+(library
+ (name auth_browser_test)
+ (modules AuthBrowserTest AuthBrowserApp)
+ (wrapped false)
+ (libraries
+  melange.js
+  playwright_js
+  universal_reason_react_auth_js
+  universal_reason_react_store_js)
+ (modes melange)
+ (preprocess
+  (pps ppx_platform -js melange.ppx)))
+
+(melange.emit
+ (target dist)
+ (alias auth-browser-tests)
+ (modules ())
+ (module_systems (esm "mjs"))
+ (promote (until-clean) (into ./generated))
+ (libraries auth_browser_test))
+
+(rule
+ (target AuthBrowserApp.bundle.js)
+ (deps
+  (package resync)
+  (:entrypoint dist/packages/universal-reason-react/auth/test-browser/AuthBrowserApp.mjs))
+ (mode
+  (promote
+   (until-clean)
+   (into generated)))
+ (alias auth-browser-tests)
+ (action
+  (system "node -e \"require('esbuild').buildSync({entryPoints:['%{entrypoint}'],bundle:true,format:'iife',platform:'browser',outfile:'%{target}'})\"")))
+
+(executable
+ (name auth_browser_server)
+ (modules auth_browser_server)
+ (modes native)
+ (libraries
+  dream
+  lwt.unix
+  reason_realtime_dream_middleware
+  universal_reason_react_auth_dream
+  universal_reason_react_auth_native
+  yojson))

@@ -1,0 +1,35 @@
+; The browser build of the auth library, compiled by Melange and run by Node.
+; Needs the packages from pnpm install (tilia). AuthClientTest starts the
+; server below and talks to it over HTTP.
+
+(melange.emit
+ (target dist)
+ (modules AuthCodecTest AuthClientTest)
+ (module_systems (esm "mjs"))
+ (libraries melange-json melange.js universal_reason_react_auth_js)
+ (preprocess
+  (pps melange.ppx melange-json.ppx)))
+
+(executable
+ (name auth_test_server)
+ (modules auth_test_server)
+ (libraries
+  dream
+  lwt.unix
+  reason_realtime_dream_middleware
+  universal_reason_react_auth_dream
+  universal_reason_react_auth_native))
+
+(rule
+ (alias runtest)
+ (deps
+  (alias_rec melange))
+ (action
+  (setenv
+   AUTH_TEST_SERVER
+   %{exe:auth_test_server.exe}
+   (run
+    node
+    --test
+    %{dep:dist/packages/universal-reason-react/auth/test-node/AuthCodecTest.mjs}
+    %{dep:dist/packages/universal-reason-react/auth/test-node/AuthClientTest.mjs}))))

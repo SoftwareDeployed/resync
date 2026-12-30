@@ -14,3 +14,29 @@
  (alias runtest)
  (deps (:exe auth_test.exe))
  (action (run %{exe})))
+
+(executable
+ (name session_test)
+ (modules session_test)
+ (libraries
+  alcotest
+  bigstringaf
+  dream
+  dream-pure
+  dream.server
+  lwt.unix
+  melange-json-native
+  reason_realtime_dream_middleware
+  server-reason-react.react
+  universal_reason_react_router_native
+  universal_reason_react_auth_dream
+  universal_reason_react_auth_native
+  yojson)
+ (preprocess
+  (pps melange-json-native.ppx))
+ (modes native))
+
+(rule
+ (alias runtest)
+ (deps (:exe session_test.exe))
+ (action (run %{exe})))

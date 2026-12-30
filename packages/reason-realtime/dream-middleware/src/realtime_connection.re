@@ -60,6 +60,21 @@ module Lease = {
   };
 };
 
+/* A socket keeps the request that opened it, and with it whoever that
+   request was, for as long as it stays open. Whatever identified the request
+   can put a watcher on it. The watcher is called once per socket, before
+   anything is read from it, with a function that closes the socket with a
+   code. It may call that at once. It returns what to call when the socket
+   has ended. A session uses it to take its sockets along when it ends. */
+type watcher = (int => unit) => (unit => unit);
+let watcher: Dream.field(watcher) =
+  Dream.new_field(~name="resync.realtime.watcher", ());
+let watch = (request, close) =>
+  switch (Dream.field(request, watcher)) {
+  | Some(watch) => watch(close)
+  | None => (() => ())
+  };
+
 let connections = Hashtbl.create(128);
 let next_id = ref(0);
 let message_count = ref(0);
@@ -109,10 +124,13 @@ let close = websocket =>
     },
   );
 
-let rec receive = (~handle, ~detach, websocket, id, channels) => {
+let rec receive = (~handle, ~detach, ~stopped, websocket, id, channels) => {
   let* message = Dream.receive(websocket);
   switch (message) {
   | None => detach(websocket, id)
+  /* Dream hands over a message that the close cut short as if it were whole.
+     Whoever sent it is gone. */
+  | Some(_) when stopped^ => detach(websocket, id)
   | Some("") =>
     let* () = detach(websocket, id);
     close(websocket);
@@ -125,7 +143,7 @@ let rec receive = (~handle, ~detach, websocket, id, channels) => {
       },
     );
     let* () = Lwt.pause();
-    receive(~handle, ~detach, websocket, id, next);
+    receive(~handle, ~detach, ~stopped, websocket, id, next);
   };
 };
 
@@ -161,10 +179,12 @@ let managed = (~heartbeat=_ => false, ~setup, request) =>
     let buffered = ref(0);
     let arrived = Lwt_condition.create();
     let room = Lwt_condition.create();
+    let ended = ref(() => ());
     let stop = code =>
       if (!stopped^) {
         stopped := true;
         detached(id);
+        ended^();
         Queue.clear(inbox);
         buffered := 0;
         Lwt_condition.broadcast(arrived, ());
@@ -172,7 +192,10 @@ let managed = (~heartbeat=_ => false, ~setup, request) =>
         Lwt.async(() => Lwt.catch(cleanup^, _ => Lwt.return_unit));
         Lwt.async(() => Lwt.catch(() => Dream.close_websocket(~code, socket), _ => Lwt.return_unit));
       };
-    Lwt.catch(() => {
+    ended := watch(request, stop);
+    /* Stopped by the watcher itself, before there was anything to call. */
+    if (stopped^) {ended^()};
+    let serve = () => {
       /* A failed ordinary queue is evicted, not a transport failure.
          Wait for unlink before giving the next input a fresh FIFO. */
       let eviction = ref(None);
@@ -274,18 +297,28 @@ let managed = (~heartbeat=_ => false, ~setup, request) =>
         () => {Hashtbl.remove(reading, id); Lwt.return_unit},
       ));
       work();
-    }, _ => {stop(1011); Lwt.return_unit});
+    };
+    Lwt.catch(() => stopped^ ? Lwt.return_unit : serve(), _ => {stop(1011); Lwt.return_unit});
   });
 
 let websocket = (~handle, ~detach, request) =>
   Dream.websocket(~close=false, socket => {
     let id = opened();
-    Lwt.catch(
-      () => receive(~handle=handle(request), ~detach, socket, id, []),
-      exn => {
-        Printf.eprintf("[resync] conn=%d fatal error: %s\n%!", id, Printexc.to_string(exn));
-        detached(id);
-        Lwt.return_unit;
-      },
+    /* Closing ends the reads below, which detach the socket as usual. */
+    let stopped = ref(false);
+    let ended = watch(request, code => {
+      stopped := true;
+      Lwt.async(() => Lwt.catch(() => Dream.close_websocket(~code, socket), _ => Lwt.return_unit));
+    });
+    Lwt.finalize(
+      () => Lwt.catch(
+        () => receive(~handle=handle(request), ~detach, ~stopped, socket, id, []),
+        exn => {
+          Printf.eprintf("[resync] conn=%d fatal error: %s\n%!", id, Printexc.to_string(exn));
+          detached(id);
+          Lwt.return_unit;
+        },
+      ),
+      () => {ended(); Lwt.return_unit},
     );
   });

@@ -1,7 +1,18 @@
 (library
  (name universal_reason_react_auth_native)
  (public_name resync.universal_reason_react_auth_native)
- (modules Auth)
+ (modules Auth AuthClient)
  (wrapped false)
- (libraries universal_reason_react_store_native)
+ (libraries
+  melange-json-native
+  server-reason-react.js
+  universal_reason_react_store_native)
+ (preprocess
+  (pps ppx_platform server-reason-react.melange_ppx melange-json-native.ppx))
  (modes native))
+
+; AuthClient is one source for both targets. On the server it only has to
+; exist, so shared code compiles.
+
+(copy_files
+ (files ../js/AuthClient.re*))
