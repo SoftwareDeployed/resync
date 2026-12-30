@@ -210,3 +210,53 @@ let () = {
   assert(visit("/admin/settings") == 303 && log^ == "auth"
     && seen^ == [Some("admin"), Some("settings")]);
 };
+
+/* Compiled routes can sit inside a Dream scope. Dream leaves the request
+   target as it was, so a page is resolved where the routes are mounted. */
+let () = {
+  let router: t(unit) = create([
+    index(~id="home", ~page=(module Example), ()),
+    route(~id="shop", ~path="shop", ~page=(module Example), [], ()),
+    route(~id="item", ~path="item/:id", ~page=(module Example), [], ()),
+    route(~id="moved", ~path="moved", ~middleware=["forward"], ~page=(module Example), [], ()),
+  ]);
+  let seen = ref(("", "", None));
+  let app = UniversalRouterDream.app(
+    ~router,
+    ~getServerState=context => {
+      let leaf = List.nth(context.matchResult.routes, List.length(context.matchResult.routes) - 1);
+      seen := (context.basePath, context.pathname, leaf.id);
+      Lwt.return(UniversalRouterDream.Redirect({location: "/ok", permanent: false}));
+    },
+    ~render=(~context as _, ~serverState as _, ()) => React.null,
+    (),
+  );
+  /* A middleware that hands on another request than the one it was given,
+     for a page that exists at the root. */
+  let forward = (next, _request) => next(Dream.request(~method_=`GET, ~target="/shop", ""));
+  let routes = UniversalRouterDream.routes(~app, ~middleware=[("forward", forward)], []);
+  let visit = (routes, target) => {
+    seen := ("", "", None);
+    Dream.router(routes, Dream.request(~method_=`GET, ~target, ""))
+    |> Lwt_main.run |> Dream.status |> Dream.status_to_int;
+  };
+  assert(visit(routes, "/shop") == 303 && seen^ == ("/", "/shop", Some("shop")));
+  assert(visit(routes, "/") == 303 && seen^ == ("/", "/", Some("home")));
+  let scoped = [Dream.scope("/app", [], routes)];
+  assert(visit(scoped, "/app/shop") == 303 && seen^ == ("/app", "/shop", Some("shop")));
+  assert(visit(scoped, "/app/item/42?tab=1") == 303 && seen^ == ("/app", "/item/42", Some("item")));
+  assert(visit(scoped, "/shop") == 404);
+  let nested = [Dream.scope("/a", [], [Dream.scope("/b", [], routes)])];
+  assert(visit(nested, "/a/b/item/7") == 303 && seen^ == ("/a/b", "/item/7", Some("item")));
+  /* Every spelling Dream routes to an index inside the scope resolves the
+     home page there. */
+  let sentinel = [Dream.scope("/app", [], [Dream.get("/", _ => Dream.empty(`OK))])];
+  let spellings = List.filter(target => visit(sentinel, target) == 200, ["/app", "/app/"]);
+  assert(spellings != []);
+  List.iter(target =>
+    assert(visit(scoped, target) == 303 && seen^ == ("/app", "/", Some("home"))), spellings);
+  /* The page handler is not given the request Dream routed, so nothing says
+     where it is mounted. It serves no page, at the root or elsewhere. */
+  assert(visit(scoped, "/app/moved") == 404 && seen^ == ("", "", None));
+  assert(visit(routes, "/moved") == 404 && seen^ == ("", "", None));
+};

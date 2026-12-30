@@ -70,6 +70,40 @@ let streamReactApp = (responseStream, reactElement) => {
   Lwt.return(());
 };
 
+/* What a compiled page route knows once Dream has selected it: the page, as
+   its registration, and where the routes are mounted. Dream does not rewrite
+   the target of a request it routes through Dream.scope, so the mount is the
+   request path without the segments the pattern matched.
+
+   The route attaches a fresh selection to the request Dream routed, before
+   its middleware runs. The selection is confirmed only while the page handler
+   runs, which it does once every middleware has passed that request on. */
+type selection = {
+  registration: UniversalRouter.registration,
+  mount: string,
+  mutable confirmed: bool,
+};
+
+let selectedRoute: Dream.field(selection) =
+  Dream.new_field(~name="resync.router.selection", ());
+
+let confirmedSelection = request =>
+  switch (Dream.field(request, selectedRoute)) {
+  | Some(selection) when selection.confirmed => Some(selection)
+  | _ => None
+  };
+
+let mountOf = (~pattern, request) => {
+  let segments = requestPath(request) |> UniversalRouter.segmentsOfPath;
+  let rec take = (count, segments) =>
+    switch (segments) {
+    | [segment, ...rest] when count > 0 => [segment, ...take(count - 1, rest)]
+    | _ => []
+    };
+  let matched = List.length(UniversalRouter.routeSegments(pattern));
+  UniversalRouter.pathOfSegments(take(List.length(segments) - matched, segments));
+};
+
 let matchRequest = (~router, ~basePath, request) =>
   UniversalRouter.matchMountedPath(
     ~router,
@@ -195,7 +229,22 @@ let compileRoutes = (
   };
   entries |> List.map((r: UniversalRouter.registration) => {
     let (verb, serve) = switch (r.target) {
-    | None => (UniversalRouter.Endpoint.Get, Option.get(pageHandler))
+    | None =>
+      let page = Option.get(pageHandler);
+      let serve = request =>
+        switch (Dream.field(request, selectedRoute)) {
+        | Some(selection) when selection.registration === r =>
+          selection.confirmed = true;
+          Lwt.finalize(
+            () => page(request),
+            () => {
+              selection.confirmed = false;
+              Lwt.return_unit;
+            },
+          );
+        | _ => page(request)
+        };
+      (UniversalRouter.Endpoint.Get, serve);
     | Some(endpoint) =>
       let handler = switch (List.assoc_opt(endpoint, bindings)) {
       | Some(handler) => handler
@@ -216,6 +265,14 @@ let compileRoutes = (
       | Some(wrap) => wrap(next)
       | None => invalid_arg("Missing middleware: " ++ name)
       }, r.guards, serve);
+    let serve = switch (r.target) {
+    | None => request => {
+        let mount = mountOf(~pattern=r.pattern, request);
+        Dream.set_field(request, selectedRoute, {registration: r, mount, confirmed: false});
+        serve(request);
+      }
+    | Some(_) => serve
+    };
     switch (verb) {
     | UniversalRouter.Endpoint.Get => Dream.get(r.pattern, serve)
     | UniversalRouter.Endpoint.Post => Dream.post(r.pattern, serve)
@@ -240,13 +297,20 @@ let handler = (~app, request) => {
   respondCandidateRoots(~app, ~request, candidateRoots);
 };
 
-/* A registered page already matched at the app root. Never retry another
-   page under a different base path (and therefore different middleware). */
+/* A registered page already matched where these routes are mounted. Resolve
+   it there, and never retry another page under a different base path (and
+   therefore different middleware). */
 let routes = (~app, ~middleware=[], bindings) =>
   compileRoutes(
     ~router=app.router,
     ~visibility=UniversalRouter.Public,
     ~middleware,
-    ~pageHandler=Some(request => respondCandidateRoots(~app, ~request, ["/"])),
+    ~pageHandler=Some(request =>
+      switch (confirmedSelection(request)) {
+      | Some(selection) => respondCandidateRoots(~app, ~request, [selection.mount])
+      /* Not the request Dream routed to this page, so the mount is unknown. */
+      | None => Dream.empty(`Not_Found)
+      }
+    ),
     bindings,
   );

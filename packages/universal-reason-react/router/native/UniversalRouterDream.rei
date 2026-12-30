@@ -50,7 +50,8 @@ let endpointRoutes:
    ~middleware: list((string, Dream.middleware))=?,
    list((UniversalRouter.Endpoint.t, Dream.handler))) => list(Dream.route);
 
-/* Compile public pages and endpoints in declaration order. */
+/* Compile public pages and endpoints in declaration order. Inside a
+   Dream.scope with a path, a page resolves relative to that path. */
 let routes:
   (~app: app('state), ~middleware: list((string, Dream.middleware))=?,
    list((UniversalRouter.Endpoint.t, Dream.handler))) => list(Dream.route);
