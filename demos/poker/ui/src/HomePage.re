@@ -811,12 +811,12 @@ let make = () => {
       <span> {React.string("UNIVERSAL REASON REACT")} </span>
       <span> {React.string("SSR lobby | server-streamed hands | standard 52-card deck")} </span>
     </footer>
-    {felted && !reviewingBust
+    {isConnected && felted && !reviewingBust
        ? <div className="felted-overlay" role="dialog" ariaModal={true} ariaLabelledby="felted-title" ariaDescribedby="felted-description">
            <div className="felted-dialog">
              <span className="eyebrow"> {React.string("HAND COMPLETE")} </span>
              <h2 id="felted-title"> {React.string("You are felted")} </h2>
-             <p id="felted-description"> {React.string(isConnected ? "Your stack is empty. Restart the table for a fresh set of play chips." : "Your stack is empty and the table is disconnected. Reload to reconnect.")} </p>
+             <p id="felted-description"> {React.string("Your stack is empty. Restart the table for a fresh set of play chips.")} </p>
              <button className="review-bust" type_="button" onClick={_ => {
                setReviewingBust(_ => true);
                PokerReplay.showHistory();
