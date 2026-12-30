@@ -178,24 +178,71 @@ let rec respondCandidateRoots = (~app, ~request, candidateRoots) =>
     }
   };
 
-let endpointRoutes = (~router: UniversalRouter.t('state), bindings) => {
-  if (List.length(bindings) != List.length(router.endpoints)) {
+let compileRoutes = (
+  ~router: UniversalRouter.t('state),
+  ~visibility,
+  ~middleware,
+  ~pageHandler: option(Dream.handler),
+  bindings,
+) => {
+  let entries = router.registrations |> List.filter((r: UniversalRouter.registration) =>
+    r.exposure == visibility && (r.target != None || pageHandler != None)
+  );
+  let required = List.filter_map((r: UniversalRouter.registration) => r.target, entries)
+    |> List.sort_uniq(compare);
+  if (List.length(bindings) != List.length(required)) {
     invalid_arg("UniversalRouterDream: expected one binding per endpoint");
   };
-  router.endpoints |> List.map(endpoint => {
-    let handler = switch (List.assoc_opt(endpoint, bindings)) {
-    | Some(handler) => handler
-    | None => invalid_arg("Missing handler for " ++ UniversalRouter.Endpoint.methodName(endpoint) ++ " " ++ endpoint.path)
+  entries |> List.map((r: UniversalRouter.registration) => {
+    let (verb, serve) = switch (r.target) {
+    | None => (UniversalRouter.Endpoint.Get, Option.get(pageHandler))
+    | Some(endpoint) =>
+      let handler = switch (List.assoc_opt(endpoint, bindings)) {
+      | Some(handler) => handler
+      | None => invalid_arg("Missing handler for " ++ r.pattern)
+      };
+      let serve = switch (endpoint.kind) {
+      | UniversalRouter.Endpoint.WebSocket =>
+        request => switch (Dream.header(request, "Upgrade")) {
+        | Some(value) when String.lowercase_ascii(value) == "websocket" => handler(request)
+        | _ => Dream.respond(~code=426, ~headers=[("Upgrade", "websocket")], "")
+        }
+      | _ => handler
+      };
+      (endpoint.verb, serve);
     };
-    switch (endpoint.verb) {
-    | UniversalRouter.Endpoint.Get => Dream.get(endpoint.path, handler)
-    | UniversalRouter.Endpoint.Post => Dream.post(endpoint.path, handler)
+    let serve = List.fold_right((name, next) =>
+      switch (List.assoc_opt(name, middleware)) {
+      | Some(wrap) => wrap(next)
+      | None => invalid_arg("Missing middleware: " ++ name)
+      }, r.guards, serve);
+    switch (verb) {
+    | UniversalRouter.Endpoint.Get => Dream.get(r.pattern, serve)
+    | UniversalRouter.Endpoint.Post => Dream.post(r.pattern, serve)
+    | UniversalRouter.Endpoint.Put => Dream.put(r.pattern, serve)
+    | UniversalRouter.Endpoint.Patch => Dream.patch(r.pattern, serve)
+    | UniversalRouter.Endpoint.Delete => Dream.delete(r.pattern, serve)
+    | UniversalRouter.Endpoint.Head => Dream.head(r.pattern, serve)
     };
   });
 };
+
+let endpointRoutes = (~router, ~visibility=UniversalRouter.Public, ~middleware=[], bindings) =>
+  compileRoutes(~router, ~visibility, ~middleware, ~pageHandler=None, bindings);
 
 let handler = (~app, request) => {
   let requestPath = requestPath(request);
   let candidateRoots = UniversalRouter.candidateBasePaths(requestPath);
   respondCandidateRoots(~app, ~request, candidateRoots);
 };
+
+/* A registered page already matched at the app root. Never retry another
+   page under a different base path (and therefore different middleware). */
+let routes = (~app, ~middleware=[], bindings) =>
+  compileRoutes(
+    ~router=app.router,
+    ~visibility=UniversalRouter.Public,
+    ~middleware,
+    ~pageHandler=Some(request => respondCandidateRoots(~app, ~request, ["/"])),
+    bindings,
+  );
