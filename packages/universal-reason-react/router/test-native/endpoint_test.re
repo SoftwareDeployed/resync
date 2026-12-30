@@ -260,3 +260,91 @@ let () = {
   assert(visit(scoped, "/app/moved") == 404 && seen^ == ("", "", None));
   assert(visit(routes, "/moved") == 404 && seen^ == ("", "", None));
 };
+
+/* A page that declares middleware is served only through the compiled route
+   Dream selected for it, once that middleware has passed the request on. */
+let () = {
+  let router: t(unit) = create([
+    route(~id="private", ~path="private", ~middleware=["auth"], ~page=(module Example), [], ()),
+    route(~id="open", ~path="open", ~page=(module Example), [], ()),
+    route(~id="report", ~path=":tenant/reports/:id", ~middleware=["tenant"],
+      ~page=(module Example), [], ()),
+    route(~id="reports", ~path="reports/:tenant", ~middleware=["tenant"],
+      ~page=(module Example), [], ()),
+    route(~id="denied", ~path="denied", ~middleware=["deny"], ~page=(module Example), [], ()),
+    route(~id="gated", ~path="gated", ~middleware=["once"], ~page=(module Example), [], ()),
+  ]);
+  let log = ref("");
+  let loaded = ref([]);
+  let app = UniversalRouterDream.app(
+    ~router,
+    ~getServerState=context => {
+      let leaf = List.nth(context.matchResult.routes, List.length(context.matchResult.routes) - 1);
+      loaded := [(context.basePath, leaf.id, Params.find("tenant", context.params)), ...loaded^];
+      Lwt.return(UniversalRouterDream.Redirect({location: "/ok", permanent: false}));
+    },
+    ~render=(~context as _, ~serverState as _, ()) => React.null,
+    (),
+  );
+  let page = UniversalRouterDream.handler(~app);
+  let auth = (next, request) => {
+    log := log^ ++ "auth;";
+    next(request);
+  };
+  /* Authorizes the tenant of the route Dream selected. */
+  let tenant = (next, request) => {
+    log := log^ ++ "tenant:" ++ Dream.param(request, "tenant") ++ ";";
+    next(request);
+  };
+  /* Answers through the handler itself, without going on. */
+  let deny = (_next, request) => page(request);
+  /* Goes on the first time, and answers through the handler after that. */
+  let passes = ref(1);
+  let once = (next, request) =>
+    if (passes^ > 0) {
+      decr(passes);
+      next(request);
+    } else {
+      page(request);
+    };
+  let status = response => response |> Lwt_main.run |> Dream.status |> Dream.status_to_int;
+  let dispatch = (routes, request) => {
+    log := "";
+    loaded := [];
+    status(Dream.router(routes, request));
+  };
+  let visit = (routes, target) => dispatch(routes, Dream.request(~method_=`GET, ~target, ""));
+  /* The handler by itself runs no middleware, so it does not serve the page. */
+  let alone = [Dream.get("/**", page)];
+  assert(visit(alone, "/private") == 404 && loaded^ == []);
+  assert(visit(alone, "/open") == 303);
+  /* Compiled routes run it. A fallback beside them cannot reach the page
+     under another base path. */
+  let middleware = [("auth", auth), ("tenant", tenant), ("deny", deny), ("once", once)];
+  let compiled = UniversalRouterDream.mount(~router, ~page, ~middleware, [])
+    @ [Dream.get("/**", page)];
+  assert(visit(compiled, "/private") == 303 && log^ == "auth;");
+  assert(visit(compiled, "/x/private") == 404 && log^ == "" && loaded^ == []);
+  assert(visit(compiled, "/x/open") == 303 && loaded^ == [("/x", Some("open"), None)]);
+  /* The handler tries /alice as a base path first, and the rest of the path
+     is another guarded page there. Only the page the middleware saw is served. */
+  assert(visit(compiled, "/alice/reports/bob") == 303 && log^ == "tenant:alice;"
+    && loaded^ == [("/", Some("report"), Some("alice"))]);
+  /* A middleware that answers through the handler has not passed the request on. */
+  assert(visit(compiled, "/denied") == 404 && loaded^ == []);
+  /* What the middleware decided holds for one dispatch, and only while the
+     page handler runs. */
+  let gated = Dream.request(~method_=`GET, ~target="/gated", "");
+  assert(dispatch(compiled, gated) == 303 && List.length(loaded^) == 1);
+  assert(dispatch(compiled, gated) == 404 && loaded^ == []);
+  let served = Dream.request(~method_=`GET, ~target="/private", "");
+  assert(dispatch(compiled, served) == 303);
+  loaded := [];
+  assert(status(page(served)) == 404 && loaded^ == []);
+  /* A selection belongs to the router whose route made it. */
+  let lookalike: t(unit) = create([
+    route(~id="private", ~path="private", ~page=(module Example), [], ()),
+  ]);
+  let borrowed = UniversalRouterDream.mount(~router=lookalike, ~page, []);
+  assert(visit(borrowed, "/private") == 404 && loaded^ == []);
+};

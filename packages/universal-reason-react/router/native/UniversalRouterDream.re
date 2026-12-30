@@ -113,12 +113,53 @@ let matchRequest = (~router, ~basePath, request) =>
     (),
   );
 
+/* A page that declares middleware is served only through the compiled route
+   Dream selected for it, at its mount. The handler matches again and may find
+   another page, or the same one under another base path; what the middleware
+   decided does not cover those. */
+let mayServe = (~router: UniversalRouter.t('state), ~basePath, request,
+    matchResult: UniversalRouter.matchResult('state)) => {
+  let declared =
+    matchResult.routes
+    |> List.concat_map((route: UniversalRouter.routeConfig('state)) => route.middleware);
+  let pattern =
+    matchResult.routes
+    |> List.concat_map((route: UniversalRouter.routeConfig('state)) =>
+         UniversalRouter.routeSegments(route.path))
+    |> UniversalRouter.pathOfSegments;
+  let mount = UniversalRouter.normalizeBasePath(basePath);
+  switch (declared, confirmedSelection(request)) {
+  | ([], _) => true
+  | (_, Some(selection)) =>
+    /* The very registration of this router, not one with an equal pattern. */
+    selection.mount == mount
+    && selection.registration.pattern == pattern
+    && List.exists((r: UniversalRouter.registration) => r === selection.registration,
+         router.registrations)
+  | (_, None) =>
+    /* Matched at the root, but not through its compiled route. */
+    if (mount == "/") {
+      Dream.warning(log =>
+        log(
+          ~request,
+          "Not serving %s: it declares middleware (%s), which runs only on the route that UniversalRouterDream.routes or mount compiles for it.",
+          pattern,
+          String.concat(", ", declared),
+        )
+      );
+    };
+    false;
+  };
+};
+
 let loadServerState = (~router, ~basePath, ~request, ~getServerState) => {
   let search = requestSearch(request);
   let searchParams = requestSearchParams(request);
 
   switch (matchRequest(~router, ~basePath, request)) {
   | None => Lwt.return(ServerNotFound)
+  | Some(matchResult) when !mayServe(~router, ~basePath, request, matchResult) =>
+    Lwt.return(ServerNotFound)
   | Some(matchResult) =>
     let context = {
       request,

@@ -242,6 +242,8 @@ let () =
   ]);
 ```
 
+This mount runs no page middleware, and `handler` by itself does not serve a page that declares `~middleware`. For such pages, compile the router with `UniversalRouterDream.routes` or `UniversalRouterDream.mount` and pass the middleware by name.
+
 ### Server Entry Module
 
 ```reason

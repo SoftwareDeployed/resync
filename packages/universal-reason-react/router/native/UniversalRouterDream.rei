@@ -61,4 +61,8 @@ let mount:
    ~middleware: list((string, Dream.middleware))=?,
    list((UniversalRouter.Endpoint.t, Dream.handler))) => list(Dream.route);
 
+/* Render the page for a request, trying each prefix of its path as the base
+   path. It runs no page middleware, and serves a page that declares
+   middleware only while the compiled route Dream selected for that page is
+   calling it, once the middleware has passed the request on. */
 let handler: (~app: app('state), Dream.request) => Lwt.t(Dream.response);
