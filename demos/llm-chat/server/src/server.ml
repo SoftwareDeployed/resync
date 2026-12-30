@@ -757,12 +757,12 @@ let () =
       in
       let threads = Array.of_list thread_rows in
       match Array.length threads > 0 with
-      | true -> Dream.redirect req (UniversalRouter.publicPath ("/" ^ threads.(0).id))
+      | true -> Dream.redirect req (RouteHandles.Thread.href ~threadId:(ThreadId.ofString threads.(0).id) ())
       | false ->
           let uuid = UUID.make () in
           let* _ = Visitor.sql req (fun db ->
             RealtimeSchema.Mutations.CreateThread.exec db (uuid, "New Chat")) in
-          Dream.redirect req (UniversalRouter.publicPath ("/" ^ uuid)))
+          Dream.redirect req (RouteHandles.Thread.href ~threadId:(ThreadId.ofString uuid) ()))
   in
   let tests = if Visitor.deployed then [] else [
     Dream.post "/api/test/delete-thread/:thread_id" (fun request ->
@@ -802,7 +802,7 @@ let () =
   |> Server_builder.with_pre_start start_retention
   |> Server_builder.with_providers ~router:Routes.router ~middleware:["visitor", Visitor.guard]
        (Server_builder.health_binding :: Server_builder.realtime_binding middleware ::
-        (Server_builder.asset_bindings ~doc_root @ Snapshot.bindings))
+        (Server_builder.asset_bindings ~doc_root @ RoutesRegistry.bindings))
   |> Server_builder.with_routes [Dream.scope "/" [Visitor.guard]
        (home :: (tests @ [Dream.get "/**" (UniversalRouterDream.handler ~app:EntryServer.app)]))]
   |> Server_builder.run

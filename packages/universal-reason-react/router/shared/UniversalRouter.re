@@ -677,6 +677,9 @@ let restrict = (parent, child) => switch (parent, child) {
    intersect it at a crossing such as /:x/edit and /new/:y. */
 let conflicts = (earlier, later) => {
   let rec loop = (a, b, moreSpecific, lessSpecific) => switch (a, b) {
+  /* A fixed static namespace reserves /static before /:id.
+     Don't permit an unqualified wildcard to swallow the remaining routes. */
+  | (["**"], []) => !moreSpecific || lessSpecific
   | (["**"], _) => true
   | (_, ["**"]) => lessSpecific
   | ([], []) => !moreSpecific || lessSpecific
