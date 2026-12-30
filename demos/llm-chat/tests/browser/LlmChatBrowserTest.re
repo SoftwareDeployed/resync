@@ -518,11 +518,7 @@ external write: (mockResponse, string) => bool = "write";
 [@mel.send]
 external endString: (mockResponse, string) => mockResponse = "end";
 
-let getDbUrl = () =>
-  switch (Js.Dict.get(env, "DB_URL")) {
-  | Some(url) => url
-  | None => "postgres://executor:executor-password@localhost:5432/executor_db"
-  };
+let getDbUrl = () => LlmChatTestServer.dbUrl;
 
 let execSql = (sql: string) => {
   let dbUrl = getDbUrl();
