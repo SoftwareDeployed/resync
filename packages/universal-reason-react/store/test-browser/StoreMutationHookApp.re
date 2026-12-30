@@ -316,6 +316,43 @@ module StoreScopedProbe = {
   };
 };
 
+module SnapshotProbe = {
+  [@react.component]
+  let make = () => {
+    let (result, setResult) = React.useState(() => "waiting");
+    React.useEffect0(() => {
+      let name = "resync.test.snapshot-order";
+      let scopeKey = "snapshot";
+      let write = (timestamp, label) =>
+        StoreIndexedDB.setState(~name, {
+          scopeKey,
+          timestamp,
+          value: Melange_json.Primitives.string_to_json(label),
+        });
+      write(200., "newer")
+      |> Js.Promise.then_(() => write(180., "stale"))
+      |> Js.Promise.then_(() => StoreIndexedDB.getState(~name, ~scopeKey, ()))
+      |> Js.Promise.then_(record => {
+           let value =
+             switch (record) {
+             | Some(r: StoreIndexedDB.state_record) =>
+               Melange_json.Primitives.string_of_json(r.value)
+             | None => "missing"
+             };
+           setResult(_ => value);
+           Js.Promise.resolve();
+         })
+      |> Js.Promise.catch(_ => {
+           setResult(_ => "storage failure");
+           Js.Promise.resolve();
+         })
+      |> ignore;
+      None;
+    });
+    <div id="snapshot-order"> {React.string(result)} </div>;
+  };
+};
+
 [@react.component]
 let make = () => {
   let (renderCount, setRenderCount) = React.useState(() => 0);
@@ -437,6 +474,7 @@ let make = () => {
     <button id="mutation-fn-success" type_="button" onClick=runFnSuccess>
       {React.string("function success")}
     </button>
+    <SnapshotProbe />
     <StoreScopedProbe />
   </div>;
 };

@@ -149,19 +149,20 @@ let caqti_type_constructor_of_sql_type_ast ~loc = function
   | Boolean -> pexp_ident ~loc (Located.mk ~loc (Ldot (Lident "Caqti_type", "bool")))
   | Timestamp | Timestamptz -> pexp_ident ~loc (Located.mk ~loc (Ldot (Lident "Caqti_type", "float")))
 
-let mutation_param_type_expr_ast ~loc params =
+let param_type_expr_ast ~loc ~source_file ~name params =
+  let caqti field = epath_of_strings ~loc ["Caqti_type"; field] in
   let type_of_param p = caqti_type_of_ocaml_type_ast ~loc p.ocaml_type in
   match params with
-  | [] -> pexp_ident ~loc (Located.mk ~loc (Ldot (Lident "Caqti_type", "unit")))
-  | [ p ] -> type_of_param p
-  | [ p1; p2 ] -> pexp_apply ~loc (pexp_ident ~loc (Located.mk ~loc (Ldot (Lident "Caqti_type", "t2")))) [(Nolabel, type_of_param p1); (Nolabel, type_of_param p2)]
-  | [ p1; p2; p3 ] -> pexp_apply ~loc (pexp_ident ~loc (Located.mk ~loc (Ldot (Lident "Caqti_type", "t3")))) [(Nolabel, type_of_param p1); (Nolabel, type_of_param p2); (Nolabel, type_of_param p3)]
-  | [ p1; p2; p3; p4 ] -> pexp_apply ~loc (pexp_ident ~loc (Located.mk ~loc (Ldot (Lident "Caqti_type", "t4")))) [(Nolabel, type_of_param p1); (Nolabel, type_of_param p2); (Nolabel, type_of_param p3); (Nolabel, type_of_param p4)]
-  | [ p1; p2; p3; p4; p5 ] -> pexp_apply ~loc (pexp_ident ~loc (Located.mk ~loc (Ldot (Lident "Caqti_type", "t5")))) [(Nolabel, type_of_param p1); (Nolabel, type_of_param p2); (Nolabel, type_of_param p3); (Nolabel, type_of_param p4); (Nolabel, type_of_param p5)]
-  | [ p1; p2; p3; p4; p5; p6 ] -> pexp_apply ~loc (pexp_ident ~loc (Located.mk ~loc (Ldot (Lident "Caqti_type", "t6")))) [(Nolabel, type_of_param p1); (Nolabel, type_of_param p2); (Nolabel, type_of_param p3); (Nolabel, type_of_param p4); (Nolabel, type_of_param p5); (Nolabel, type_of_param p6)]
-  | [ p1; p2; p3; p4; p5; p6; p7 ] -> pexp_apply ~loc (pexp_ident ~loc (Located.mk ~loc (Ldot (Lident "Caqti_type", "t7")))) [(Nolabel, type_of_param p1); (Nolabel, type_of_param p2); (Nolabel, type_of_param p3); (Nolabel, type_of_param p4); (Nolabel, type_of_param p5); (Nolabel, type_of_param p6); (Nolabel, type_of_param p7)]
-  | params ->
-      failwith (Printf.sprintf "realtime_schema: mutations and queries support at most 7 parameters, got %d" (List.length params))
+  | [] -> caqti "unit"
+  | [p] -> type_of_param p
+  | _ ->
+      let count = List.length params in
+      if count > 7 then
+        Location.raise_errorf ~loc
+          "realtime_schema: %s: %s has %d parameters; at most 7 are supported"
+          source_file name count;
+      let args = List.map (fun p -> Nolabel, type_of_param p) params in
+      pexp_apply ~loc (caqti ("t" ^ string_of_int count)) args
 
 let params_literal_ast ~loc params =
   let param_to_record_expr param =
@@ -377,14 +378,17 @@ let table_caqti_type_declaration_ast ~loc (table : table) : structure_item =
   let columns = List.map (fun (c : column) -> (c.name, c.sql_type)) table.columns in
   pstr_eval ~loc (caqti_type_expr_for_columns_ast ~loc ~type_name:(type_name_of_table table.name) columns) []
 
+let param_field_ast ~loc (param : query_param) =
+  let name =
+    match param.payload_key with
+    | Some key -> sanitize_identifier key
+    | None -> Printf.sprintf "param_%d" param.index
+  in
+  pexp_field ~loc (eident_of_string ~loc "p") (rlab ~loc name)
+
 let params_hash_code_ast ~loc (params : query_param list) =
   let string_expr_for_param param =
-    let field_name =
-      match param.payload_key with
-      | Some key -> sanitize_identifier key
-      | None -> Printf.sprintf "param_%d" param.index
-    in
-    let field_expr = pexp_field ~loc (eident_of_string ~loc "p") (Located.mk ~loc (Lident field_name)) in
+    let field_expr = param_field_ast ~loc param in
     match string_conversion_fn param.ocaml_type with
     | "" -> field_expr
     | fn -> pexp_apply ~loc (eident_of_string ~loc fn) [(Nolabel, field_expr)]
@@ -396,7 +400,15 @@ let params_hash_code_ast ~loc (params : query_param list) =
             ~expr:(pexp_fun ~loc Nolabel None (ppat_construct ~loc (Located.mk ~loc (Lident "()")) None)
                      (estring_of_string ~loc "")) ]
   | _ ->
-      let hash_body = concat_with_separator_ast ~loc ":" (List.map string_expr_for_param params) in
+      (* Single-field keys have no separator ambiguity; preserve their wire format. *)
+      let encode param =
+        let value = string_expr_for_param param in
+        match params with
+        | [_] -> value
+        | _ -> pexp_apply ~loc (epath_of_strings ~loc ["StoreJson"; "escapeQueryParam"])
+                 [(Nolabel, value)]
+      in
+      let hash_body = concat_with_separator_ast ~loc ":" (List.map encode params) in
       pstr_value ~loc Nonrecursive
         [ value_binding ~loc ~pat:(pvar ~loc "paramsHash")
             ~expr:(pexp_fun ~loc Nolabel None
@@ -404,28 +416,11 @@ let params_hash_code_ast ~loc (params : query_param list) =
                         (ptyp_constr ~loc (Located.mk ~loc (Lident "params")) []))
                      hash_body) ]
 
-let caqti_param_expr_ast ~loc (params : query_param list) =
-  match params with
-  | [] -> pexp_construct ~loc (Located.mk ~loc (Lident "()")) None
-  | [ param ] ->
-      let field_name =
-        match param.payload_key with
-        | Some key -> sanitize_identifier key
-        | None -> Printf.sprintf "param_%d" param.index
-      in
-      pexp_field ~loc (pexp_ident ~loc (Located.mk ~loc (Lident "p"))) (Located.mk ~loc (Lident field_name))
-  | _ ->
-      let fields =
-        params
-        |> List.map (fun (param : query_param) ->
-              let field_name =
-                match param.payload_key with
-                | Some key -> sanitize_identifier key
-                | None -> Printf.sprintf "param_%d" param.index
-              in
-              pexp_field ~loc (pexp_ident ~loc (Located.mk ~loc (Lident "p"))) (Located.mk ~loc (Lident field_name)))
-      in
-      pexp_tuple ~loc fields
+let caqti_param_expr_ast ~loc params =
+  match List.map (param_field_ast ~loc) params with
+  | [] -> eunit_ast ~loc
+  | [field] -> field
+  | fields -> pexp_tuple ~loc fields
 
 let channel_function_code_ast ~loc tables (query : query) =
   pstr_value ~loc Nonrecursive
@@ -515,7 +510,9 @@ let query_module_declaration_ast ~loc (tables : table list) (query : query) : st
         [ type_declaration ~loc ~name:(Located.mk ~loc "row") ~params:[] ~cstrs:[] ~private_:Public
             ~manifest:None ~kind:(Ptype_record fields) ]
   in
-  let param_type_expr = mutation_param_type_expr_ast ~loc query.params in
+  let param_type_expr =
+    param_type_expr_ast ~loc ~source_file:query.source_file ~name:query.name query.params
+  in
   let caqti_type_expr =
     caqti_type_expr_for_columns_ast ~loc ~type_name:"row"
       (List.map (fun (name, sql_type) -> (name, sql_type)) row_columns)
@@ -892,7 +889,9 @@ let dispatch_function_for_mutation_ast ~loc (mutation : mutation) : structure_it
 
 let mutation_module_declaration_ast ~loc (mutation : mutation) : structure_item list =
   let mod_name = module_name_of_table mutation.name in
-  let param_type_expr = mutation_param_type_expr_ast ~loc mutation.params in
+  let param_type_expr =
+    param_type_expr_ast ~loc ~source_file:mutation.source_file ~name:mutation.name mutation.params
+  in
   let request_expr =
     let request_builder =
       pexp_open ~loc

@@ -4,7 +4,8 @@ type status =
   | Acked
   | Failed;
 
-type t = StoreIndexedDB.action_record;
+type entry('action) = StoreIndexedDB.ledger_entry('action);
+type t = entry(StoreJson.json);
 
 let ackTimeoutMs = 5000;
 let maxRetries = 3;
@@ -44,7 +45,7 @@ let shouldSendOnOpen = status =>
   | Failed => false
   };
 
-let make = (~id: string, ~scopeKey: string, ~action: StoreJson.json, ()) : t => {
+let make = (~id: string, ~scopeKey: string, ~action: 'action, ()): entry('action) => {
   id,
   scopeKey,
   action,
@@ -84,7 +85,7 @@ let updateStatus = (~storeName: string, ~id: string, ~status: status, ~error: op
 let deleteByIds = (~storeName: string, ~ids: array(string), ()) =>
   StoreIndexedDB.deleteActions(~name=storeName, ~ids, ());
 
-let compareByEnqueuedAt = (a: t, b: t) =>
+let compareByEnqueuedAt = (a: entry('action), b: entry('action)) =>
   if (a.enqueuedAt < b.enqueuedAt) {
     (-1);
   } else if (a.enqueuedAt > b.enqueuedAt) {
@@ -94,13 +95,13 @@ let compareByEnqueuedAt = (a: t, b: t) =>
   };
 
 [@melange_only]
-let sortByEnqueuedAt: array(t) => array(t) = records => {
+let sortByEnqueuedAt = (records: array(entry('action))) => {
   let copy = Js.Array.slice(~start=0, ~end_=Array.length(records), records);
   Js.Array.sortInPlaceWith(~f=compareByEnqueuedAt, copy);
 };
 
 [@native_only]
-let sortByEnqueuedAt: array(t) => array(t) = records => {
+let sortByEnqueuedAt = (records: array(entry('action))) => {
   let copy = Array.copy(records);
   Array.stable_sort(compareByEnqueuedAt, copy);
   copy;

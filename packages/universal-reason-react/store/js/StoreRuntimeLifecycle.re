@@ -6,9 +6,7 @@
 
 type t = {
   storeName: string,
-  readyPromiseRef: ref(Js.Promise.t(unit)),
-  readyResolveRef: ref(option(unit => unit)),
-  readyRejectRef: ref(option(unit => unit)),
+  boot: ref(option(result(unit, exn))),
   persistenceQueueRef: ref(Js.Promise.t(unit)),
   pendingPersistenceRef: ref(int),
   pendingActionIdsRef: ref(array(string)),
@@ -17,37 +15,37 @@ type t = {
 };
 
 [@melange_only]
-external setTimeout: (unit => unit, int) => unit = "setTimeout";
+external setTimeout: (unit => unit, int) => int = "setTimeout";
+
+[@melange_only]
+external clearTimeout: int => unit = "clearTimeout";
 
 [@native_only]
-let setTimeout = (_callback, _timeout) => ();
+let setTimeout = (_callback, _timeout) => 0;
+
+[@native_only]
+let clearTimeout = _id => ();
 
 let make = (~storeName, ()) => {
-  let resolveRef: ref(option(unit => unit)) = ref(None);
-  let rejectRef: ref(option(unit => unit)) = ref(None);
-  let readyPromise =
-    Js.Promise.make((~resolve, ~reject) => {
-      resolveRef := Some(v => resolve(. v));
-      rejectRef := Some(_ => reject(. Failure("StoreRuntimeLifecycle boot rejected")));
-    });
-  {
-    storeName,
-    readyPromiseRef: ref(readyPromise),
-    readyResolveRef: resolveRef,
-    readyRejectRef: rejectRef,
-    persistenceQueueRef: ref(Js.Promise.resolve()),
-    pendingPersistenceRef: ref(0),
-    pendingActionIdsRef: ref([||]),
-    connectionRef: ref(StoreRuntimeTypes.NotApplicable),
-    statusListenersRef: ref([||]),
-  };
+  storeName,
+  boot: ref(None),
+  persistenceQueueRef: ref(Js.Promise.resolve()),
+  pendingPersistenceRef: ref(0),
+  pendingActionIdsRef: ref([||]),
+  connectionRef: ref(StoreRuntimeTypes.NotApplicable),
+  statusListenersRef: ref([||]),
 };
 
 let currentStatus = (lifecycle: t): StoreRuntimeTypes.status => {
   let pendingActions = Array.length(lifecycle.pendingActionIdsRef^);
+  let ready =
+    switch (lifecycle.boot.contents) {
+    | Some(Ok(())) => true
+    | _ => false
+    };
   {
-    ready: lifecycle.readyResolveRef^ == None,
-    idle: lifecycle.readyResolveRef^ == None && lifecycle.pendingPersistenceRef^ == 0 && pendingActions == 0,
+    ready,
+    idle: ready && lifecycle.pendingPersistenceRef^ == 0 && pendingActions == 0,
     connection: lifecycle.connectionRef^,
     pendingPersistence: lifecycle.pendingPersistenceRef^,
     pendingActions,
@@ -61,30 +59,28 @@ let notifySubscribers = (lifecycle: t) => {
   );
 };
 
+[@melange_only]
+let cause = error => Js.Exn.anyToExnInternal(error);
+
+[@native_only]
+let cause = (error: exn) => error;
+
 let trackBoot = (lifecycle: t, bootPromise: Js.Promise.t('a)): Js.Promise.t('a) => {
-  let onSettled = () => {
-    switch (lifecycle.readyResolveRef^) {
-    | Some(resolve) =>
-      lifecycle.readyResolveRef := None;
-      resolve(());
-    | None => ()
-    };
+  lifecycle.boot := None;
+  let finish = result => {
+    lifecycle.boot := Some(result);
     notifySubscribers(lifecycle);
   };
-  let guarded =
-    Js.Promise.then_(
-      v => {
-        onSettled();
-        Js.Promise.resolve(v);
-      },
-      bootPromise,
-    )
-    |> Js.Promise.catch(_err => {
-         onSettled();
-         Js.Promise.reject(Failure("StoreRuntimeLifecycle trackBoot failed"));
-       });
-  lifecycle.readyPromiseRef := guarded |> Js.Promise.then_(_ => Js.Promise.resolve());
-  guarded;
+  bootPromise
+  |> Js.Promise.then_(value => {
+       finish(Ok(()));
+       Js.Promise.resolve(value);
+     })
+  |> Js.Promise.catch(error => {
+       let exn = cause(error);
+       finish(Error(exn));
+       Js.Promise.reject(exn);
+     });
 };
 
 let trackPersistenceOp = (lifecycle: t, op: unit => Js.Promise.t('a)): Js.Promise.t('a) => {
@@ -97,23 +93,15 @@ let trackPersistenceOp = (lifecycle: t, op: unit => Js.Promise.t('a)): Js.Promis
   };
   let chained =
     lifecycle.persistenceQueueRef^
-    |> Js.Promise.then_(() =>
-         try({
-           op()
-           |> Js.Promise.then_(result => {
-                onDone();
-                Js.Promise.resolve(result);
-              })
-           |> Js.Promise.catch(_err => {
-                onDone();
-                Js.Promise.reject(Failure("StoreRuntimeLifecycle trackPersistenceOp failed"));
-              })
-         }) {
-         | _err =>
-           onDone();
-           Js.Promise.reject(Failure("StoreRuntimeLifecycle trackPersistenceOp failed"))
-         }
-       );
+    |> Js.Promise.then_(() => op())
+    |> Js.Promise.then_(result => {
+         onDone();
+         Js.Promise.resolve(result);
+       })
+    |> Js.Promise.catch(error => {
+         onDone();
+         Js.Promise.reject(cause(error));
+       });
   lifecycle.persistenceQueueRef :=
     chained
     |> Js.Promise.then_(_ => Js.Promise.resolve())
@@ -157,83 +145,44 @@ let markConnectionNotApplicable = (lifecycle: t) => {
   notifySubscribers(lifecycle);
 };
 
-let whenReady = (~timeout: int=10000, lifecycle: t): Js.Promise.t(unit) =>
+/* A single subscription and deadline cover both boot and pending work.
+   Waiting before trackBoot starts observes the same outcome as waiting later. */
+let waitFor = (~timeout, ~operation, ~satisfied, lifecycle: t) =>
   Js.Promise.make((~resolve, ~reject) => {
-    let settled = ref(false);
-    let _ = lifecycle.readyPromiseRef^ |> Js.Promise.then_(() => {
-      if (!settled.contents) {
-        settled := true;
-        let unitValue = ();
-        resolve(. unitValue);
+    let listener = ref(None);
+    let timer = ref(None);
+    let finish = outcome =>
+      switch (listener.contents) {
+      | None => ()
+      | Some(id) =>
+        listener := None;
+        StoreEvents.Callback.unlisten(~registry=lifecycle.statusListenersRef, id);
+        Option.iter(clearTimeout, timer.contents);
+        switch (outcome) {
+        | Ok(value) => resolve(. value)
+        | Error(error) => reject(. error)
+        };
       };
-      Js.Promise.resolve();
-    }) |> Js.Promise.catch(_ => {
-      if (!settled.contents) {
-        settled := true;
-        reject(. Failure("StoreRuntimeLifecycle.whenReady failed"));
+    let check = status =>
+      switch (lifecycle.boot.contents) {
+      | Some(Error(error)) => finish(Error(error))
+      | _ => if (satisfied(status)) {finish(Ok(()))};
       };
-      Js.Promise.resolve();
-    });
-    setTimeout(() => {
-      if (!settled.contents) {
-        settled := true;
-        reject(. Failure("StoreRuntimeLifecycle.whenReady timed out after " ++ string_of_int(timeout) ++ "ms"));
-      };
-    }, timeout);
-    ();
+    listener := Some(StoreEvents.Callback.listen(~registry=lifecycle.statusListenersRef, check));
+    timer := Some(setTimeout(() =>
+      finish(Error(Failure(
+        "StoreRuntimeLifecycle." ++ operation ++ " timed out after " ++ string_of_int(timeout) ++ "ms",
+      ))),
+      timeout,
+    ));
+    check(currentStatus(lifecycle));
   });
 
+let whenReady = (~timeout: int=10000, lifecycle: t): Js.Promise.t(unit) =>
+  waitFor(~timeout, ~operation="whenReady", ~satisfied=(status: StoreRuntimeTypes.status) => status.ready, lifecycle);
+
 let whenIdle = (~timeout: int=10000, lifecycle: t): Js.Promise.t(unit) =>
-  Js.Promise.make((~resolve, ~reject) => {
-    let settled = ref(false);
-    let listenerIdRef: ref(option(StoreEvents.listener_id)) = ref(None);
-    let cleanup = () =>
-      switch (listenerIdRef.contents) {
-      | Some(listenerId) =>
-        StoreEvents.Callback.unlisten(
-          ~registry=lifecycle.statusListenersRef,
-          listenerId,
-        );
-        listenerIdRef := None;
-      | None => ()
-      };
-    let resolveIfIdle = (status: StoreRuntimeTypes.status) => {
-      if (!settled.contents && status.idle) {
-        settled := true;
-        cleanup();
-        let unitValue = ();
-        resolve(. unitValue);
-      };
-    };
-    let _ =
-      whenReady(~timeout, lifecycle)
-      |> Js.Promise.then_(() => {
-           let listenerId =
-             StoreEvents.Callback.listen(
-               ~registry=lifecycle.statusListenersRef,
-               status => resolveIfIdle(status),
-             );
-           listenerIdRef := Some(listenerId);
-           resolveIfIdle(currentStatus(lifecycle));
-           Js.Promise.resolve();
-         })
-      |> Js.Promise.catch(_err => {
-           if (!settled.contents) {
-             settled := true;
-             cleanup();
-             reject(. Failure("StoreRuntimeLifecycle whenIdle failed"));
-           };
-           Js.Promise.resolve();
-         });
-    setTimeout(() => {
-      if (!settled.contents) {
-        settled := true;
-        cleanup();
-        reject(. Failure("StoreRuntimeLifecycle.whenIdle timed out after " ++ string_of_int(timeout) ++ "ms"));
-      };
-    }, timeout);
-    ();
-  });
+  waitFor(~timeout, ~operation="whenIdle", ~satisfied=(status: StoreRuntimeTypes.status) => status.idle, lifecycle);
 
 let status = (lifecycle: t): StoreRuntimeTypes.status => currentStatus(lifecycle);
 
