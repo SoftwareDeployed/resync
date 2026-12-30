@@ -4,7 +4,7 @@ type state_record('state) = {
   timestamp: float,
 };
 
-type action_record('action) = {
+type action_record('action) = StoreIndexedDB.ledger_entry('action) = {
   id: string,
   scopeKey: string,
   action: 'action,

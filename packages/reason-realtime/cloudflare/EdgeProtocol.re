@@ -11,7 +11,7 @@ type message =
   | Ping
   | Subscribe(string)
   | Unsubscribe(string)
-  | Write(mutation)
+  | Write(option(string), mutation)
   | Invalid(int, string);
 
 type reply =
@@ -19,11 +19,8 @@ type reply =
   | Committed(string, string)
   | Rejected(string);
 
-let uuid =
-  Js.Re.fromStringWithFlags("^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$", ~flags="i");
-
 let channel = id =>
-  uuid->Js.Re.test(~str=id) ? Some(id->Js.String.toLowerCase) : None;
+  UUID.hasValidFormat(id) ? Some(id->Js.String.toLowerCase) : None;
 
 let field = (data, name) =>
   data->Json.decodeObject->Option.bind(obj => Js.Dict.get(obj, name));
@@ -46,9 +43,16 @@ let decode = data =>
   | Some("mutation") =>
     switch (text(data, "actionId"), field(data, "action")) {
     | (Some(actionId), Some(action))
-        when actionId != "" && String.length(actionId) <= 128
+        when UUID.isValidKey(actionId)
           && Option.is_some(text(action, "kind")) =>
-      Write({actionId, action})
+      switch (field(data, "channel")) {
+      | None => Write(None, {actionId, action})
+      | Some(raw) =>
+        switch (Json.decodeString(raw)->Option.bind(channel)) {
+        | Some(id) => Write(Some(id), {actionId, action})
+        | None => Invalid(1008, "Invalid channel")
+        }
+      }
     | _ => Invalid(1008, "Unsupported command")
     }
   | _ => Invalid(1008, "Invalid command")
@@ -73,6 +77,14 @@ let selection = (~prefix, ~current, subscription) =>
     };
   } else {
     None;
+  };
+
+/* Only select grants membership. Older writers sent no channel. */
+let writeChannel = (~current, target) =>
+  switch (target) {
+  | Some(id) when current->Js.Array.includes(~value=id) => Some(id)
+  | None when Array.length(current) > 0 => Some(current[0])
+  | _ => None
   };
 
 let body = (~subscription, command) => {

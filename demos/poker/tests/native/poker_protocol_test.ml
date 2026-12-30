@@ -1,5 +1,9 @@
 open PokerTypes
 
+let room_message = function
+  | PokerProtocol.State json | Clock json -> Yojson.Safe.from_string (PokerProtocol.message json)
+  | _ -> failwith "unexpected room delivery"
+
 let get_ok = function Ok value -> value | Error message -> Alcotest.fail message
 let dealt () = get_ok (PokerEngine.startHand (PokerEngine.createGame ~seed:42 ()))
 
@@ -165,7 +169,7 @@ let test_clock () = PokerClock.create (fun () -> 0)
 
 let heads_up_privacy () =
   let first = ref `Null and other = ref `Null in
-  let receive latest data = latest := Yojson.Safe.from_string data in
+  let receive latest data = latest := room_message data in
   let code = String.make 24 'a' in
   let timers = Queue.create () in
   let after_hand callback = Queue.add callback timers in
@@ -227,7 +231,7 @@ let paced_room_runout () =
   let code = String.make 24 'r' and timers = Queue.create () in
   let after_hand f = Queue.add f timers in
   let views = Array.make 3 `Null in
-  let receive i data = views.(i) <- Yojson.Safe.from_string data in
+  let receive i data = views.(i) <- room_message data in
   let host = get_ok (PokerRoom.host ~clock:(test_clock ()) ~after_hand ~code ~send:(receive 0)) in
   let join i = get_ok (PokerRoom.join ~clock:(test_clock ()) ~code ~send:(receive i)) in
   let big = join 1 in
@@ -318,6 +322,13 @@ let full_table_and_disconnect () =
   check "vacated hands removed" 0 (Array.length t.game.players.(0).holeCards);
   Array.iteri (fun i guest -> if i > 0 then PokerRoom.leave guest) guests
 
+let reject_ping () =
+  let check = Alcotest.check Alcotest.bool in
+  check "ping is not a game action" true
+    (Result.is_error (PokerProtocol.parse_intent {|{"type":"ping"}|}));
+  check "extra fields do not make ping a game action" true
+    (Result.is_error (PokerProtocol.parse_intent {|{"type":"ping","action":"deal"}|}))
+
 let clock_bank () =
   let now = ref 0 in
   let c = PokerClock.create (fun () -> !now) in
@@ -383,7 +394,7 @@ let timeouts () =
   let clock () = PokerClock.create (fun () -> !now) in
   let a = clock () and b = clock () in
   let first = ref `Null and other = ref `Null in
-  let receive latest data = latest := Yojson.Safe.from_string data in
+  let receive latest data = latest := room_message data in
   let code = String.make 24 'z' in
   let host = get_ok (PokerRoom.host ~clock:a ~after_hand ~code ~send:(receive first)) in
   let guest = get_ok (PokerRoom.join ~clock:b ~code ~send:(receive other)) in
@@ -459,6 +470,7 @@ let () =
       ]);
       ("intents", [Alcotest.test_case "parses versioned action intents" `Quick parses_versioned_action_intents]);
       ("clock", [
+        Alcotest.test_case "ping is not a game intent" `Quick reject_ping;
         Alcotest.test_case "variable opponent timing counts inference" `Quick opponent_timing;
         Alcotest.test_case "turn grants, refill and idle lease" `Quick clock_bank;
         Alcotest.test_case "observer clocks, auto-fold and return" `Quick timeouts;

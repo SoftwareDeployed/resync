@@ -7,6 +7,7 @@
    melange-json
    universal_reason_react_store_js)
  (modes melange)
+ (preprocessor_deps ../../server/sql/schema.sql)
  (preprocess
    (pps
     realtime_schema_ppx

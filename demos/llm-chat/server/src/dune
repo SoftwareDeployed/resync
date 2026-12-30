@@ -1,3 +1,6 @@
+(copy_files (files ../../routes/RoutesRegistry.re))
+(copy_files (files ../../routes/RouteHandles.rei))
+
 (executable
  (flags :standard -w -26-27)
  (name server)
@@ -7,6 +10,7 @@
     llm_chat_native
     resync.realtime_schema
     dream
+    digestif
     melange-json-native
     reason_realtime_dream_middleware
     reason_realtime_pgnotify_adapter

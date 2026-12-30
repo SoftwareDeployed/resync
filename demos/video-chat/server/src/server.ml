@@ -62,54 +62,16 @@ let get_bool key json =
   match assoc key json with Some (`Bool v) -> Some v | _ -> None
 
 let patch_json kind payload =
-  `Assoc [("kind", `String kind); ("payload", payload)] |> Yojson.Basic.to_string
-
-let fields_with_channel channel fields =
-  ("channel", `String channel) :: List.remove_assoc "channel" fields
-
-let patch_fields_with_channel channel fields =
-  let fields =
-    List.filter
-      (fun (key, _) -> key <> "type" && key <> "channel" && key <> "timestamp")
-      fields
-  in
-  [
-    ("type", `String "patch");
-    ("channel", `String channel);
-    ("timestamp", `Float (Unix.gettimeofday () *. 1000.0));
-  ] @ fields
+  Middleware.patch_event (`Assoc [("kind", `String kind); ("payload", payload)])
 
 let wrap_message ~channel msg =
   match Yojson.Basic.from_string msg with
   | `Assoc fields ->
-    (try
-      let type_field = List.assoc "type" fields in
-      match type_field with
-      | `String ("media" | "error" | "patch") ->
-        if type_field = `String "patch" && not (List.mem_assoc "payload" fields) then
-          `Assoc (patch_fields_with_channel channel fields) |> Yojson.Basic.to_string
-        else
-          `Assoc (fields_with_channel channel fields) |> Yojson.Basic.to_string
-      | _ ->
-        `Assoc [
-          ("type", `String "patch");
-          ("channel", `String channel);
-          ("timestamp", `Float (Unix.gettimeofday () *. 1000.0));
-          ("payload", `Assoc fields);
-        ] |> Yojson.Basic.to_string
-      with Not_found ->
-        `Assoc [
-          ("type", `String "patch");
-          ("channel", `String channel);
-          ("timestamp", `Float (Unix.gettimeofday () *. 1000.0));
-          ("payload", `Assoc fields);
-        ] |> Yojson.Basic.to_string)
+      Yojson.Basic.to_string (`Assoc (("channel", `String channel) :: List.remove_assoc "channel" fields))
   | _ -> msg
 
-let broadcast_to_peers broadcast_fn peers msg =
-  Lwt_list.iter_s (fun peer_id ->
-    broadcast_fn peer_id (fun ~channel _ -> wrap_message ~channel msg)
-  ) peers
+let broadcast_to_peers broadcast_fn peers render =
+  Lwt_list.iter_s (fun peer_id -> broadcast_fn peer_id render) peers
 
 let broadcast_fns : (string, (string -> (channel:string -> string -> string) -> unit Lwt.t)) Hashtbl.t = Hashtbl.create 16
 
@@ -135,7 +97,7 @@ let handle_mutation broadcast_fn _request ~action_id ~mutation_name:_ action =
           let* () = Lwt_list.iter_s (fun existing_peer_id ->
             let peer_info_msg = patch_json "peer_joined"
               (`Assoc [("room_id", `String room_id); ("peer_id", `String existing_peer_id); ("joined_at", `Float (Unix.gettimeofday ()))]) in
-            broadcast_fn peer_id (fun ~channel _ -> wrap_message ~channel peer_info_msg)
+            broadcast_fn peer_id peer_info_msg
           ) all_peers in
           Lwt.return (Ack (Ok ()))
         end
@@ -181,7 +143,7 @@ let handle_mutation broadcast_fn _request ~action_id ~mutation_name:_ action =
           in
           (match VideoChat_adapter.add_message adapter ~room_id ~id ~sender_id:peer_id ~text with
           | Some msg ->
-            let chat_patch = `Assoc [
+            let chat_patch = Middleware.patch_event (`Assoc [
               ("type", `String "patch");
               ("table", `String "chat_messages");
               ("action", `String "INSERT");
@@ -192,7 +154,7 @@ let handle_mutation broadcast_fn _request ~action_id ~mutation_name:_ action =
                 ("text", `String msg.text);
                 ("sent_at", `Float msg.sent_at)
               ]);
-            ] |> Yojson.Basic.to_string in
+            ]) in
             let peers = VideoChat_adapter.get_peers adapter ~room_id in
             (* An ack only retires the pending action. Both stores need the
                same confirmed insert before they replay pending actions. *)
@@ -277,29 +239,30 @@ let () =
       ()
   in
   let doc_root = Server_builder.doc_root builder in
-  builder
-  |> Server_builder.with_packed_adapter
-       (Adapter.pack
-          (module VideoChat_adapter : Adapter.S with type t = VideoChat_adapter.t)
-          adapter)
-  |> Server_builder.with_middleware
+  let adapter = Adapter.pack
+      (module VideoChat_adapter : Adapter.S with type t = VideoChat_adapter.t) adapter in
+  let realtime = Middleware.create ~adapter
     ~resolve_subscription
     ~load_snapshot
     ~handle_mutation_without_db:handle_mutation
     ~handle_media
-    ~handle_disconnect
+    ~handle_disconnect () in
+  (* Dream responses are one-shot streams: build a fresh shell per
+     request, never share a response object across requests. *)
+  let shell_body =
+    Printf.sprintf
+      "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Video Chat</title><link rel='stylesheet' href='%s'></head><body><div id='root'></div><script type='text/plain' id='resync-mount'>%s</script><script type='module' src='%s'></script></body></html>"
+      (UniversalRouter.publicPath "/style.css") (UniversalRouter.mountPath ())
+      (UniversalRouter.publicPath "/app.js")
+  in
+  let html_shell _request = Dream.html shell_body in
+  builder
+  |> Server_builder.with_packed_adapter adapter
   |> Server_builder.with_pre_start (fun () -> Lwt.async media_polling_loop)
-  |> Server_builder.with_routes (
-       (* Dream responses are one-shot streams: build a fresh shell per
-          request, never share a response object across requests. *)
-       let shell_body =
-         Printf.sprintf
-           "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Video Chat</title><link rel='stylesheet' href='%s'></head><body><div id='root'></div><script type='text/plain' id='resync-mount'>%s</script><script type='module' src='%s'></script></body></html>"
-           (UniversalRouter.publicPath "/style.css") (UniversalRouter.mountPath ())
-           (UniversalRouter.publicPath "/app.js")
-       in
-       let html_shell _request = Dream.html shell_body in
-       Server_builder.ui_routes ~doc_root
-       @ [ Dream.get "/" html_shell; Dream.get "/room/**" html_shell ]
-     )
+  (* Serve the shell only for declared pages: /room/:roomId takes one
+     segment; deeper room URLs get a server 404. *)
+  |> Server_builder.with_providers ~router:Routes.router
+       ~page:html_shell
+       (Server_builder.health_binding :: Server_builder.realtime_binding realtime ::
+        Server_builder.asset_bindings ~doc_root)
   |> Server_builder.run

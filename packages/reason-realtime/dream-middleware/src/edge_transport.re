@@ -13,28 +13,26 @@ let snapshot = (t: Middleware.t, request, channel) => {
   let* data = t.load_snapshot(request, channel);
   Lwt.return((
     "snapshot",
-    Yojson.Basic.from_string(Middleware.wrap_snapshot(~channel, data)),
+    Yojson.Basic.from_string(Middleware.wrap_snapshot(~snapshot_revision=?t.snapshot_revision, ~channel, data)),
   ));
 };
 
-let mutate = (t, request, channel, frame) => {
+let mutate = (t: Middleware.t, request, channel, frame) => {
   /* Use the normal validation, SQL transaction, action ledger and ack path.
      An unknown outcome must never be turned into a successful ack. */
   let result = ref(None);
-  let* _ =
-    Middleware.handle_json_message_with_io(
-      t,
+  let* () =
+    Realtime_dispatch.mutation(
+      ~execute=t.execute,
+      ~channel,
       request,
-      [channel],
-      frame,
+      Realtime_frame.decode_mutation(frame),
       ~send=
         message => {
           result := Some(Yojson.Basic.from_string(message));
           Lwt.return_unit;
         },
       ~close=() => Lwt.return_unit,
-      ~subscribe=_ => Lwt.return_none,
-      ~unsubscribe=_ => Lwt.return_unit,
     );
   switch (result^) {
   | Some(ack) when Middleware.assoc_string("type", ack) == Some("ack") =>
@@ -62,14 +60,27 @@ let handle = (t: Middleware.t, ~token, request) =>
       Middleware.assoc_string("type", frame),
       Middleware.assoc_string("subscription", frame),
     ) {
+    | (Some("mutation"), _) when Middleware.action_id_of_frame(frame) == None =>
+      Dream.respond(~status=`Bad_Request, "")
+    | (_, Some(selection)) when Middleware.private_channel(t, selection) =>
+      Dream.respond(~status=`Forbidden, "")
     | (Some(("select" | "mutation") as kind), Some(selection)) =>
       let* resolved = t.resolve_subscription(request, selection);
       switch (resolved) {
       | None => Dream.respond(~status=`Not_Found, "")
+      | Some(channel) when Middleware.private_channel(t, channel) =>
+        Dream.respond(~status=`Forbidden, "")
       | Some(channel) when kind == "select" =>
         let* state = snapshot(t, request, channel);
         reply([state]);
-      | Some(channel) => mutate(t, request, channel, frame)
+      | Some(channel) =>
+        /* The resolved subscription is authoritative even for callers
+           forwarding an explicit WebSocket reply channel. */
+        switch (Realtime_frame.field("channel", frame)) {
+        | None => mutate(t, request, channel, frame)
+        | Some(`String(id)) when id == channel => mutate(t, request, channel, frame)
+        | _ => Dream.respond(~status=`Bad_Request, "")
+        }
       };
     | _ => Dream.respond(~status=`Bad_Request, "")
     };
@@ -77,4 +88,4 @@ let handle = (t: Middleware.t, ~token, request) =>
   };
 
 let route = (t, ~token) =>
-  Dream.post("/api/resync/frame", handle(t, ~token));
+  Dream.post(UniversalRouter.Realtime.frame.path, handle(t, ~token));

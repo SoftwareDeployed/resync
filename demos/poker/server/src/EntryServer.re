@@ -27,4 +27,5 @@ let render = (~context, ~serverState: unit, ()) => {
   );
 };
 
-let app = UniversalRouterDream.app(~router=Routes.router, ~getServerState, ~render, ());
+let app =
+  UniversalRouterDream.app(~router=Routes.router, ~getServerState, ~render, ());

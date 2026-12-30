@@ -8,6 +8,7 @@
   QueryRegistryTypes
   RealtimeClient
   RealtimeClientMultiplexed
+  RealtimeEventWindow
   Store
   StoreChannel
   StoreBuilder

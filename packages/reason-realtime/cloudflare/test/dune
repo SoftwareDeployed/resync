@@ -1,0 +1,14 @@
+(copy_files ../EdgeProtocol.re)
+
+(melange.emit
+ (target dist)
+ (modules EdgeProtocol EdgeProtocolTest)
+ (module_systems (esm "mjs"))
+ (libraries melange.js universal_reason_react_uuid_js)
+ (preprocess (pps melange.ppx)))
+
+(rule
+ (alias runtest)
+ (deps (alias_rec melange))
+ (action
+  (run node --test %{dep:dist/packages/reason-realtime/cloudflare/test/EdgeProtocolTest.mjs})))

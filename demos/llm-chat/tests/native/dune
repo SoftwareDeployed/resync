@@ -4,6 +4,7 @@
  (libraries
   alcotest
   llm_chat_native
+  universal_reason_react_router_native
   universal_reason_react_store_native
   universal_reason_react_uuid_native
   melange-json-native
@@ -24,6 +25,15 @@
 
 (copy_files
  (files ../../ui/src/RealtimeSubscription.re))
+
+(copy_files (files ../../routes/RouteHandles.{re,rei}))
+(copy_files (files ../../ui/src/{ThreadId,SnapshotToken,SnapshotRoutes}.re))
+
+(test
+ (name generated_routes_test)
+ (modules generated_routes_test RouteHandles ThreadId SnapshotToken SnapshotRoutes)
+ (libraries universal_reason_react_router_native universal_reason_react_store_native)
+ (modes native))
 
 (alias
  (name llm-chat-native-tests)

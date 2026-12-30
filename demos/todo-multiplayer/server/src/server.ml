@@ -119,23 +119,27 @@ let () =
       (module Pgnotify_adapter : Adapter.S with type t = Pgnotify_adapter.t)
       (Pgnotify_adapter.create ~db_uri ())
   in
-  builder
-  |> Server_builder.with_packed_adapter adapter
-  |> Server_builder.with_middleware
+  let realtime = Middleware.create ~adapter
     ~resolve_subscription
     ~load_snapshot:get_config_json
-    ?edge_token:(Sys.getenv_opt "RESYNC_EDGE_TOKEN")
     ~dispatch_mutation:RealtimeSchema.dispatch_mutation
-    ~handle_mutation
-  |> Server_builder.with_routes (
-       Server_builder.ui_routes ~doc_root
-       @ [
-           Dream.get "/" (fun req ->
-             let uuid = generate_uuid () in
-             let* _ = Dream.sql req (fun db ->
-               RealtimeSchema.Mutations.CreateList.exec db uuid) in
-             Dream.redirect req (UniversalRouter.publicPath ("/" ^ uuid)));
-           Dream.get "/**" (UniversalRouterDream.handler ~app:EntryServer.app);
-         ]
-     )
+    ~handle_mutation () in
+  let home req =
+    let uuid = generate_uuid () in
+    let* _ = Dream.sql req (fun db -> RealtimeSchema.Mutations.CreateList.exec db uuid) in
+    Dream.redirect req (RouteHandles.List.href ~listId:uuid ())
+  in
+  let page req =
+    if fst (Dream.split_target (Dream.target req)) = RouteHandles.Home.path ()
+    then home req else UniversalRouterDream.handler ~app:EntryServer.app req
+  in
+  builder
+  |> Server_builder.with_packed_adapter adapter
+  |> Server_builder.with_routes (Cloudflare_compat.addFrameRoute
+       ~enabled:(Cloudflare_compat.parse (Sys.getenv_opt "RESYNC_CLOUDFLARE"))
+       ~token:(Sys.getenv_opt "RESYNC_EDGE_TOKEN") realtime [])
+  |> Server_builder.with_providers ~router:Routes.router
+       ~page
+       (Server_builder.health_binding :: Server_builder.realtime_binding realtime ::
+        Server_builder.asset_bindings ~doc_root)
   |> Server_builder.run

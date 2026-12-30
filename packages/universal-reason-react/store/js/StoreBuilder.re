@@ -386,6 +386,7 @@ type synced_input('state, 'action, 'store, 'subscription, 'patch, 'stream_event,
   queries: option(queriesConfig('state)),
   persistence: syncPersistence('state, 'subscription),
   hooks: Sync.hooks('action),
+  policy: StoreOffline.Synced.policy('state),
   strategy: Sync.customStrategy('state, 'patch),
   streams: option(StoreRuntimeTypes.streamsConfig('patch, 'stream_event, 'streaming_state)),
   emptyStreamingState: 'streaming_state,
@@ -500,6 +501,7 @@ let withLocalPersistence = (
 };
 
 let withSync = (
+  ~policy: StoreOffline.Synced.policy('state)=OfflineFirst,
   ~transport: Sync.transportConfig('state, 'subscription),
   ~decodePatch: StoreJson.json => option('patch),
   ~updateOfPatch: ('patch, 'state) => 'state,
@@ -537,6 +539,7 @@ let withSync = (
       transport,
     },
     hooks: hooksOrDefault(hooks),
+    policy,
     strategy: {decodePatch, updateOfPatch},
     streams,
     emptyStreamingState,
@@ -813,6 +816,8 @@ module Runtime = {
 
   module type SyncedStore = {
     include Exports;
+    let dispose: unit => unit;
+    let dispatchForMutation: action => Js.Promise.t(unit);
     module Context: {
       let context: React.Context.t(t);
       let useStore: unit => t;
@@ -859,6 +864,8 @@ let buildLocal =
   (module M: Runtime.LocalStore with type state = s and type action = a and type t = st and type stream_event = unit and type streaming_state = unit);
 };
 
+type session = StoreOffline.Synced.session;
+
 let buildSynced =
     (
       type s,
@@ -868,6 +875,8 @@ let buildSynced =
       type p,
       type se,
       type ss,
+      ~owner=?,
+      ~session=?,
       input: synced_input(s, a, st, sub, p, se, ss),
     )
     : (module Runtime.SyncedStore with type state = s and type action = a and type t = st and type stream_event = se and type streaming_state = ss) => {
@@ -875,12 +884,15 @@ let buildSynced =
   let hooks = input.hooks;
 
   module M =
-    StoreOffline.Synced.Make({
+    StoreOffline.Synced.MakeConfigured({
+      let owner = owner;
+      let session = session;
       type state = s;
       type action = a;
       type store = st;
       type subscription = sub;
       type patch = p;
+      let policy = input.policy;
       type stream_event = se;
       type streaming_state = ss;
 
@@ -913,14 +925,17 @@ let buildSynced =
       let onMultiplexedHandle = hooks.onMultiplexedHandle;
       let validate = validateOfGuardTree(input.guardTree);
       let queries = input.queries;
-      let cache = `IndexedDB;
+      let cache = switch (input.policy) {
+      | OfflineFirst => `IndexedDB
+      | PrivateOnline(_) => `None
+      };
     });
 
   (module M: Runtime.SyncedStore with type state = s and type action = a and type t = st and type stream_event = se and type streaming_state = ss);
 };
 
 let buildCrud =
-    (type s, type a, type st, type sub, type r, input: synced_crud_input(s, a, st, sub, r))
+    (type s, type a, type st, type sub, type r, ~owner=?, input: synced_crud_input(s, a, st, sub, r))
     : (module Runtime.SyncedStore with type state = s and type action = a and type t = st and type stream_event = unit and type streaming_state = unit) => {
   let stateElementId = stateElementIdOrDefault(input.persistence.stateElementId);
   let hooks = input.hooks;
@@ -938,7 +953,10 @@ let buildCrud =
     );
 
   module M =
-    StoreOffline.Synced.Make({
+    StoreOffline.Synced.MakeConfigured({
+      let owner = owner;
+      let session = None;
+      let policy = StoreOffline.Synced.OfflineFirst;
       type state = s;
       type action = a;
       type store = st;

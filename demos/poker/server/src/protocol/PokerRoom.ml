@@ -1,8 +1,8 @@
 open PokerTypes
 
 (* Each browser has one socket, which holds its membership. All mutations run
-   synchronously on the Dream event loop. [send] only queues serialized text. *)
-type connection = { send : string -> unit; clock : PokerClock.t; online : bool }
+   synchronously on the Dream event loop. [send] only queues viewer events. *)
+type connection = { send : PokerProtocol.delivery -> unit; clock : PokerClock.t; online : bool }
 
 type table = {
   code : string;
@@ -13,6 +13,9 @@ type table = {
   (* A durable room owns its own timers and publishes only after commit. *)
   mutable persist : ((unit -> unit) -> unit) option;
   mutable disposed : bool;
+  mutable revision : int;
+  mutable identity : string option;
+  serial : Lwt_mutex.t;
 }
 
 type member = { table : table; seat : int }
@@ -110,18 +113,20 @@ let acting_host t =
   if online t.host then t.host
   else Option.value (Array.find_opt online seating) ~default:t.host
 
+let projection t i =
+  let c = Option.get t.seats.(i) in
+  let clock = Option.bind t.game.currentPlayer (fun j -> Option.map (fun c -> c.clock) t.seats.(j)) in
+  let room = `Assoc [ "code", `String t.code; "host", `Bool (i = acting_host t);
+                      "players", `Int (count t); "canDeal", `Bool (can_deal t) ] in
+  let sitting_out = Array.to_list seating |> List.filter (sitting_out t)
+                    |> List.map (fun j -> (j + capacity - i) mod capacity) in
+  let blind = `Assoc [ "owed", `Int c.clock.missed; "choice", `String (PokerClock.choice c.clock) ] in
+  PokerProtocol.state_event ~room ?clock ~blind ~sitting_out (perspective t.game i)
+
 let broadcast ?only t =
-  let players = count t in
-  let can_deal = can_deal t in
-  let clock = Option.bind t.game.currentPlayer (fun i -> Option.map (fun c -> c.clock) t.seats.(i)) in
-  let away = Array.to_list seating |> List.filter (sitting_out t) in
   iter t (fun i c ->
       if c.online && (Option.is_none only || only = Some i) then
-        let room = `Assoc [ "code", `String t.code; "host", `Bool (i = acting_host t);
-                            "players", `Int players; "canDeal", `Bool can_deal ] in
-        let sitting_out = List.map (fun j -> (j + capacity - i) mod capacity) away in
-        let blind = `Assoc [ "owed", `Int c.clock.missed; "choice", `String (PokerClock.choice c.clock) ] in
-        c.send (PokerProtocol.state_message ~room ?clock ~blind ~sitting_out (perspective t.game i)))
+        c.send (State (projection t i)))
 
 let publish t notify =
   (* Start the acting player's clock before snapshotting or notifying observers. *)
@@ -133,7 +138,7 @@ let publish t notify =
       else PokerProtocol.observe_turn c.clock t.game i);
   match t.persist with
   | Some persist -> persist notify
-  | None -> notify ()
+  | None -> t.revision <- t.revision + 1; notify ()
 
 (* A departed seat cannot block a later turn. An already all-in player stays
    eligible for the pot. Vacated seats are removed before the next deal. *)
@@ -185,7 +190,7 @@ let sit table seat connection =
   Ok { table; seat }
 
 let create ~after_hand ~code ~seats ~host ~game =
-  { code; after_hand; seats; host; game; persist = None; disposed = false }
+  { code; after_hand; seats; host; game; persist = None; disposed = false; revision = 0; identity = None; serial = Lwt_mutex.create () }
 
 let host_with setup ~after_hand ~code ~send ~clock =
   if Hashtbl.mem tables code then Error "Could not open a table. Please try again."
@@ -223,7 +228,7 @@ let handle_connected t seat (clock : PokerClock.t) intent =
   | PokerProtocol.Time id ->
       if t.game.currentPlayer = Some seat && PokerClock.extend clock id then begin
         publish t (fun () ->
-            iter t (fun i c -> c.send (PokerProtocol.clock_message ~owner:(i = seat) clock)));
+            iter t (fun i c -> c.send (Clock (PokerProtocol.clock_event ~owner:(i = seat) clock))));
         Ok ()
       end else Error "Extra time is not available."
   | Resume | Return _ when not clock.sitting_out -> Error "You are already playing."

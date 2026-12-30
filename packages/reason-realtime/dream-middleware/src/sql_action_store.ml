@@ -170,7 +170,7 @@ let action_id_expr (module Db : Caqti_lwt.CONNECTION) table =
   let query =
     Caqti_request.Infix.(
       T.string ->! T.string
-    ) "SELECT COALESCE((SELECT udt_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = 'action_id'), 'text')"
+    ) "SELECT atttypid::regtype::text FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass($1) AND attname = 'action_id' AND NOT attisdropped"
   in
   let* result = Db.find query table in
   match result with
@@ -214,23 +214,38 @@ let resolve_storage db ~mutation_name =
                  mutation_name
                  (match per_mutation_table with Some table -> table | None -> "<invalid mutation table name>"))))
 
+(* UUID columns already normalize case and have a usable PK. On text,
+   check for pre-upgrade spellings before inserting the canonical key;
+   concurrent new writers still serialize on ON CONFLICT. *)
+let canonical id = if UUID.isValidKey id then String.lowercase_ascii id else id
+
+let predicate expr id =
+  if expr = "$1" && UUID.isValidKey id then "lower(action_id) = lower($1)"
+  else "action_id = " ^ expr
+
+let unless_present table expr id =
+  if expr = "$1" && UUID.isValidKey id then
+    Printf.sprintf "WHERE NOT EXISTS (SELECT FROM %s WHERE %s)" table (predicate expr id)
+  else ""
+
 let check (module Db : Caqti_lwt.CONNECTION) storage ~mutation_name ~action_id =
   log "check.begin %s storage=%s"
     (mutation_label ~mutation_name ~action_id) (storage_label storage);
   let* result =
     match storage with
-    | Per_mutation_table { table; _ } ->
+    | Per_mutation_table { table; action_id_expr } ->
       let query =
         Caqti_request.Infix.(
           T.string ->? T.(t2 string (option string))
-        ) (Printf.sprintf "SELECT status, error_message FROM %s WHERE action_id::text = $1" table)
+        ) (Printf.sprintf "SELECT status, error_message FROM %s WHERE %s" table (predicate action_id_expr action_id))
       in
       Db.find_opt query action_id
-    | Generic_table _ ->
+    | Generic_table { action_id_expr } ->
       let query =
         Caqti_request.Infix.(
           T.(t2 string string) ->? T.(t2 string (option string))
-        ) "SELECT status, error_message FROM _resync_actions WHERE action_id::text = $1 AND mutation_name = $2"
+        ) (Printf.sprintf "SELECT status, error_message FROM _resync_actions WHERE %s AND mutation_name = $2"
+             (predicate action_id_expr action_id))
       in
       Db.find_opt query (action_id, mutation_name)
   in
@@ -260,76 +275,63 @@ let check (module Db : Caqti_lwt.CONNECTION) storage ~mutation_name ~action_id =
     Lwt.return (Ok `New)
 
 let claim_action (module Db : Caqti_lwt.CONNECTION) storage ~mutation_name ~action_id =
+  let action_id = canonical action_id in
   match storage with
   | Per_mutation_table { table; action_id_expr } ->
-      Caqti_request.Infix.(
-        T.string ->? T.(t2 string (option string))
-      )
+      Caqti_request.Infix.(T.string ->? T.int64)
         (Printf.sprintf
-           "INSERT INTO %s (action_id, status, error_message) VALUES (%s, 'ok', NULL) ON CONFLICT (action_id) DO NOTHING RETURNING status, error_message"
-           table action_id_expr)
-      |> fun query ->
-      let* result = Db.find_opt query action_id in
-      Lwt.return
-        (match result with
-         | Ok (Some _) -> Ok `Claimed
-         | Ok None -> Ok `Duplicate
-         | Error err -> Error err)
+           "INSERT INTO %s (action_id, status, error_message) SELECT %s, 'ok', NULL %s ON CONFLICT (action_id) DO NOTHING RETURNING txid_current()"
+           table action_id_expr (unless_present table action_id_expr action_id))
+      |> fun query -> Db.find_opt query action_id
   | Generic_table { action_id_expr } ->
-      Caqti_request.Infix.(
-        T.(t2 string string) ->? T.(t2 string (option string))
-      )
+      Caqti_request.Infix.(T.(t2 string string) ->? T.int64)
         (Printf.sprintf
-           "INSERT INTO _resync_actions (action_id, mutation_name, status, error_message) VALUES (%s, $2, 'ok', NULL) ON CONFLICT (action_id) DO NOTHING RETURNING status, error_message"
-           action_id_expr)
-      |> fun query ->
-      let* result = Db.find_opt query (action_id, mutation_name) in
-      Lwt.return
-        (match result with
-         | Ok (Some _) -> Ok `Claimed
-         | Ok None -> Ok `Duplicate
-         | Error err -> Error err)
+           "INSERT INTO _resync_actions (action_id, mutation_name, status, error_message) SELECT %s, $2, 'ok', NULL %s ON CONFLICT (action_id) DO NOTHING RETURNING txid_current()"
+           action_id_expr (unless_present "_resync_actions" action_id_expr action_id))
+      |> fun query -> Db.find_opt query (action_id, mutation_name)
 
 let update_status (module Db : Caqti_lwt.CONNECTION) storage ~mutation_name ~action_id ~status ~error_message =
+  let action_id = canonical action_id in
   match storage with
-  | Per_mutation_table { table; _ } ->
+  | Per_mutation_table { table; action_id_expr } ->
       Caqti_request.Infix.(
         T.(t3 string string (option string)) ->. T.unit
       )
         (Printf.sprintf
-           "UPDATE %s SET status = $2, error_message = $3, processed_at = NOW() WHERE action_id::text = $1"
-           table)
+           "UPDATE %s SET status = $2, error_message = $3, processed_at = NOW() WHERE action_id = %s"
+           table action_id_expr)
       |> fun query -> Db.exec query (action_id, status, error_message)
-  | Generic_table _ ->
+  | Generic_table { action_id_expr } ->
       Caqti_request.Infix.(
         T.(t4 string string string (option string)) ->. T.unit
       )
-        "UPDATE _resync_actions SET status = $3, error_message = $4, processed_at = NOW() WHERE action_id::text = $1 AND mutation_name = $2"
+        (Printf.sprintf "UPDATE _resync_actions SET status = $3, error_message = $4, processed_at = NOW() WHERE action_id = %s AND mutation_name = $2"
+           action_id_expr)
       |> fun query -> Db.exec query (action_id, mutation_name, status, error_message)
 
 let record_failure_status (module Db : Caqti_lwt.CONNECTION) storage ~mutation_name ~action_id ~error_message =
+  let action_id = canonical action_id in
   match storage with
   | Per_mutation_table { table; action_id_expr } ->
       Caqti_request.Infix.(
         T.(t2 string (option string)) ->. T.unit
       )
         (Printf.sprintf
-           "INSERT INTO %s (action_id, status, error_message) VALUES (%s, 'failed', $2) ON CONFLICT (action_id) DO UPDATE SET status = CASE WHEN %s.status = 'ok' THEN %s.status ELSE EXCLUDED.status END, error_message = CASE WHEN %s.status = 'ok' THEN %s.error_message ELSE EXCLUDED.error_message END, processed_at = CASE WHEN %s.status = 'ok' THEN %s.processed_at ELSE NOW() END"
-           table action_id_expr table table table table table table)
+           "INSERT INTO %s (action_id, status, error_message) SELECT %s, 'failed', $2 %s ON CONFLICT (action_id) DO NOTHING"
+           table action_id_expr (unless_present table action_id_expr action_id))
       |> fun query -> Db.exec query (action_id, error_message)
   | Generic_table { action_id_expr } ->
       Caqti_request.Infix.(
         T.(t3 string string (option string)) ->. T.unit
       )
         (Printf.sprintf
-           "INSERT INTO _resync_actions (action_id, mutation_name, status, error_message) VALUES (%s, $2, 'failed', $3) ON CONFLICT (action_id) DO UPDATE SET status = CASE WHEN _resync_actions.status = 'ok' THEN _resync_actions.status ELSE EXCLUDED.status END, error_message = CASE WHEN _resync_actions.status = 'ok' THEN _resync_actions.error_message ELSE EXCLUDED.error_message END, processed_at = CASE WHEN _resync_actions.status = 'ok' THEN _resync_actions.processed_at ELSE NOW() END"
-           action_id_expr)
+           "INSERT INTO _resync_actions (action_id, mutation_name, status, error_message) SELECT %s, $2, 'failed', $3 %s ON CONFLICT (action_id) DO NOTHING"
+           action_id_expr (unless_present "_resync_actions" action_id_expr action_id))
       |> fun query -> Db.exec query (action_id, mutation_name, error_message)
 
 let record_failed (module Db : Caqti_lwt.CONNECTION) ~mutation_name ~action_id ~msg =
   let truncated = truncate_msg msg in
-  log "record_failed.begin %s msg=%s"
-    (mutation_label ~mutation_name ~action_id) msg;
+  log "record_failed.begin %s" (mutation_label ~mutation_name ~action_id);
   let db_module = (module Db : Caqti_lwt.CONNECTION) in
   (* Clear any leaked aborted transaction before touching the action ledger. *)
   log "record_failed.rollback_before.begin %s"
@@ -367,179 +369,88 @@ let record_failed (module Db : Caqti_lwt.CONNECTION) ~mutation_name ~action_id ~
       (mutation_label ~mutation_name ~action_id) msg;
     Lwt.return (Error (local_error msg))
 
-let with_guard (module Db : Caqti_lwt.CONNECTION) ~mutation_name ~action_id callback =
-  let db_module = (module Db : Caqti_lwt.CONNECTION) in
-  let ack_error message = Lwt.return (Ack (Error message)) in
-  let ack_caqti_error err =
-    log "guard.caqti_error %s error=%s"
-      (mutation_label ~mutation_name ~action_id) (Caqti_error.show err);
-    let* () = best_effort_rollback db_module in
-    ack_error (Caqti_error.show err)
-  in
-  log "guard.begin %s" (mutation_label ~mutation_name ~action_id);
-  (* Clear any leaked aborted transaction before touching the action ledger. *)
-  log "guard.rollback_before.begin %s" (mutation_label ~mutation_name ~action_id);
-  let* () = best_effort_rollback db_module in
-  log "guard.rollback_before.end %s" (mutation_label ~mutation_name ~action_id);
-  log "guard.resolve_storage.begin %s" (mutation_label ~mutation_name ~action_id);
-  let* storage = resolve_storage db_module ~mutation_name in
-  match storage with
-  | Error (`Caqti err) -> ack_caqti_error err
-  | Error (`Msg msg) ->
-    log "guard.resolve_storage.error %s error=%s"
-      (mutation_label ~mutation_name ~action_id) msg;
-    ack_error msg
-  | Ok storage ->
-    log "guard.resolve_storage.end %s storage=%s"
-      (mutation_label ~mutation_name ~action_id) (storage_label storage);
-    let* check_result = check db_module storage ~mutation_name ~action_id in
-    match check_result with
-    | Error err -> ack_caqti_error err
-    | Ok `Already_ok ->
-      log "guard.end %s result=already_ok"
-        (mutation_label ~mutation_name ~action_id);
-      Lwt.return (Ack (Ok ()))
-    | Ok (`Already_failed msg) ->
-      log "guard.end %s result=already_failed"
-        (mutation_label ~mutation_name ~action_id);
-      Lwt.return (Ack (Error msg))
-    | Ok `New ->
-      log "guard.tx_start.begin %s" (mutation_label ~mutation_name ~action_id);
-      let* start_result = Db.start () in
-      match start_result with
-      | Error err -> ack_caqti_error err
-      | Ok () ->
-        log "guard.tx_start.end %s" (mutation_label ~mutation_name ~action_id);
-        (*
-          The action row is inserted before the callback so concurrent replays
-          of the same action id block on the primary key. The savepoint keeps
-          that claim intact even when user SQL aborts the mutation work.
-        *)
-        log "guard.claim.begin %s" (mutation_label ~mutation_name ~action_id);
-        let* claim_result = claim_action db_module storage ~mutation_name ~action_id in
-        (match claim_result with
-         | Error err -> ack_caqti_error err
-         | Ok `Duplicate ->
-           log "guard.claim.duplicate %s" (mutation_label ~mutation_name ~action_id);
-           let* replay_result = check db_module storage ~mutation_name ~action_id in
-           log "guard.duplicate.rollback.begin %s"
-             (mutation_label ~mutation_name ~action_id);
-           let* () = best_effort_rollback db_module in
-           log "guard.duplicate.rollback.end %s"
-             (mutation_label ~mutation_name ~action_id);
-           (match replay_result with
-            | Error err -> ack_error (Caqti_error.show err)
-            | Ok `Already_ok -> Lwt.return (Ack (Ok ()))
-            | Ok (`Already_failed msg) -> Lwt.return (Ack (Error msg))
-            | Ok `New ->
-              ack_error
-                (Printf.sprintf
-                   "Action %s.%s was claimed by another transaction but no committed result was found"
-                   mutation_name action_id))
-         | Ok `Claimed ->
-           log "guard.claim.end %s result=claimed"
-             (mutation_label ~mutation_name ~action_id);
-           let finish_success result =
-             log "guard.release_savepoint.begin %s result=%s"
-               (mutation_label ~mutation_name ~action_id)
-               (match result with
-                | Ack (Ok ()) -> "ack_ok"
-                | Ack (Error _) -> "ack_error"
-                | Ack_after_commit _ -> "ack_after_commit"
-                | NoAck -> "no_ack");
-             let* release_result = exec_unit db_module "RELEASE SAVEPOINT resync_action_handler" in
-             match release_result with
-             | Error err -> ack_caqti_error err
-             | Ok () ->
-               log "guard.release_savepoint.end %s"
-                 (mutation_label ~mutation_name ~action_id);
-               log "guard.commit.begin %s"
-                 (mutation_label ~mutation_name ~action_id);
-               let* commit_result = Db.commit () in
-               (match commit_result with
-                | Error err -> ack_caqti_error err
-                | Ok () ->
-                  log "guard.commit.end %s result=%s"
-                    (mutation_label ~mutation_name ~action_id)
-                    (match result with
-                     | Ack (Ok ()) -> "ack_ok"
-                     | Ack (Error _) -> "ack_error"
-                     | Ack_after_commit _ -> "ack_after_commit"
-                     | NoAck -> "no_ack");
-                  Lwt.return result)
-           in
-           let finish_failure msg =
-             let truncated = truncate_msg msg in
-             log "guard.failure.rollback_savepoint.begin %s error=%s"
-               (mutation_label ~mutation_name ~action_id) msg;
-             let* rollback_result = exec_unit db_module "ROLLBACK TO SAVEPOINT resync_action_handler" in
-             match rollback_result with
-             | Error err -> ack_caqti_error err
-             | Ok () ->
-               log "guard.failure.rollback_savepoint.end %s"
-                 (mutation_label ~mutation_name ~action_id);
-               log "guard.failure.update_status.begin %s"
-                 (mutation_label ~mutation_name ~action_id);
-               let* record_result =
-                 update_status db_module storage ~mutation_name ~action_id
-                   ~status:"failed" ~error_message:(Some truncated)
-               in
-               (match record_result with
-                | Error err -> ack_caqti_error err
-                | Ok () ->
-                  log "guard.failure.update_status.end %s"
-                    (mutation_label ~mutation_name ~action_id);
-                  log "guard.failure.commit.begin %s"
-                    (mutation_label ~mutation_name ~action_id);
-                  let* commit_result = Db.commit () in
-                  (match commit_result with
-                   | Error err -> ack_caqti_error err
-                   | Ok () ->
-                     log "guard.failure.commit.end %s"
-                       (mutation_label ~mutation_name ~action_id);
-                     Lwt.return (Ack (Error msg))))
-           in
-           let finish_noack () =
-             log "guard.noack.rollback.begin %s"
-               (mutation_label ~mutation_name ~action_id);
-             let* rollback_result = Db.rollback () in
-             match rollback_result with
-             | Error err -> Lwt.return (Ack (Error (Caqti_error.show err)))
-             | Ok () ->
-               log "guard.noack.rollback.end %s"
-                 (mutation_label ~mutation_name ~action_id);
-               Lwt.return NoAck
-           in
-           log "guard.savepoint.begin %s" (mutation_label ~mutation_name ~action_id);
-           let* savepoint_result = exec_unit db_module "SAVEPOINT resync_action_handler" in
-           (match savepoint_result with
-            | Error err -> ack_caqti_error err
-            | Ok () ->
-              log "guard.savepoint.end %s" (mutation_label ~mutation_name ~action_id);
-              Lwt.catch
-                (fun () ->
-                  log "guard.callback.begin %s"
-                    (mutation_label ~mutation_name ~action_id);
-                  let* result = callback () in
-                  log "guard.callback.end %s result=%s"
-                    (mutation_label ~mutation_name ~action_id)
-                    (match result with
-                     | Ack (Ok ()) -> "ack_ok"
-                     | Ack (Error _) -> "ack_error"
-                     | Ack_after_commit _ -> "ack_after_commit"
-                     | NoAck -> "no_ack");
-                  match result with
-                  | Ack (Ok ()) -> finish_success (Ack (Ok ()))
-                  | Ack_after_commit _ as result -> finish_success result
-                  | Ack (Error msg) -> finish_failure msg
-                  | NoAck -> finish_noack ())
-                (fun exn ->
-                  log "guard.callback.exception %s error=%s"
-                    (mutation_label ~mutation_name ~action_id)
-                    (Printexc.to_string exn);
-                  finish_failure (Printexc.to_string exn))))
+(* Caqti can reconnect while sending COMMIT. On a fresh connection that
+   command succeeds without committing anything. Confirm the transaction
+   that inserted the claim, not a later successful retry of the same key. *)
+let confirmed =
+  Caqti_request.Infix.(T.int64 ->! T.bool)
+    "SELECT coalesce(txid_status($1) = 'committed', false)"
 
-include (struct
-  let with_guard = with_guard
-  let record_failed = record_failed
-end : Action_store.S)
+(* Both APIs use this transaction. A claim precedes the handler savepoint;
+   rejection rolls back just the handler and persists the business result.
+   A failed COMMIT can mean a lost response, not a failed transaction. *)
+let transaction ((module Db : Caqti_lwt.CONNECTION) as db)
+    ~claim ~reject ~on_exception ~on_error callback =
+  let exec sql = Lwt.bind (exec_unit db sql) Caqti_lwt.or_fail in
+  let rollback result =
+    let* () = best_effort_rollback db in
+    Lwt.return result
+  in
+  let commit xid result =
+    Lwt.catch
+      (fun () ->
+        let* () = Lwt.bind (Db.commit ()) Caqti_lwt.or_fail in
+        let* committed = Lwt.bind (Db.find confirmed xid) Caqti_lwt.or_fail in
+        Lwt.return (if committed then result else NoAck))
+      (fun _ -> rollback NoAck)
+  in
+  Lwt.no_cancel (Lwt.catch (fun () ->
+    let* () = Lwt.bind (Db.start ()) Caqti_lwt.or_fail in
+    let* decision = claim () in
+    match decision with
+    | `Replay result -> rollback result
+    | `Claimed xid ->
+      let* () = exec "SAVEPOINT resync_action_handler" in
+      let* result = Lwt.catch callback on_exception in
+      match result with
+      | NoAck -> rollback NoAck
+      | Ack (Error msg) ->
+        let* () = exec "ROLLBACK TO SAVEPOINT resync_action_handler" in
+        let* () = reject msg in
+        commit xid result
+      | Ack (Ok ()) | Ack_after_commit _ ->
+        let* () = exec "RELEASE SAVEPOINT resync_action_handler" in
+        commit xid result)
+    (fun exn -> rollback (on_error exn)))
+
+let load_cursor db ~scope =
+  let* last_processed = Scoped_receipts.last_processed db (Action_claim.scope_hash scope) in
+  Lwt.return (Action_guard.cursor ~scope ~last_processed)
+
+let with_claim db claim callback =
+  transaction db
+    ~claim:(fun () -> Scoped_receipts.claim db claim)
+    ~reject:(Scoped_receipts.reject db claim)
+    ~on_exception:(fun _ -> Lwt.return NoAck)
+    ~on_error:(fun _ -> NoAck)
+    callback
+
+let with_guard db ~mutation_name ~action_id callback =
+  let error msg = Lwt.return (Ack (Error msg)) in
+  let* () = best_effort_rollback db in
+  let* storage = resolve_storage db ~mutation_name in
+  match storage with
+  | Error (`Caqti err) -> error (Caqti_error.show err)
+  | Error (`Msg msg) -> error msg
+  | Ok storage ->
+    let claim () =
+      let* inserted = Lwt.bind (claim_action db storage ~mutation_name ~action_id) Caqti_lwt.or_fail in
+      match inserted with
+      | Some xid -> Lwt.return (`Claimed xid)
+      | None ->
+        let* replay = Lwt.bind (check db storage ~mutation_name ~action_id) Caqti_lwt.or_fail in
+        Lwt.return (`Replay (match replay with
+          | `Already_ok -> Ack (Ok ())
+          | `Already_failed msg -> Ack (Error msg)
+          | `New -> Action_claim.unavailable))
+    in
+    let reject msg =
+      Lwt.bind (update_status db storage ~mutation_name ~action_id
+        ~status:"failed" ~error_message:(Some (truncate_msg msg))) Caqti_lwt.or_fail
+    in
+    transaction db ~claim ~reject
+      ~on_exception:(fun exn -> error (Printexc.to_string exn))
+      ~on_error:(function
+        | Caqti_error.Exn err -> Ack (Error (Caqti_error.show err))
+        | _ -> NoAck)
+      callback

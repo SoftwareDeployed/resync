@@ -11,10 +11,10 @@ The current store model is runtime-first:
 - `StoreBuilder.buildLocal` builds a local-only runtime store
 - `StoreBuilder.buildSynced` builds a realtime runtime store
 - `StoreBuilder.buildCrud` builds a realtime runtime store with CRUD patches
-- SSR always hydrates synchronously from the server-rendered payload
+- hydration is synchronous; private sessions start empty rather than reading an SSR payload
 - IndexedDB is the browser persistence layer
 - local-only stores persist confirmed snapshots to IndexedDB and sync across tabs with `BroadcastChannel`
-- synced stores persist confirmed snapshots and an action ledger in IndexedDB, then reconcile with websocket acks, patches, and snapshots
+- synced stores are offline-first by default, with an opt-in `PrivateOnline` policy for server-authoritative sessions without persistence or replay
 
 The `Store` namespace re-exports common helpers (`Store.Json`, `Store.Crud`, `Store.Patch`, `Store.Runtime`, `Store.Sync`, and `Store.Frp`) so components and store modules can import one top-level namespace when desired.
 
@@ -241,7 +241,9 @@ Behavior:
 - hydrates synchronously from SSR
 - loads `confirmed_state` from IndexedDB after mount
 - persists confirmed state back to IndexedDB when SSR wins or state changes
-- broadcasts newer confirmed state across tabs for the same `storeName`
+- broadcasts local edits to tabs sharing the store name and scope, without waiting for disk
+- persists newer peer updates without broadcasting them again
+- applies newer cached state without rewriting it, and ignores reads for a different scope
 - does not create an action ledger
 
 The local runtime is the right choice when reducer output is the source of truth and no websocket reconciliation is needed.
@@ -294,7 +296,33 @@ type t = store;
 module Context = StoreDef.Context;
 ```
 
-The runtime export also includes store-scoped hooks. `useStreaming()` returns the typed streaming state reactively; local stores return `unit`, and synced stores update after typed stream events plus confirmed-state reconciliation. `useConnectionStatus()` subscribes to the runtime connection lifecycle and returns `{ready, idle, connection, pendingPersistence, pendingActions}` where `connection` is `NotApplicable | WaitingForOpen | Open` — use it to render offline/reconnecting banners; mutations dispatched while the socket is down are queued in the IndexedDB ledger and redispatched automatically when the connection reopens. `useQuery((module Query), params, ~skip=false, ())` subscribes through the shared query cache and returns the Convex-style `{data, loading, error}` query result; pass `~skip=true` to preserve hook order while avoiding SSR registration and client subscription. `useQueryResult((module Query), params, ~skip=false, ())` is an explicit alias for the same result-returning hook. `useQueryStore((module Query), params, ~skip=false, ())` uses the same subscription path and returns the store with loaded rows applied. `useQueryOption((module Query), paramsOpt, ())` is the Reason-friendly conditional result form: `Some(params)` subscribes and `None` skips without requiring placeholder params. `useQueryResultOption((module Query), paramsOpt, ())` is an explicit alias for `useQueryOption`, and `useQueryStoreOption((module Query), paramsOpt, ())` is the conditional store-returning form. When skipped, result-returning query hooks return `{data: Loading, loading: false, error: None}`. `useIsQueryLoading((module Query), params)` returns the query cache loading state. `useIsQueryLoadingOption((module Query), paramsOpt)` returns `false` for `None` without deriving query keys, registering SSR queries, or opening client subscriptions. Standalone low-level `UseQuery`/`Hooks.useQuery` calls use the same global query cache, but they do not infer a websocket transport from any store; call `UseQuery.initCache(~eventUrl, ~baseUrl)` during client startup before subscribing to uncached queries. `eventUrl` may be a same-origin path such as `"/_events"`, and `baseUrl` may be `""`. If transport is not initialized, uncached client queries return an error instead of staying `Loading`; SSR-hydrated rows remain usable. `useMutation((module Mutation), ())` returns the async mutation function directly, matching Convex's callable mutation style. `useMutationFn((module Mutation), ())` remains a compatibility alias for the same callable function. `useMutationResult((module Mutation), ())` returns a mutation handle whose `dispatch(params)` and `mutate(params)` fields are aliases that return `Js.Promise.t(unit)`, plus `loading` and `error` fields for the in-flight state and latest rejection message. Local stores resolve after local dispatch and reject when validation denies the action or the store is unavailable. Synced stores resolve after server acknowledgement and reject when validation or the server mutation fails. Custom store-scoped mutation modules only need `type params`, `type action`, and `let toAction: params => action`.
+#### Store-scoped hooks
+
+- `useStreaming()` returns reactive streaming state. This is `unit` for local stores.
+- `useConnectionStatus()` returns `{ready, idle, connection, pendingPersistence, pendingActions}`.
+  The connection is `NotApplicable`, `WaitingForOpen`, or `Open`.
+- `whenReady()` and `whenIdle()` reject on boot failure, including when called before boot starts.
+
+**Queries.** `useQuery((module Query), params, ~skip=false, ())` returns
+`{data, loading, error}` through the shared query cache. `useQueryResult` is an alias.
+`useQueryStore` applies loaded rows to the store; `useIsQueryLoading` returns just the loading flag.
+
+For conditional queries, use `~skip=true` or pass `None` to `useQueryOption`,
+`useQueryResultOption`, `useQueryStoreOption`, or `useIsQueryLoadingOption`.
+Skipping preserves hook order without deriving keys, registering SSR queries, or
+subscribing. A skipped result is `{data: Loading, loading: false, error: None}`.
+
+Standalone `UseQuery` and `Hooks.useQuery` calls need `UseQuery.initCache(~eventUrl, ~baseUrl)`
+at client startup. Same-origin paths such as `eventUrl="/_events"` and `baseUrl=""` work.
+Without transport, hydrated rows remain available but uncached queries return an error.
+
+**Mutations.** `useMutation((module Mutation), ())` returns an async function;
+`useMutationFn` is its compatibility alias. `useMutationResult` adds `loading` and
+`error` to the handle. Both `dispatch(params)` and `mutate(params)` return
+`Js.Promise.t(unit)`. Local mutations resolve after local dispatch; synced mutations
+resolve after server acknowledgment. Both reject on validation failure or if the
+store is unavailable. Custom mutation modules need only `type params`, `type action`,
+and `let toAction: params => action`.
 
 ### `StoreBuilder.buildSynced`
 
@@ -305,7 +333,7 @@ Additional pipeline steps (after `withJson`):
 1. `StoreBuilder.withGuardTree(~guardTree)` — optional validation before sync wiring
 2. `StoreBuilder.withSync(...)` — wire transport, patches, hooks, and optional streams. If the store has no streams, pass `~emptyStreamingState=()`.
 
-Behavior:
+Default behavior (`OfflineFirst`):
 
 - hydrates synchronously from SSR
 - reconciles the newer confirmed snapshot from IndexedDB after mount
@@ -313,7 +341,7 @@ Behavior:
 - queues optimistic actions in IndexedDB
 - sends JSON mutation envelopes over the websocket
 - retries with the same `actionId` until ack or retry exhaustion
-- persists the ack-confirmed state when the server acknowledges a mutation
+- records server acknowledgments in the action ledger; snapshots and patches advance confirmed state
 - rebuilds optimistic state from confirmed state plus remaining pending actions
 
 The synced runtime is the right choice when actions are optimistic and the server can later confirm or patch them.
@@ -369,6 +397,150 @@ include (
 type t = store;
 module Context = StoreDef.Context;
 ```
+
+#### Share one connection within a session
+
+Without an owner, each synced store still opens its own connection. To share
+one WebSocket across stores and queries, create an owner **after** resolving
+the signed-in identity and before mounting the providers:
+
+```reason
+module Owner = RealtimeClientMultiplexed.Owner;
+let owner = Owner.make(~eventUrl="/_events", ~baseUrl="", ());
+UseQuery.initCacheWithOwner(owner);
+module Chat = (val StoreBuilder.buildSynced(~owner, chatInput));
+module Items = (val StoreBuilder.buildCrud(~owner, itemsInput));
+```
+
+- Use the same `eventUrl` and `baseUrl` strings in the store transport and
+  owner. The owner is identified by the object, not by those URLs. Do not
+  combine it with `onMultiplexedHandle` or `UseQuery.setConnectionHandle`;
+  those are adapters for isolated connections.
+- Construction does no network I/O. Each mounted subscription borrows one
+  lease. A query entry borrows on its first observer and releases on its
+  last. For a separate cache use `QueryCache.initWithOwner(~owner, cache)`
+  before subscribing, and `QueryCache.dispose(cache)` when finished. A synced
+  store using `withQueries` must mount against a `UseQuery` cache with the
+  same owner. Initialize that cache first. A late independent cache requests
+  its own baseline; another observer of an existing entry shares that entry.
+- Dispose each store on unmount. Changing resource scope or disposing one
+  consumer does not close its peers. The last active release cancels probes,
+  heartbeats and retries and closes the socket. A later mount can reuse the
+  owner. On loss, automatic subscriptions reconnect together; private ones
+  end and cannot be restarted by a sibling's reconnect.
+- On logout or identity change, call `Owner.retire(owner)` **before**
+  switching credentials. This is terminal: subscriptions end, pending calls
+  settle and the old owner cannot reopen. Unmount the old providers, call
+  `UseQuery.disposeCache()` and create fresh stores, cache and owner for the
+  next login. An owner isolates transport, not browser storage. Offline-first
+  stores must still use appropriate store names and scope keys for their
+  IndexedDB ledgers and cross-tab broadcasts. Never reuse another user's
+  ledger for a new identity.
+
+#### API history: session streams
+
+**Breaking change:** the public `RealtimeClient.Socket.openStream` API was
+removed. For server-authoritative sessions use a private store binding on
+`/_events` with a Dream participant. This is not a raw frame transport:
+the server must support select, attach, snapshots and ordered commands.
+See [River Room](../demos/poker/README.md#realtime-poker) for an example.
+
+#### Private, online-only sessions
+
+Use `buildSynced` with this optional argument to **`withSync`** when the server
+alone can confirm a command and repeating it would be unsafe:
+
+```reason
+~policy=StoreOffline.Synced.PrivateOnline({
+  onConfirmed: state => renderProjection(state),
+  onDisconnect: code => offerReconnect(code),
+}),
+```
+
+| Policy | Authority | Local storage and other tabs | On disconnect |
+| --- | --- | --- | --- |
+| `OfflineFirst` (default) | Confirmed base plus optimistic reducer | SSR, IndexedDB and BroadcastChannel | Resume subscriptions and retry pending actions with their original IDs |
+| `PrivateOnline` | Only server snapshots and patches | Empty initial state, memory only, no cross-tab updates; serialization returns `"null"` | Reject pending commands; no automatic reconnect or replay |
+
+The private policy is a single choice, not a cache toggle. It does not change
+`buildLocal` or `buildCrud`. Give each private session its own store instance.
+Keep the scope and subscription stable and non-secret. Never put credentials
+in a channel, query key, URL or SSR payload. Use an explicit owner to share
+with automatic subscriptions on different channels. A private ack deadline
+ends only that subscription; it does not interrupt the other stores.
+`onDisconnect` receives `1006` for local send failures and deadlines, not
+an earlier socket's close code. The low-level `Multiplexed.subscribeChecked`
+accepts `~recovery=Manual` or `Automatic`, `~onRegistered` (before `onOpen`)
+and `~onCloseCode` for the subscription's own reason. Use
+`Multiplexed.endSubscription(~code=1006, mux, handle)` for a logical end;
+`unsubscribe` releases silently.
+
+- Mount with `StoreDef.hydrateStore()`. A socket opening is not proof of
+  authorization. Wait for `onConfirmed` before enabling commands. The server
+  must return a viewer-specific snapshot on the selected channel.
+- Use `StoreDef.dispatchForMutation(action)` to observe the outcome. Before
+  the first matching snapshot or after disconnect this rejects without a
+  send. Otherwise the client sends one `command` frame with `channel`,
+  `sequence`, `actionId` and `action`. The server must understand this
+  protocol; an ordinary mutation endpoint is not sufficient.
+- Only a matching `ack` settles a command as accepted or rejected. A missing
+  ack closes the session after the deadline; the effect may already have
+  committed. Keep the last projection read-only, then dispose and start a
+  new session to fetch current state. Never resend to find out.
+- Call `StoreDef.dispose()` on unmount. It releases the subscription and
+  rejects outstanding callers without invoking the recovery UI. These two
+  methods are available on the returned synced module, not the narrower
+  `Runtime.Exports` interface.
+
+#### Attaching a private binding
+
+If the server requires admission, pass `~session` to **buildSynced**, not
+`withSync`. It requires the `PrivateOnline` policy above. Omitting it keeps
+the original select-only protocol.
+
+```reason
+/* StoreBuilder.session = StoreOffline.Synced.session */
+type session = {
+  attach: unit => StoreJson.json,
+  onCredential: option(StoreJson.json) => unit,
+  onEnded: string => unit,
+};
+
+let session: StoreBuilder.session = {
+  attach: () => makeAdmissionPayload(),
+  onCredential: updateTabCredential,
+  onEnded: showEndReason,
+};
+/* privateInput is the withSync pipeline with ~policy=PrivateOnline(...).
+   Its transport selects a fresh channel for this attempt. */
+module Seat = (val StoreBuilder.buildSynced(~owner, ~session, privateInput));
+let view = Seat.hydrateStore();
+```
+
+- Generate a new channel (`namespace.` plus a lowercase UUID without hyphens)
+  and build a **new module** for every attempt. Mount once; call
+  `Seat.dispose()` on teardown. The owner is optional and can outlive the binding.
+- The client sends `select` then one `attach` with the opaque payload. No
+  queue, retry or automatic reattachment. The first accepted full snapshot
+  enables commands and custom events. A gap requests another select only.
+- Every snapshot needs a nonnegative safe integer `lastProcessed` on its
+  envelope. The next command uses one more than the highest sent or reported
+  position, including business rejections. A missing or invalid position
+  terminates the binding as a transport failure.
+- Only `payload` is decoded into state. If present, `payload.revision` must
+  not go backwards; equal revisions can update the view. Before testing the
+  view, the client calls `onCredential` for an envelope credential: `Some(json)`
+  replaces, `None` (JSON null) clears, absence does nothing. This also applies
+  to a stale snapshot immediately before `replaced`. Keep credentials local
+  to the tab and out of store actions, state, URLs and logs.
+- `onEnded` runs once with the scoped server error, `"transport"` on loss,
+  `"timeout"` for a missing ack or no accepted view within 15 seconds of
+  attach (even with pongs), or `"disposed"` on explicit disposal. `revoked`
+  and `left` clear the credential before notification. Outstanding commands
+  reject as unknown. Disposing during settlement cannot replace the original
+  reason. A server terminal releases the binding locally without a reply;
+  local disposal and deadlines send an unsubscribe. Sibling subscriptions
+  are unaffected by a logical end.
 
 ### `StoreBuilder.buildCrud`
 
@@ -497,15 +669,73 @@ This means SSR stays server-first and there is no promise-gated boot path.
 - the confirmed state is written to IndexedDB
 - a broadcast message is sent to sibling tabs for the same store
 
-### Synced runtime
+### Synced runtime (default offline-first policy)
 
 - `dispatch(action)` reduces optimistically
 - the typed action is serialized and stored in the IndexedDB action ledger
-- the runtime sends `{type: "mutation", actionId, action}` over the websocket
-- server responds with `{type: "ack", actionId, status, error?}`
-- successful acks advance and persist confirmed state by applying the acknowledged action
-- snapshots and patches can further reconcile confirmed state from server-delivered data
+- the runtime sends `{type: "mutation", channel, actionId, action}` over the websocket
+- server responds with `{type: "ack", channel, actionId, status, error?}`
+- successful acks mark the action as acknowledged without applying the reducer a second time
+- snapshots and patches advance confirmed state from server-delivered data
 - optimistic state is rebuilt from confirmed state plus remaining pending actions
+
+The store generates one UUIDv7 `actionId` per dispatch. Retries keep that
+UUID, even for identical payloads sent after a reconnect. A new dispatch
+gets a new ID. Low-level callers must supply a valid hyphenated UUID
+(version 1–8, RFC 9562 variant). A malformed key fails locally instead of
+being queued or replaced. Private commands send `sequence` separately.
+
+The client matches the UUID case-insensitively and checks the channel.
+Only the subscription that sent the write receives the first matching
+`ok` or `error`, even when sibling listeners share its channel. Disposal
+and disconnect release the pending route. Use `Multiplexed.sendMutation`
+with the originating subscription for low-level writes on a shared handle;
+the legacy `sendAction` cannot pick between multiple subscriptions.
+
+The offline-first runtime owns retry scheduling; the socket does not queue
+a second copy. On reconnect it reconciles pending writes with the scoped
+IndexedDB ledger. If a peer tab already settled a row, the original caller
+gets that result without reopening the row. If both tabs send concurrently,
+the server still needs an execution guard. `PrivateOnline` never takes this
+path: a lost reply leaves an unknown outcome and requires a fresh snapshot.
+
+A server acknowledgment settles the mutation even if recording its status locally fails.
+Storage is best effort: a failed write is logged and a queued action may not survive
+reload. When switching scopes, pending callers from the previous scope reject with
+`Store scope changed; mutation outcome unknown`. This does not cancel a server
+operation. Durable rows remain available for reconciliation or retry with the same ID
+when the scope is reopened.
+
+## Inbound events
+
+`RealtimeClient` filters `patch` and `custom` frames **before** notifying
+store reducers, streaming handlers, event listeners or query invalidators.
+Each live subscription remembers the last **1,024 distinct event UUIDs**
+in insertion order, not the payloads. Comparison ignores UUID case.
+Duplicates do not refresh an entry. Two listeners sharing a channel each
+receive the event once. The window survives a transport reconnect, not
+unsubscribe, scope replacement, disposal or page reload. Dispose old
+handles when changing identities.
+
+```json
+{"type":"custom","channel":"room","eventId":"550e8400-e29b-41d4-a716-446655440000","payload":"chunk"}
+```
+
+An absent `eventId` preserves legacy delivery, including repeats. A
+present but invalid ID is not a legacy event: the client skips that
+frame, not the remainder of the batch. Acks keep their write routing.
+Snapshots, heartbeats, media and errors never spend event IDs. IDs do
+not guarantee delivery: unversioned changes can be lost, and a repeat
+after eviction may be delivered again. Refresh from authoritative state
+to recover; a snapshot cannot replay ephemeral custom events.
+
+With [contiguous patch revisions](reason-realtime.dream-middleware.md#producing-patches-and-custom-events),
+a snapshot provides the baseline. The client ignores stale revisions.
+A gap or a patch before that baseline requests a full snapshot with
+`select` and `updatedAt: 0` on the same connection. Until a snapshot
+covers the highest skipped revision, it withholds versioned patches and
+blocks private commands; the normal heartbeat retries the read. No
+mutation is replayed to repair a gap.
 
 ## Realtime Patch Helpers
 

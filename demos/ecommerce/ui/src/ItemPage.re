@@ -52,7 +52,7 @@ let make =
           (),
         );
         router.push(
-          "/cart" ++ UniversalRouter.SearchParams.toSearch(searchParams),
+          RouteHandles.Cart.path() ++ UniversalRouter.SearchParams.toSearch(searchParams),
         );
       };
       <Container>

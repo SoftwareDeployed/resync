@@ -12,18 +12,5 @@ let router: UniversalRouter.t(LlmChatStore.t) =
       (),
     ),
     ~notFound=(module NotFoundPage),
-    [
-      UniversalRouter.index(
-        ~id="chat",
-        ~page=(module ChatPage),
-        (),
-      ),
-      UniversalRouter.route(
-        ~id="thread",
-        ~path=":threadId",
-        ~page=(module ChatPage),
-        [],
-        (),
-      ),
-    ],
+    RouteTree.routes(),
   );

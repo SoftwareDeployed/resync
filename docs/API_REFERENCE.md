@@ -243,6 +243,10 @@ let handler: (~app: app) => Dream.handler;
 
 Converts app to Dream request handler.
 
+`handler` runs no page middleware. A page that declares `~middleware`, or that sits under a group that does, is served only through the Dream route that `UniversalRouterDream.routes` or `UniversalRouterDream.mount` compiles for it, once that middleware has passed the request on. Anywhere else `handler` skips the page, so behind a plain `Dream.get "/**"` mount the request is answered 404 unless another page matches. It logs a warning when the skipped page matched at the root.
+
+`handler` tries each prefix of the path as a base path, longest first, also when `mount` calls it for the page Dream selected. `routes` resolves only that page, where the routes are mounted.
+
 #### `UniversalRouterDream.serverContext`
 
 ```reason

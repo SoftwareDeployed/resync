@@ -11,11 +11,7 @@ let configured_key () =
   | _ -> None
 
 let status_handler _request =
-  Dream.json
-    (Yojson.Safe.to_string
-       (`Assoc
-         [ ("available", `Bool (configured_key () <> None));
-           ("model", `String (configured_model ())) ]))
+  Dream.json (Yojson.Safe.to_string (PokerRealtime.status ~configured_key ~configured_model))
 
 let upstream_decision ~key body =
   let operation =
@@ -67,23 +63,26 @@ let () =
       let pool = PokerStore.create url in
       Lwt_main.run (PokerStore.check pool);
       pool) (Sys.getenv_opt "DB_URL") in
+  let realtime = PokerRealtime.create ?store ~configured_key ~configured_model ~upstream_decision () in
   Server_builder.make
     ~doc_root
     ~port_var:"POKER_SERVER_PORT"
     ~default_interface:"127.0.0.1"
     ~default_port:8090
     ()
-  |> Server_builder.with_routes (
-       [ Dream.get "/app.js" (no_store_file doc_root "Index.re.js" "application/javascript");
-         Dream.get "/style.css" (no_store_file doc_root "Index.re.css" "text/css");
-         Dream.get "/static/sounds/**" (Dream.static "demos/poker/ui/src/static/sounds") ]
-       @ Server_builder.ui_routes ~doc_root
-       @ [
-           Dream.get "/api/poker/jev/status" status_handler;
-           Dream.get "/api/poker/stream"
-             (PokerStream.handler ?store ~configured_model ~configured_key ~upstream_decision);
-           Dream.get "/" (ssr);
-           Dream.get "/**" (ssr);
-         ]
-     )
+  |> Server_builder.with_packed_adapter PokerRealtime.adapter
+  |> Server_builder.with_providers ~router:Routes.router ~page:ssr
+       (let open UniversalRouter.Assets in
+        let assets = Server_builder.asset_bindings ~doc_root
+          |> List.map (fun (endpoint, handler) ->
+            if endpoint = files then
+              endpoint, Dream.static ~loader:(fun root file req ->
+                let root = if String.starts_with ~prefix:"sounds/" file
+                  then "demos/poker/ui/src/static" else root in
+                Dream.from_filesystem root file req) doc_root
+            else if endpoint = script then endpoint, no_store_file doc_root "Index.re.js" "application/javascript"
+            else if endpoint = style then endpoint, no_store_file doc_root "Index.re.css" "text/css"
+            else endpoint, handler) in
+        Server_builder.health_binding :: PokerRealtime.binding realtime :: assets @ RoutesRegistry.bindings
+          ~status:status_handler ())
   |> Server_builder.run

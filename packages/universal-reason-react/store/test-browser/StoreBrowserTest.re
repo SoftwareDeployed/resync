@@ -119,7 +119,7 @@ let testCrossTabBroadcast = (~browser) => {
                  |> then_(_ => pageA->Playwright.click(".todo-button"))
                  /* Wait for optimistic render on page A */
                  |> then_(_ => pageA->Playwright.waitForSelector("text=BroadcastChannel sync todo"))
-                 /* Wait for IDB persistence so broadcast fires */
+                 /* Check durability independently of delivery to the peer. */
                  |> then_(_ => BrowserTestUtils.waitForIDBContent(pageA, ~dbName="todo.simple", ~expectedText="BroadcastChannel sync todo"))
                  /* Page B should receive the broadcast WITHOUT reload */
                  |> then_(_ => pageB->Playwright.waitForSelector("text=BroadcastChannel sync todo"))
@@ -127,6 +127,18 @@ let testCrossTabBroadcast = (~browser) => {
                  |> then_(text =>
                       BrowserTestUtils.assertContains(~label="Cross-tab: page B received broadcast", ~expected="BroadcastChannel sync todo", text)
                       |> then_(_ => BrowserTestUtils.assertContains(~label="Cross-tab: page B stats correct", ~expected="0 of 4 completed", text))
+                    )
+                 /* Receiving a peer update must not suppress the next local edit. */
+                 |> then_(_ => pageB->Playwright.fill(".todo-input", "Reply from tab B"))
+                 |> then_(_ => pageB->Playwright.click(".todo-button"))
+                 |> then_(_ => pageA->Playwright.waitForSelector("text=Reply from tab B"))
+                 |> then_(_ => BrowserTestUtils.bodyText(pageA))
+                 |> then_(text =>
+                      BrowserTestUtils.assertContains(
+                        ~label="Cross-tab: recipient publishes its next edit",
+                        ~expected="0 of 5 completed",
+                        text,
+                      )
                     )
                  |> then_(_ => context->Playwright.closeContext)
                )
@@ -201,6 +213,217 @@ let rec waitForExactText = (~page, ~selector, ~expected, ~label, ~attemptsLeft) 
        }
      );
 
+/* Real browser store, with the peer controlled by Playwright. A private
+   command is deliberately never acknowledged. Only the normal offline
+   store should replay its seeded action after the next mount. */
+module PolicyTest = {
+  type socket;
+  [@mel.send] external routeWebSocket: (Playwright.page, string, socket => unit) => Js.Promise.t(unit) = "routeWebSocket";
+  [@mel.send] external onMessage: (socket, string => unit) => unit = "onMessage";
+  [@mel.send] external send: (socket, string) => unit = "send";
+  [@mel.send] external drop: socket => Js.Promise.t(unit) = "close";
+  [@mel.send] external addScript: (Playwright.page, {. "path": string}) => Js.Promise.t(unit) = "addScriptTag";
+  let (let*) = (promise, f) => then_(f, promise);
+
+  let mount = (page, mode) => {
+    let* _ = Playwright.goto(page, StoreTestServer.baseUrl ++ "/readyz" ++ mode);
+    addScript(page, {"path": Playwright.cwd()
+      ++ "/packages/universal-reason-react/store/test-browser/generated/StorePolicyApp.bundle.js"});
+  };
+
+  let ack = (socket, id) => {
+    let reply = (channel, status) =>
+      StoreJson.stringify(value => value, StoreJson.Object.make(dict => {
+        StoreJson.Object.setString(dict, "type", "ack");
+        StoreJson.Object.setString(dict, "channel", channel);
+        StoreJson.Object.setString(dict, "actionId", String.lowercase_ascii(id));
+        StoreJson.Object.setString(dict, "status", status);
+      }));
+    send(socket, {|{"type":"batch","messages":[|} ++ reply("wrong", "error")
+      ++ "," ++ reply("todos", "ok") ++ "," ++ reply("todos", "error") ++ "]}");
+  };
+
+  /* Inspect document listeners through CDP without injecting script. */
+  type cdp;
+  [@mel.send] external context: Playwright.page => Playwright.browserContext = "context";
+  [@mel.send] external session: (Playwright.browserContext, Playwright.page) => Js.Promise.t(cdp) = "newCDPSession";
+  [@mel.send] external dispatchEvent: (Playwright.page, string, string) => Js.Promise.t(unit) = "dispatchEvent";
+  type nodeResult;
+  type listener;
+  [@mel.get] external remote: nodeResult => Js.t({. objectId: string}) = "object";
+  [@mel.get] external eventName: listener => string = "type";
+  [@mel.send] external documentNode: (cdp, string) =>
+    Js.Promise.t(Js.t({. root: Js.t({. nodeId: int})})) = "send";
+  [@mel.send] external resolveNode: (cdp, string, {. "nodeId": int}) =>
+    Js.Promise.t(nodeResult) = "send";
+  [@mel.send] external listeners: (cdp, string, {. "objectId": string}) =>
+    Js.Promise.t(Js.t({. listeners: array(listener)})) = "send";
+  let visibilityListeners = client => {
+    let* doc = documentNode(client, "DOM.getDocument");
+    let* node = resolveNode(client, "DOM.resolveNode", {"nodeId": doc##root##nodeId});
+    let* result = listeners(client, "DOMDebugger.getEventListeners", {"objectId": remote(node)##objectId});
+    resolve(Array.length(result##listeners->Js.Array.filter(~f=l => eventName(l) == "visibilitychange")));
+  };
+
+  [@mel.send] external contains: (string, string) => bool = "includes";
+  let owner = browser => {
+    let baseUrl = "http://127.0.0.1:8096";
+    let* cleanup = Owner_wire.start();
+    let test = (mode, label) => {
+      let* page = Playwright.newPage(browser);
+      let leaked = ref(false);
+      Playwright.onConsole(page, "console", message => {
+        let line = Playwright.text(message);
+        if (contains(line, "secret") || contains(line, "replacement")) {leaked := true};
+      });
+      let* _ = Playwright.goto(page, baseUrl ++ "/#" ++ mode);
+      let* client = session(context(page), page);
+      let* initial = visibilityListeners(client);
+      let* () = addScript(page, {"path": Playwright.cwd()
+        ++ "/packages/universal-reason-react/store/test-browser/generated/StorePolicyApp.bundle.js"});
+      let* () = if (mode == "visibility") {
+        let* _ = Playwright.waitForSelector(page, "body[data-ready]");
+        let* active = visibilityListeners(client);
+        let* () = BrowserTestUtils.assertTrue(~label="One visibility listener while active",
+          active == initial + 1, ~details="Unexpected visibility listener count");
+        /* Headless Chromium does not reliably change document visibility on
+           freeze/thaw. Bubble a visibilitychange to the real document while
+           it is visible; the listener and elapsed-time check are unmocked. */
+        dispatchEvent(page, "body", "visibilitychange");
+      } else {resolve()};
+      let* _ = Playwright.waitForSelector(page, "body[data-policy-result]");
+      let* result = BrowserTestUtils.bodyText(page);
+      let* () = BrowserTestUtils.assertTrue(~label, result == "Owner checks passed", ~details=result);
+      let* () = if (mode == "sessions") {
+        BrowserTestUtils.assertTrue(~label="No snapshot credential in console output",
+          !leaked^, ~details="Credential logged");
+      } else {resolve()};
+      let* remaining = visibilityListeners(client);
+      BrowserTestUtils.assertTrue(~label=mode ++ ": visibility listener removed",
+        remaining == initial, ~details="Visibility listener leaked");
+    };
+    test("owner", "Shared transport: real upgrades, recovery, wake, stalled handshake and release")
+    |> then_(() => test("review", "Lease retirement, setManual, query isolation, late baselines and private endings"))
+    |> then_(() => test("session-review", "Cold attach, reentrant endings, throwing observers, invalid cursors and terminal silence"))
+    |> then_(() => test("sessions", "Private attach, credentials, safe positions, deadlines and terminal isolation"))
+    |> then_(() => test("mixed", "Two mounted stores and queries: routing, replay, release orders and retirement"))
+    |> then_(() => test("visibility", "A visible document checks elapsed heartbeat time"))
+    |> catch(error => {cleanup(); BrowserTestUtils.rejectPromiseError(error)})
+    |> then_(() => {cleanup(); resolve()});
+  };
+
+  let handoff = (browser, suffix) => {
+    let* context = Playwright.newContext(browser);
+    let* sender = Playwright.newPageInContext(context);
+    let* peer = Playwright.newPageInContext(context);
+    let original = ref(None);
+    let writes = ref([||]);
+    let route = (page, first) =>
+      routeWebSocket(page, "**/_events", socket =>
+        onMessage(socket, frame => {
+          let json = StoreJson.parse(frame);
+          let field = fieldName =>
+            StoreJson.requiredField(~json, ~fieldName, ~decode=Melange_json.Primitives.string_of_json);
+          if (field("type") == "mutation" && field("channel") == "todos") {
+            let id = field("actionId");
+            writes := (writes^)->Js.Array.concat(~other=[|id|]);
+            if (first) {
+              original := Some(socket);
+              send(socket, {|{"type":"custom","channel":"todos","payload":"sent"}|});
+            } else {
+              ack(socket, id);
+            };
+          };
+        })
+      );
+    let* () = route(sender, true);
+    let* () = route(peer, false);
+    let* () = mount(sender, "#sender" ++ suffix);
+    let* _ = Playwright.waitForSelector(sender, "body[data-write-sent]");
+    let* () = mount(peer, "#peer" ++ suffix);
+    let* _ = Playwright.waitForSelector(peer, "body[data-policy-result]");
+    let* peerId = BrowserTestUtils.bodyText(peer);
+    let* () = drop(Option.get(original^));
+    let* _ = Playwright.waitForSelector(sender, "body[data-policy-result]");
+    let* senderId = BrowserTestUtils.bodyText(sender);
+    let* () = Playwright.closeContext(context);
+    BrowserTestUtils.assertTrue(
+      ~label="A peer tab resumes one write; the origin settles on reconnect without another send" ++ suffix,
+      UUID.isValidKey(senderId) && peerId == senderId && writes^ == [|senderId, senderId|],
+      ~details="The tabs disagreed on the UUID or reopened a completed action",
+    );
+  };
+
+  let run = browser => {
+    let commands = ref([||]);
+    let attempts = ref([||]);
+    let replays = ref(0);
+    let connections = ref(0);
+    let* page = Playwright.newPage(browser);
+    let* () = routeWebSocket(page, "**/_events", socket => {
+      incr(connections);
+      onMessage(socket, frame => {
+        let json = StoreJson.parse(frame);
+        let field = fieldName =>
+          StoreJson.requiredField(~json, ~fieldName, ~decode=Melange_json.Primitives.string_of_json);
+        switch (field("type")) {
+        | "ping" => send(socket, {|{"type":"pong"}|})
+        | "select" when field("subscription") == "private" =>
+          send(socket, {|{"type":"snapshot","channel":"private","payload":"confirmed"}|})
+        | "command" =>
+          commands := (commands^)->Js.Array.concat(~other=[|field("action")|])
+        | "mutation" when field("channel") == "todos" =>
+          let id = field("actionId");
+          /* Same event before and after a real reconnect. A later deliberate
+             dispatch emits another event with identical content. */
+          let chunk = eventId => send(socket,
+            {|{"type":"custom","channel":"todos","eventId":"|} ++ eventId ++ {|","payload":"chunk"}|}
+          );
+          if (field("action") == "add todo") {
+            chunk(RealtimeEventTest.id);
+            incr(replays);
+            ack(socket, id);
+          } else {
+            attempts := (attempts^)->Js.Array.concat(~other=[|id|]);
+            switch (Array.length(attempts^)) {
+            | 1 => drop(socket)->ignore
+            | 2 => () /* Lose a reply after reconnect to exercise the retry timer. */
+            | _ =>
+              chunk(RealtimeEventTest.id);
+              chunk(RealtimeEventTest.other);
+              ack(socket, id);
+            };
+          };
+        | _ => ()
+        };
+      });
+    });
+    let* () = mount(page, "");
+    let* _ = Playwright.waitForSelectorWithTimeout(
+      page, "body[data-policy-result]", ~timeout=25000,
+    );
+    let* outcome = BrowserTestUtils.bodyText(page);
+    let* () = BrowserTestUtils.assertTrue(
+      ~label="Mounted private sessions isolate storage, time out and dispose",
+      outcome == "Policy checks passed",
+      ~details=outcome,
+    );
+    let* () = BrowserTestUtils.assertTrue(
+      ~label="Only durable writes retry; one UUID survives reconnect and timeout",
+      commands^ == [|"timeout", "dispose"|] && replays^ == 1 && connections^ == 4
+      && switch (attempts^) {
+         | [|first, reconnect, retry, second|] =>
+           UUID.isValidKey(first) && first == reconnect && first == retry
+           && UUID.isValidKey(second) && second != first
+         | _ => false
+         },
+      ~details="Unexpected private send, replay count or action identity",
+    );
+    let* () = handoff(browser, "");
+    handoff(browser, "-pruned");
+  };
+};
+
 let testUseMutationResultBrowserState = (~browser) => {
   let url =
     "file://"
@@ -213,6 +436,15 @@ let testUseMutationResultBrowserState = (~browser) => {
        page
        ->Playwright.goto(url)
        |> then_(_ => page->Playwright.waitForSelector("#mutation-hook-app"))
+       |> then_(_ =>
+            waitForExactText(
+              ~page,
+              ~selector="#snapshot-order",
+              ~expected="newer",
+              ~label="IndexedDB ignores older confirmed snapshots",
+              ~attemptsLeft=25,
+            )
+          )
        |> then_(_ => page->Playwright.click("#mutation-rerender"))
        |> then_(_ =>
             waitForExactText(
@@ -686,6 +918,65 @@ let testQueryCacheKeepsHydratedQueryWithoutTransport = () => {
   );
 };
 
+module Socket = RealtimeClient.Socket;
+
+module Mux = RealtimeClientMultiplexed.Multiplexed;
+
+let testSharedOwner = () => {
+  let make = () => Mux.make(~eventUrl="/demo/_events", ~baseUrl="https://test.invalid");
+  let owner = make();
+  let independent = make();
+  /* Hold the probe open without starting network I/O. Exercise the public
+     subscriptions, real decoder, owner teardown and late-close guards. */
+  owner.owner.isConnecting = true;
+  independent.owner.isConnecting = true;
+  Mux.setManual(owner);
+  let updates = ref(0);
+  let snapshots = ref(0);
+  let acks = ref(0);
+  let closes = ref(0);
+  let subscribe = (mux, channel) => Mux.subscribe(
+    ~channel,
+    ~onClose=() => incr(closes),
+    ~onPatch=(~payload as _, ~timestamp as _) => incr(updates),
+    ~onSnapshot=_ => incr(snapshots),
+    ~onAck=(_, _, _) => incr(acks),
+    mux,
+  );
+  let table = subscribe(owner, "seat:table");
+  let query = subscribe(owner, "history");
+  let _ = subscribe(independent, "history");
+  owner.owner.connectionState.last_pong = 0.;
+  Socket.receiveFrame(owner.owner, "malformed");
+  Socket.receiveFrame(owner.owner, {|{"type":"batch","messages":[
+    {"type":"snapshot","channel":"table","payload":{}},
+    {"type":"patch","channel":"history","payload":{}},
+    {"type":"ack","channel":"table","actionId":"1","status":"ok"}
+  ]}|});
+  let silent = owner.owner.connectionState.last_pong == 0.;
+  Socket.receiveFrame(owner.owner, {|{ "type" : "pong" }|});
+  let heartbeat = silent && owner.owner.connectionState.last_pong > 0.
+    && !Socket.heartbeatExpired(15000., 0.) && Socket.heartbeatExpired(20000., 0.);
+  Mux.unsubscribe(owner, table);
+  Mux.unsubscribe(owner, table);
+  let peerSurvived = !owner.owner.isClosing && Hashtbl.length(owner.handles) == 1;
+  Socket.receiveFrame(owner.owner, {|{"type":"snapshot","channel":"table","payload":{}}|});
+  Socket.receiveFrame(owner.owner, {|{"type":"patch","channel":"history","payload":{}}|});
+  Socket.disconnected(owner.owner, 4001);
+  Socket.disconnected(owner.owner, 1006);
+  let isolated = !independent.owner.isClosing && owner.owner.closeCode == 4001
+    && owner.owner.reconnectTimeoutId == None && owner.owner.probe.canceled;
+  Mux.unsubscribe(owner, query);
+  Mux.dispose(owner);
+  Mux.dispose(independent);
+  BrowserTestUtils.assertTrue(
+    ~label="Scoped subscriptions survive peer release and disconnect once",
+    snapshots^ == 1 && updates^ == 2 && acks^ == 0 && closes^ == 1
+    && heartbeat && peerSurvived && isolated && independent.owner.probe.canceled,
+    ~details="Heartbeat, channel fanout, isolation, or manual close policy regressed",
+  );
+};
+
 let testRealtimeClientKeepsStatesPerUrl = () => {
   RealtimeClient.Socket.InternalForTests.resetStates();
   RealtimeClient.Socket.InternalForTests.touchState(
@@ -759,6 +1050,479 @@ let testWhenIdleWaitsForPendingActionSettlement = () => {
          ~label="StoreRuntimeLifecycle.whenIdle resolves after pending actions settle",
          resolved.contents,
          ~details="whenIdle did not resolve after the pending action settled",
+       )
+     );
+};
+
+/* Exercise the actual synced runtime without a socket. No IndexedDB exists
+   in the test runner, so writes reject, including the terminal ledger write. */
+module ProbeSchema = {
+  open Melange_json.Primitives;
+
+  type state = string;
+  type action = string;
+  type store = string;
+  type subscription = string;
+  type patch = unit;
+  type stream_event = unit;
+  type streaming_state = unit;
+
+  let storeName = "ack-probe";
+  let stateElementId = "ack-probe";
+  let emptyState = "initial";
+  let reduce = (~state, ~action as _) => state;
+  let makeStore = (~state, ~derive as _=?, ()) => state;
+  let scopeKeyOfState = state => state;
+  let timestampOfState = _ => 0.;
+  let setTimestamp = (~state, ~timestamp as _) => state;
+  let state_of_json = string_of_json;
+  let state_to_json = string_to_json;
+  let action_of_json = string_of_json;
+  let action_to_json = string_to_json;
+  let subscriptionOfState = _ => None;
+  let encodeSubscription = channel => channel;
+  let eventUrl = "/events";
+  let baseUrl = "";
+  let decodePatch = _ => None;
+  let updateOfPatch = (_, state) => state;
+  let streams = None;
+  let emptyStreamingState = ();
+  let onActionError = _ => ();
+  let onActionAck = None;
+  let onCustom = None;
+  let onMedia = None;
+  let onError = None;
+  let onOpen = None;
+  let onMultiplexedHandle = None;
+  let validate = None;
+  let queries = None;
+  let cache = `IndexedDB;
+};
+
+module AckProbe = StoreOffline.Synced.Make(ProbeSchema);
+let onPrivateConfirmation: ref(string => unit) = ref(_ => ());
+module PrivateProbe = StoreOffline.Synced.MakeWithPolicy({
+  include ProbeSchema;
+  let cache = `None;
+  let policy = StoreOffline.Synced.PrivateOnline({
+    onConfirmed: state => onPrivateConfirmation^(state),
+    onDisconnect: _ => (),
+  });
+  let scopeKeyOfState = state => state == "other-seat" ? "other" : "seat";
+  let subscriptionOfState = _ => Some("seat:table");
+  let decodePatch = _ => Some(());
+  let updateOfPatch = (_, state) => state ++ ":patched";
+  let reduce = (~state as _, ~action as _) => failwith("Optimistic private action");
+  let action_to_json = action =>
+    action == "invalid" ? failwith("cannot encode") : ProbeSchema.action_to_json(action);
+});
+
+/* A typed stand-in for just the browser socket. Exercise the actual
+   dispatcher, frame writer, acknowledgement handling and close path. */
+[@mel.obj]
+external testWire: (~readyState: int, ~send: (string => unit), ~close: (unit => unit), unit) => WebSocket.t = "";
+
+[@mel.get] external aborted: Socket.signal => bool = "aborted";
+
+let testReopenedBatch = () => {
+  let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
+  mux.owner.isConnecting = true;
+  let subscribe = onSnapshot => Mux.subscribe(
+    ~channel="table", ~onSnapshot, ~onAck=(_, _, _) => (),
+    ~onPatch=(~payload as _, ~timestamp as _) => (), mux,
+  );
+  let release = ref(() => ());
+  let seen = ref(0);
+  let first = subscribe(_ => {
+    release^();
+    subscribe(_ => incr(seen))->ignore;
+  });
+  release := () => Mux.unsubscribe(mux, first);
+  mux.owner.probe.delay = 8000;
+  let frame = {|{"type":"snapshot","channel":"table","payload":{}}|};
+  Socket.receiveFrame(mux.owner, {|{"type":"batch","messages":[|} ++ frame ++ "," ++ frame ++ "]}");
+  Socket.receiveFrame(mux.owner, frame);
+  let probe = mux.owner.probe;
+  let signal = Socket.signal(probe.controller);
+  let reopening = !aborted(signal) && probe.delay == 8000;
+  Mux.dispose(mux);
+  BrowserTestUtils.assertTrue(
+    ~label="Reopening discards the old batch and disposal aborts the replacement probe",
+    seen^ == 1 && reopening && aborted(signal),
+    ~details="Stale delivery, reset backoff or a leaked readiness request",
+  );
+};
+
+let testAckRouting = () => {
+  let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
+  mux.owner.isConnecting = true;
+  let received = ref([||]);
+  let subscribe = channel => Mux.subscribe(
+    ~channel,
+    ~onPatch=(~payload as _, ~timestamp as _) => (),
+    ~onSnapshot=_ => (),
+    ~onAck=(id, status, _) =>
+      received := (received^)->Js.Array.concat(~other=[|(channel, id, status)|]),
+    mux,
+  );
+  let first = subscribe("store:table");
+  let _ = subscribe("query:table");
+  let _ = subscribe("history");
+  let writes = ref([||]);
+  let send = frame => writes := (writes^)->Js.Array.concat(~other=[|frame|]);
+  mux.owner.websocket = Some(testWire(~readyState=1, ~send, ~close=() => (), ()));
+  let id = "019ebb8d-9185-74d6-a7b7-ed347907b650";
+  let action = ProbeSchema.action_to_json("change");
+  let sent = Mux.sendMutation(~subscription=first, ~actionId=id, ~action, mux);
+  let reply = (key, channel, status) =>
+    {|{"type":"ack","channel":"|} ++ channel ++ {|","actionId":"|} ++ key
+    ++ {|","status":"|} ++ status ++ {|"}|};
+  let receive = Socket.receiveFrame(mux.owner);
+  receive(reply(id, "history", "error"));
+  receive(reply(id, "TABLE", "error"));
+  receive(reply(UUID.make(), "table", "ok"));
+  receive(reply(id, "table", "later"));
+  let ignored = Array.length(received^) == 0;
+  receive({|{"type":"batch","messages":[|} ++ reply(String.uppercase_ascii(id), "table", "ok")
+    ++ "," ++ reply(id, "table", "error") ++ "]}");
+  let next = UUID.make();
+  let _ = Mux.sendMutation(~subscription=first, ~actionId=next, ~action, mux);
+  Mux.unsubscribe(mux, first);
+  receive(reply(next, "table", "ok"));
+  let uuidChannel = "store:" ++ String.uppercase_ascii(id);
+  let uuidOrigin = subscribe(uuidChannel);
+  let key = UUID.make();
+  let _ = Mux.sendMutation(~subscription=uuidOrigin, ~actionId=key, ~action, mux);
+  receive(reply(key, id, "ok"));
+  let channel = StoreJson.field(StoreJson.parse((writes^)[0]), "channel");
+  Mux.dispose(mux);
+  BrowserTestUtils.assertTrue(
+    ~label="Acks match the sending subscription and UUID exactly once",
+    sent && ignored && channel == Some(ProbeSchema.action_to_json("table"))
+    && received^ == [|("store:table", id, "ok"), (uuidChannel, key, "ok")|],
+    ~details="Unknown, duplicate, wrong-channel or released writes reached a sibling",
+  );
+};
+
+let testActionIds = () => {
+  let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
+  let action = ProbeSchema.action_to_json("change");
+  let id = UUID.make();
+  let bad = id ++ ":1";
+  let rejects = f =>
+    try {
+      f()->ignore;
+      false;
+    } {
+    | Invalid_argument(_) => true
+    };
+  let rejected =
+    rejects(() => Mux.sendAction(~actionId=bad, ~action, mux))
+    && rejects(() =>
+         RealtimeClient.commandFrameString(
+           ~channel="table", ~actionId=bad, ~sequence=1, ~action,
+         )
+       )
+    && Array.length(mux.pending) == 0;
+  let queued = !Mux.sendAction(~actionId=id, ~action, mux)
+    && Array.length(mux.pending) == 1 && fst(mux.pending[0]) == id;
+  Mux.dispose(mux);
+  BrowserTestUtils.assertTrue(
+    ~label="Only UUID action IDs reach the transport queue",
+    rejected && queued,
+    ~details="A malformed action ID was accepted or the original UUID was lost",
+  );
+};
+
+let testPrivateOnline = () => {
+  module P = PrivateProbe;
+  let confirmed = ref("initial");
+  P.sourceRef := Some({
+    get: () => confirmed^,
+    set: next => confirmed := next,
+    update: f => confirmed := f(confirmed^),
+    revision: () => 0,
+  });
+  let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
+  Mux.setManual(mux);
+  mux.owner.isConnecting = true;
+  let origin = Mux.subscribeChecked(
+    ~channel="seat:table",
+    ~onClose=P.stopCommands,
+    ~onPatch=P.handlePatch,
+    ~onSnapshot=P.handleSnapshot,
+    ~onSnapshotConfirmed=P.notifyConfirmed,
+    ~onAck=(id, status, error) => P.handleAck(~shouldApplySideEffects=() => true, id, status, error),
+    mux,
+  );
+  P.Controller.setConnectionHandle(Some((mux, origin)));
+  let writes = ref(0);
+  let keys = ref([||]);
+  let send = frame => {
+    let json = StoreJson.tryParse(frame)->Option.get;
+    let field = fieldName =>
+      StoreJson.requiredField(~json, ~fieldName, ~decode=Melange_json.Primitives.string_of_json);
+    if (field("type") == "command" && field("channel") == "table") {
+      incr(writes);
+      let sequence = StoreJson.requiredField(
+        ~json, ~fieldName="sequence", ~decode=Melange_json.Primitives.int_of_json,
+      );
+      let key = field("actionId");
+      if (sequence == writes^ && UUID.isValidKey(key)) {
+        keys := (keys^)->Js.Array.concat(~other=[|key|]);
+      };
+    };
+  };
+  mux.owner.websocket = Some(testWire(~readyState=1, ~send, ~close=() => (), ()));
+  let rejected = promise => promise |> then_(_ => resolve(false)) |> catch(_ => resolve(true));
+  let dispatch = () => P.dispatchForMutation("bet");
+  let snapshot = (revision, value) =>
+    Socket.receiveFrame(mux.owner, {|{"type":"snapshot","channel":"table","revision":|}
+      ++ string_of_int(revision) ++ {|,"payload":"|} ++ value ++ {|"}|});
+  let patch = n =>
+    Socket.receiveFrame(mux.owner, RealtimeEventTest.frame(
+      ~channel="table", ~revision=n, "patch", Some(UUID.make()),
+    ));
+  let premature = rejected(dispatch());
+  let noEarlyWrite = writes^ == 0;
+  snapshot(1, "90");
+  patch(3.);
+  snapshot(3, "other-seat");
+  patch(4.);
+  let blocked = rejected(dispatch());
+  let protected = confirmed^ == "90" && writes^ == 0 && Mux.needsSnapshot(origin)
+    && !mux.owner.isClosing;
+  let immediate = ref(None);
+  onPrivateConfirmation := state =>
+    if (state == "100" && confirmed^ == state) {immediate := Some(dispatch())};
+  snapshot(4, "100");
+  onPrivateConfirmation := _ => ();
+  let firstRejected = rejected(Option.get(immediate^));
+  let id = P.lifecycle.pendingActionIdsRef.contents[0];
+  let codecError = P.dispatchForMutation("invalid")
+    |> then_(_ => resolve("accepted"))
+    |> catch(error => resolve(switch (Js.Exn.anyToExnInternal(error)) {
+         | Failure(message) => message
+         | _ => "unexpected exception"
+       }));
+  Socket.receiveFrame(mux.owner, {|{"type":"ack","channel":"other","status":"ok","actionId":"|} ++ id ++ {|"}|});
+  let stillPending = P.status().pendingActions == 1 && confirmed^ == "100" && writes^ == 1;
+  Socket.receiveFrame(mux.owner, {|{"type":"ack","channel":"table","status":"ok","actionId":"|} ++ id ++ {|"}|});
+  let lost = rejected(dispatch());
+  /* The wire probe only records keys for consecutive sequence numbers. */
+  let continued = stillPending && writes^ == 2 && Array.length(keys^) == 2;
+  /* Commit arrived but its acknowledgement did not. */
+  snapshot(5, "80");
+  Mux.disconnect(mux);
+  let offline = rejected(dispatch());
+  let queued = Mux.sendAction(~actionId=UUID.make(), ~action=ProbeSchema.action_to_json("bet"), mux);
+  mux.owner.onConnected();
+  let safe = !queued && Array.length(mux.pending) == 0 && writes^ == 2
+    && Hashtbl.length(mux.owner.pendingAcks) == 0
+    && Array.length(keys^) == 2 && (keys^)[0] == id && (keys^)[1] != id
+    && confirmed^ == "80" && P.serializeSnapshot("80") == "null"
+    && Hashtbl.length(P.pendingActions) == 0 && Hashtbl.length(P.commands) == 0
+    && P.Controller.getBroadcastChannel() == None && P.status().pendingPersistence == 0
+    && P.status().pendingActions == 0 && Hashtbl.length(P.mutationWaiters) == 0;
+  P.dispose();
+  codecError
+  |> then_(message => firstRejected |> then_(failed =>
+       BrowserTestUtils.assertTrue(
+         ~label="Private codec errors preserve pending commands and the next command sequence",
+         message == Printexc.to_string(Failure("cannot encode")) && !failed && continued,
+         ~details=message ++ ", command writes=" ++ string_of_int(writes^),
+       )
+     ))
+  |> then_(_ => Js.Promise.all([|premature, blocked, lost, offline|]))
+  |> then_(results =>
+       BrowserTestUtils.assertTrue(
+         ~label="Recovery permits synchronous onConfirmed commands without replaying lost acks",
+         noEarlyWrite && protected && stillPending && safe && results == [|true, true, true, true|],
+         ~details="Premature write, optimistic replay, cross-channel ack or an unsettled mutation",
+       )
+     );
+};
+
+let testSettlementDisposal = () => {
+  module P = PrivateProbe;
+  let id = UUID.make();
+  let generation = P.scopeGenerationRef^;
+  let events = ref(0);
+  let listener = P.Events.listen(_ => incr(events));
+  Hashtbl.replace(P.commands, id, "bet");
+  StoreRuntimeLifecycle.markActionPending(P.lifecycle, id);
+  let current = () => P.isCurrentScopeGeneration(generation);
+  let status = StoreRuntimeLifecycle.subscribeStatus(P.lifecycle, _ =>
+    if (current()) {P.dispose()}
+  );
+  P.handleAck(~shouldApplySideEffects=current, id, "ok", None);
+  StoreRuntimeLifecycle.unsubscribeStatus(P.lifecycle, status);
+  P.Events.unlisten(listener);
+  BrowserTestUtils.assertTrue(
+    ~label="Disposal from a settlement listener suppresses stale command events",
+    !current() && events^ == 0 && Hashtbl.length(P.commands) == 0,
+    ~details="A command effect escaped its session",
+  );
+};
+
+let testOfflineActionCodec = () => {
+  let failures = ref([||]);
+  module P = StoreOffline.Synced.Make({
+    include ProbeSchema;
+    let cache = `None;
+    let reduce = (~state as _, ~action) => action;
+    let action_to_json = action =>
+      action == "invalid" ? failwith("cannot encode") : ProbeSchema.action_to_json(action);
+    let onActionError = message => failures := (failures^)->Js.Array.concat(~other=[|message|]);
+  });
+  let state = ref("initial");
+  P.sourceRef := Some({
+    get: () => state^, set: next => state := next, update: _ => (), revision: () => 0,
+  });
+  let rejected = ref(false);
+  let _ = P.dispatchForMutation("invalid") |> catch(error => {
+    rejected := switch (Js.Exn.anyToExnInternal(error)) {
+    | Failure(message) => message == Printexc.to_string(Failure("cannot encode"))
+    | _ => false
+    };
+    resolve();
+  });
+  /* Check on the next microtask rather than waiting on a potentially stuck mutation. */
+  resolve() |> then_(() => {
+    let pending = P.status().pendingActions;
+    let unchanged = state^ == "initial" && pending == 0 && Hashtbl.length(P.pendingActions) == 0
+      && Hashtbl.length(P.mutationWaiters) == 0;
+    /* A plain dispatch has no promise, so the error callback is its only signal. */
+    P.dispatch("invalid");
+    let codecError = Printexc.to_string(Failure("cannot encode"));
+    let notified = failures^ == [|codecError, codecError|] && state^ == "initial"
+      && P.status().pendingActions == 0;
+    let details = "state=" ++ state^ ++ ", pending=" ++ string_of_int(pending)
+      ++ ", error callbacks=" ++ string_of_int(Array.length(failures^));
+    P.dispatch("valid");
+    let queued = state^ == "valid" && P.status().pendingActions == 1;
+    P.dispose();
+    BrowserTestUtils.assertTrue(
+      ~label="Offline dispatch rejects codec errors before optimistic updates and queues valid actions",
+      rejected^ && unchanged && notified && queued,
+      ~details,
+    );
+  });
+};
+
+let testLateLedgerWrite = () => {
+  module P = StoreOffline.Synced.Make({
+    include ProbeSchema;
+    let cache = `None;
+  });
+  let mount = () => P.sourceRef := Some({
+    get: () => "initial", set: _ => (), update: _ => (), revision: () => 0,
+  });
+  mount();
+  let pending = P.dispatchForMutation("change");
+  P.dispose();
+  mount();
+  pending |> then_(() => resolve(false)) |> catch(_ => resolve(true))
+  |> then_(rejected => {
+       let empty = Hashtbl.length(P.pendingActions) == 0;
+       P.dispose();
+       BrowserTestUtils.assertTrue(
+         ~label="A late ledger write cannot recreate a pending action after remount",
+         rejected && empty,
+         ~details="The previous mount restored a detached mutation",
+       );
+     });
+};
+
+let testAckSettlement = () => {
+  let state = ref("initial");
+  AckProbe.sourceRef := Some({
+    get: () => state.contents,
+    set: next => state := next,
+    update: f => state := f(state.contents),
+    revision: () => 0,
+  });
+  let dispatch = () => AckProbe.dispatchForMutation("change");
+  let ack = status => {
+    let id = AckProbe.lifecycle.pendingActionIdsRef.contents[0];
+    AckProbe.handleAck(~shouldApplySideEffects=() => false, id, status, Some("denied"));
+  };
+  let first = dispatch();
+  ack("ok");
+  first
+  |> then_(() => {
+       let second = dispatch();
+       ack("error");
+       second |> then_(() => resolve(false)) |> catch(_ => resolve(true));
+     })
+  |> then_(rejected => {
+       let third = dispatch();
+       AckProbe.detachOtherScopes("another");
+       third |> then_(() => resolve(false)) |> catch(_ => resolve(rejected));
+     })
+  |> then_(settled =>
+       BrowserTestUtils.assertTrue(
+         ~label="Synced mutations settle independently of storage and scope callbacks",
+         settled && Hashtbl.length(AckProbe.mutationWaiters) == 0
+         && StoreRuntimeLifecycle.status(AckProbe.lifecycle).pendingActions == 0,
+         ~details="failed to settle or clean up mutation promises",
+       )
+     );
+};
+
+let testBootFailure = () => {
+  let lifecycle = StoreRuntimeLifecycle.make(~storeName="boot-errors", ());
+  let observesFailure = promise =>
+    promise
+    |> then_(_ => resolve(false))
+    |> catch(error =>
+         resolve(
+           switch (Js.Exn.anyToExnInternal(error)) {
+           | Failure(message) => message == "boot failed"
+           | _ => false
+           },
+         )
+       );
+  let early = observesFailure(StoreRuntimeLifecycle.whenReady(lifecycle));
+  StoreRuntimeLifecycle.trackBoot(lifecycle, reject(Failure("boot failed")))
+  |> observesFailure
+  |> then_(boot => early |> then_(before => resolve(boot && before)))
+  |> then_(both =>
+       observesFailure(StoreRuntimeLifecycle.whenIdle(lifecycle))
+       |> then_(after =>
+            BrowserTestUtils.assertTrue(
+              ~label="Boot failure reaches early and late waiters",
+              both && after && !StoreRuntimeLifecycle.status(lifecycle).ready
+              && Array.length(lifecycle.statusListenersRef.contents) == 0,
+              ~details="boot failure was lost or left a subscription",
+            )
+          )
+     );
+};
+
+let testPersistenceFailure = () => {
+  let lifecycle = StoreRuntimeLifecycle.make(~storeName="persistence-errors", ());
+  let failed = StoreRuntimeLifecycle.trackPersistenceOp(lifecycle, () =>
+    raise(Failure("quota exceeded"))
+  );
+  failed
+  |> then_(_ => resolve(false))
+  |> catch(error =>
+       resolve(
+         switch (Js.Exn.anyToExnInternal(error)) {
+         | Failure(message) => message == "quota exceeded"
+         | _ => false
+         },
+       )
+     )
+  |> then_(preserved =>
+       StoreRuntimeLifecycle.trackPersistenceOp(lifecycle, () => resolve(preserved))
+     )
+  |> then_(preserved =>
+       BrowserTestUtils.assertTrue(
+         ~label="Persistence errors preserve their cause and release the queue",
+         preserved && StoreRuntimeLifecycle.status(lifecycle).pendingPersistence == 0,
+         ~details="lost the original failure or stalled the queue",
        )
      );
 };
@@ -896,9 +1660,23 @@ let run = () => {
   |> then_(_ => testQueryCacheErrorsUncachedQueryWithoutTransport())
   |> then_(_ => testQueryCacheKeepsHydratedQueryWithoutTransport())
   |> then_(_ => testRealtimeClientKeepsStatesPerUrl())
+  |> then_(_ => testSharedOwner())
   |> then_(_ => testHydratedProvidersPreserveOuterToInnerOrder())
   |> then_(_ => testWhenIdleWaitsForPendingActionSettlement())
   |> then_(_ => testPersistenceOpsRunInOrder())
+  |> then_(_ => testPersistenceFailure())
+  |> then_(_ => testOfflineActionCodec())
+  |> then_(_ => testLateLedgerWrite())
+  |> then_(_ => testAckSettlement())
+  |> then_(_ => testActionIds())
+  |> then_(_ => testReopenedBatch())
+  |> then_(_ => testAckRouting())
+  |> then_(_ => RealtimeEventTest.delivery())
+  |> then_(_ => RealtimeEventTest.revisions(testWire))
+  |> then_(_ => RealtimeEventTest.eviction())
+  |> then_(_ => testPrivateOnline())
+  |> then_(_ => testSettlementDisposal())
+  |> then_(_ => testBootFailure())
   |> then_(_ => testPrunableAckedActionIdsHandleMalformedUuid())
   |> then_(_ => testPrunableAckedActionIdsHandleCurrentUuidTimestamp())
   |> then_(_ => StoreTestServer.start())
@@ -927,6 +1705,8 @@ let run = () => {
             |> then_(_ => testCrossTabBroadcast(~browser))
             |> then_(_ => testOptionalQueryHooksPreserveHookOrder(~browser))
             |> then_(_ => testUseMutationResultBrowserState(~browser))
+            |> then_(_ => PolicyTest.run(browser))
+            |> then_(_ => PolicyTest.owner(browser))
             |> then_(_ => browser->Playwright.close)
           )
      })

@@ -114,57 +114,6 @@ type rawGame = {
 
 type snapshot = {table: rawGame, room: room};
 
-type t = {
-  sendJson: string => unit,
-  close: unit => unit,
-};
-
-let jsonObject = fields => {
-  let dict = Js.Dict.empty();
-  fields->Js.Array.forEach(~f=((key, value)) => Js.Dict.set(dict, key, value));
-  Js.Json.object_(dict);
-};
-
-let intent = (kind, fields) =>
-  jsonObject(
-    Js.Array.concat(
-      ~other=fields,
-      [|("version", Js.Json.number(1.0)), ("type", Js.Json.string(kind))|],
-    ),
-  )->Js.Json.stringify;
-
-[@melange_only]
-module Browser = {
-  type socket;
-  type event;
-  [@mel.new] external connect: string => socket = "WebSocket";
-  [@mel.get] external readyState: socket => int = "readyState";
-  [@mel.scope "WebSocket"] external openState: int = "OPEN";
-  [@mel.send] external send: (socket, string) => unit = "send";
-  [@mel.send] external close: socket => unit = "close";
-  [@mel.scope "sessionStorage"] external getItem: string => Js.Null.t(string) = "getItem";
-  [@mel.scope "sessionStorage"] external setItem: (string, string) => unit = "setItem";
-  [@mel.scope "sessionStorage"] external removeItem: string => unit = "removeItem";
-  external setTimeout: (unit => unit, int) => int = "setTimeout";
-  external clearTimeout: int => unit = "clearTimeout";
-  [@mel.set] external onMessage: (socket, event => unit) => unit = "onmessage";
-  [@mel.set] external onError: (socket, unit => unit) => unit = "onerror";
-  [@mel.set] external onClose: (socket, event => unit) => unit = "onclose";
-  [@mel.get] external code: event => int = "code";
-  [@mel.get] external data: event => Js.Json.t = "data";
-  [@mel.scope "location"] external protocol: string = "protocol";
-  [@mel.scope "location"] external host: string = "host";
-  [@mel.scope "location"] external origin: string = "origin";
-  [@mel.scope "location"] external pathname: string = "pathname";
-  [@mel.scope "location"] external search: string = "search";
-  [@mel.scope "location"] external hash: string = "hash";
-  [@mel.scope "history"] external state: Js.Json.t = "state";
-  [@mel.scope "history"] external replaceState: (Js.Json.t, string, string) => unit = "replaceState";
-  [@mel.scope "history"] external replaceEntry: (Js.Json.t, string) => unit = "replaceState";
-  [@mel.scope "window"] external listen: (string, unit => unit) => unit = "addEventListener";
-  [@mel.scope "window"] external unlisten: (string, unit => unit) => unit = "removeEventListener";
-};
-
 [@melange_only]
 module Decode = {
   [@mel.scope ("Object", "prototype", "hasOwnProperty")]
@@ -173,10 +122,6 @@ module Decode = {
   /* int_of_float truncates to 32 bits, which could turn a bad seat or seed into zero. */
   external checkedInt: float => int = "%identity";
   let fail = Js.Exn.raiseError;
-  let invitePattern = Js.Re.fromString("^[a-zA-Z0-9_-]{24}$");
-  let validInvite = code => invitePattern->Js.Re.test(~str=code);
-  let tokenPattern = Js.Re.fromString("^[a-zA-Z0-9_-]{43}$");
-  let validToken = token => String.length(token) == 43 && tokenPattern->Js.Re.test(~str=token);
 
   let object_ = (label, value) =>
     switch (Js.Json.decodeObject(value)) {
@@ -361,7 +306,7 @@ module Decode = {
       let data = object_("room", Js.Dict.unsafeGet(message, "room"));
       let code = field(data, "code", text(24));
       let players = field(data, "players", integer(1));
-      if (!validInvite(code) || players > 6) {
+      if (!PokerSession.Session.validInvite(code) || players > 6) {
         fail("Invalid private table");
       };
       let (missedBlinds, blindChoice) = if (hasOwn(message, "blind")) {
@@ -377,7 +322,7 @@ module Decode = {
       {
         missedBlinds,
         blindChoice,
-        invite: Browser.origin ++ Browser.pathname ++ "#table=" ++ code,
+        invite: PokerSession.Session.inviteUrl(code),
         host: field(data, "host", boolean),
         players,
         canDeal: field(data, "canDeal", boolean),
@@ -471,18 +416,17 @@ module Decode = {
   };
 
   type message =
-    | Session(option(string))
     | Archive(array(PokerArchive.summary))
     | Replay(int, int, unit => array((snapshot, option(decisionEvent))))
     | State(snapshot, option(clock))
     | Clock(option(clock))
     | Status(status)
-    | Thinking(int)
+    | Thinking(int, int, string)
     | JevDecision(decisionEvent)
     | ServerError(string);
 
   let message = payload => {
-    let ((_, dict) as envelope) = object_("stream message", Js.Json.parseExn(payload));
+    let ((_, dict) as envelope) = object_("stream message", payload);
     if (field(envelope, "version", integer(1)) != 1) {
       fail("Unsupported poker stream protocol version");
     };
@@ -494,15 +438,6 @@ module Decode = {
       State({table, room: room(dict, table)}, clock(dict));
     | "clock" => Clock(clock(dict))
     | "status" => Status(status(data))
-    | "session" =>
-      let token = required(data, "token");
-      if (Js.Json.test(token, Js.Json.Null)) {
-        Session(None);
-      } else {
-        let token = text(43, "session.token", token);
-        if (!validToken(token)) {fail("Invalid session token")};
-        Session(Some(token));
-      };
     | "archive" => Archive(field(data, "hands", array(summary)))
     | "replay" =>
       let id = field(data, "requestId", integer(1));
@@ -510,294 +445,13 @@ module Decode = {
       /* Do not process frames from canceled or superseded reads. */
       Replay(id, number, () => field(data, "events", array(replayEvent(number))));
     | "thinking" =>
-      ignore(field(data, "street", street));
       ignore(field(data, "model", model));
-      ignore(field(data, "handNumber", integer(1)));
-      Thinking(field(data, "seat", seat));
+      Thinking(field(data, "seat", seat), field(data, "handNumber", integer(1)), field(data, "street", street));
     | "jevDecision" => JevDecision(jevDecision(data))
     | "error" => ServerError(field(data, "message", text(512)))
     | _ => fail("Unknown poker stream message type: " ++ kind)
     };
   };
-};
-
-[@melange_only]
-module Session = {
-  let key = "poker.session.v1";
-  /* Some privacy modes throw or silently drop sessionStorage writes.
-     Fall back to this tab's navigation entry, never a URL, localStorage,
-     an invite code or a copy of the game. Preserve the router's fields. */
-  let readTab = () =>
-    try (Browser.getItem(key)->Js.Null.toOption) { | _ => None };
-  let readEntry = () =>
-    try {
-      switch (Js.Json.decodeObject(Browser.state)) {
-      | Some(dict) =>
-        switch (Js.Dict.get(dict, key)) {
-        | Some(value) => Js.Json.decodeString(value)
-        | None => None
-        }
-      | None => None
-      }
-    } { | _ => None };
-  let load = () =>
-    switch (readEntry(), readTab()) {
-    | (Some(token), _) when Decode.validToken(token) => Some(token)
-    | (_, Some(token)) when Decode.validToken(token) => Some(token)
-    | _ => None
-    };
-  let save = token => {
-    try {
-      switch (token) {
-      | Some(value) => Browser.setItem(key, value)
-      | None => Browser.removeItem(key)
-      };
-    } { | _ => () };
-    let stored = readTab() == token;
-    if (!stored || readEntry() != None) {
-      try {
-        let dict = switch (Js.Json.decodeObject(Browser.state)) {
-        | Some(previous) => Js.Dict.fromArray(Js.Dict.entries(previous))
-        | None => Js.Dict.empty()
-        };
-        let backup = switch (token) {
-        | Some(value) when !stored => Js.Json.string(value)
-        | _ => Js.Json.null
-        };
-        Js.Dict.set(dict, key, backup);
-        Browser.replaceEntry(Js.Json.object_(dict), "");
-      } { | _ => () };
-    };
-  };
-};
-
-[@melange_only]
-module Remote = {
-  type pending = {
-    id: int,
-    summary: PokerArchive.summary,
-    reply: result(PokerArchive.hand, unit) => unit,
-    timer: int,
-  };
-
-  /* One review at a time. Request IDs keep increasing across table resets;
-     the generation also invalidates reads held by a previous render. */
-  let create = (ready, send, publish, reconstruct) => {
-    let generation = ref(0);
-    let serial = ref(0);
-    let pending = ref(None: option(pending));
-    let cancel = id => switch (pending^) {
-    | Some(request) when request.id == id =>
-      Browser.clearTimeout(request.timer);
-      pending := None;
-    | _ => ()
-    };
-    let failPending = () => switch (pending^) {
-    | Some(request) => cancel(request.id); request.reply(Error())
-    | None => ()
-    };
-    let archive = summaries => {
-      let scope = generation^;
-      let read: PokerArchive.read = (number, reply) => {
-        switch (Array.find_opt((hand: PokerArchive.summary) => hand.number == number, summaries)) {
-        | Some(summary) when scope == generation^ && ready() =>
-          failPending();
-          serial := serial^ + 1;
-          let id = serial^;
-          let timer = Browser.setTimeout(() => {
-            cancel(id);
-            reply(Error());
-          }, 15000);
-          pending := Some({id, summary, timer, reply});
-          try {
-            send(intent("replay", [|
-              ("number", Js.Json.number(float_of_int(number))),
-              ("requestId", Js.Json.number(float_of_int(id))),
-            |]));
-          } {
-          | _ => failPending()
-          };
-          () => cancel(id);
-        | _ => reply(Error()); () => ()
-        };
-      };
-      publish(({summaries, read}: PokerArchive.source));
-    };
-    let reset = () => {
-      generation := generation^ + 1;
-      failPending();
-      archive([||]);
-    };
-    let receive = (id, number, events) => switch (pending^) {
-    | Some(request) when request.id == id =>
-      cancel(id);
-      let result = try {
-        /* Keep the authorized summary (including its diagnostic UUID) while
-           using only the table-scoped hand number as the replay selector. */
-        if (request.summary.number != number) {
-          Error();
-        } else {
-          switch (reconstruct(events())) {
-          | Ok((hand: PokerArchive.hand)) when hand.summary.number == number =>
-            Ok({...hand, summary: request.summary})
-          | _ => Error()
-          };
-        };
-      } {
-      | _ => Error()
-      };
-      request.reply(result);
-    | _ => ()
-    };
-    (archive, receive, reset, failPending);
-  };
-};
-
-[@melange_only]
-let rawConnect = (path, onOpen, onState, onClock, onStatus, onThinking, onDecision, onServerError, onDisconnected, onArchive, reconstruct): t => {
-  let closed = ref(false);
-  let disconnectReported = ref(false);
-  let disconnected = message =>
-    if (!disconnectReported^) {
-      disconnectReported := true;
-      onDisconnected(message);
-    };
-  let socket =
-    try {
-      let protocol = Browser.protocol == "https:" ? "wss://" : "ws://";
-      Some(Browser.connect(protocol ++ Browser.host ++ path));
-    } {
-    | _ => None
-    };
-  switch (socket) {
-  | None =>
-    disconnected("Unable to connect to the table stream. Reload to retry.");
-    {sendJson: _ => (), close: () => closed := true};
-  | Some(socket) =>
-    let ready = () => !closed^ && !disconnectReported^ && Browser.readyState(socket) == Browser.openState;
-    let send = text => if (ready()) {Browser.send(socket, text)};
-    let (archive, receive, reset, failPending) = Remote.create(ready, send, onArchive, reconstruct);
-    let first = ref(true);
-    let persistent = ref(false);
-    let attached = ref(false);
-    let enabled = ref(false);
-    let sendJson = text => if (enabled^) {send(text)};
-    let invited = () => Js.String.startsWith(~prefix="#table=", Browser.hash);
-    let joinInvite = () => {
-      /* Keep the capability out of request URLs, access logs and referrers. */
-      if (ready() && invited()) {
-        let code = Js.String.slice(~start=7, Browser.hash);
-        if (!attached^) {Session.save(None)};
-        Browser.replaceState(Browser.state, "", Browser.pathname ++ Browser.search);
-        if (Decode.validInvite(code)) {
-          send(intent("join", [|("code", Js.Json.string(code))|]));
-        } else {
-          onServerError("Invalid table link. Ask the host for a new invite.");
-        };
-      };
-    };
-    let enable = () => if (!enabled^) {
-      enabled := true;
-      onOpen();
-      /* A same-page invite must not race an outstanding restore either. */
-      Browser.listen("hashchange", joinInvite);
-      joinInvite();
-    };
-    /* A navigation is a transport disconnect, not an explicit leave.
-       Release the writer promptly so the next document can attach. */
-    let hide = () => if (ready()) {Browser.close(socket)};
-    Browser.listen("pagehide", hide);
-    let cleanup = () => {
-      Browser.unlisten("pagehide", hide);
-      Browser.unlisten("hashchange", joinInvite);
-      closed := true;
-      failPending();
-    };
-    let negotiate = (status: status) => {
-      if (first^) {
-        first := false;
-        persistent := status.persistent;
-        if (persistent^) {reset()};
-        /* The opening lobby snapshot may arrive while restoring. Only a
-           session reply may replace or clear the stored credential. */
-        switch (persistent^ && !invited() ? Session.load() : None) {
-        | Some(token) => send(intent("restore", [|("token", Js.Json.string(token))|]))
-        | None => enable()
-        };
-      };
-      onStatus({...status, persistent: persistent^});
-    };
-    Browser.onMessage(socket, event => {
-      if (!closed^ && !disconnectReported^) {
-        switch (Browser.data(event)->Js.Json.decodeString) {
-        | None => ()
-        | Some(payload) =>
-          try {
-            switch (Decode.message(payload)) {
-            | State(snapshot, clock) =>
-              /* Ignore the fresh socket's placeholder lobby while restore
-                 is in flight. Only the authenticated snapshot is playable. */
-              if (enabled^ || attached^) {
-                onState(snapshot);
-                onClock(clock);
-                if (attached^) {enable()};
-              };
-            | Clock(clock) => onClock(clock)
-            | Status(status) => negotiate(status)
-            | Session(token) =>
-              if (persistent^) {
-                Session.save(token);
-                attached := token != None;
-                reset();
-                if (!attached^) {enable()};
-              };
-            | Archive(hands) => if (attached^) {archive(hands)}
-            | Replay(id, number, events) => receive(id, number, events)
-            | Thinking(seat) => onThinking(seat)
-            | JevDecision(decision) => onDecision(decision)
-            | ServerError(message) =>
-              if (persistent^ && !enabled^) {
-                /* A rejected attach is not a revocation. Keep the only
-                   credential in this tab and allow a later reload. */
-                cleanup();
-                disconnected(message ++ " Reload to retry.");
-                Browser.close(socket);
-              } else {
-                onServerError(message);
-              }
-            };
-          } {
-          | _ =>
-            /* JSON parser exceptions can contain part of the credential. */
-            onServerError("Table stream parse error: invalid message");
-          }
-        };
-      };
-    });
-    Browser.onError(socket, () => {
-      cleanup();
-      disconnected("Table stream error. Reload to reconnect.");
-    });
-    Browser.onClose(socket, event => {
-      cleanup();
-      disconnected(Browser.code(event) == 4001
-        ? "Disconnected after 10 minutes of inactivity. Reload to play again."
-        : "Disconnected from the table. Reload to reconnect.");
-    });
-    let close = () => {
-      cleanup();
-      disconnectReported := true;
-      try (Browser.close(socket)) {
-      | _ => ()
-      };
-    };
-    {sendJson, close};
-  };
-};
-
-[@native_only]
-let rawConnect = (_path, _onOpen, _onState, _onClock, _onStatus, _onThinking, _onDecision, _onServerError, _onDisconnected, _onArchive, _reconstruct) => {
-  {sendJson: _ => (), close: () => ()};
 };
 
 let suitOfString =
@@ -898,51 +552,6 @@ let reconstruct = (events: array((snapshot, option(decisionEvent)))) => {
     | _ => Error()
     };
   };
-};
-
-let connect = (~onOpen, ~onState, ~onClock, ~onStatus, ~onThinking, ~onDecision, ~onServerError, ~onDisconnected, ~onArchive) =>
-  rawConnect(
-    UniversalRouter.publicPath("/api/poker/stream"),
-    onOpen,
-    (raw: snapshot) => onState(gameOfRaw(raw.table), raw.room),
-    onClock,
-    onStatus,
-    onThinking,
-    raw => onDecision(decisionOfRaw(raw)),
-    onServerError,
-    onDisconnected,
-    onArchive,
-    reconstruct,
-  );
-
-let host = connection => connection.sendJson(intent("host", [||]));
-let leave = connection => connection.sendJson(intent("leave", [||]));
-let deal = connection => connection.sendJson(intent("deal", [||]));
-let resume = connection => connection.sendJson(intent("resume", [||]));
-let returnToPlay = (connection, ~post) =>
-  connection.sendJson(intent("return", [|("choice", Js.Json.string(post ? "post" : "wait"))|]));
-let requestTime = (connection, turn) =>
-  connection.sendJson(intent("time", [|("turn", Js.Json.number(float_of_int(turn)))|]));
-let restart = connection => connection.sendJson(intent("restart", [||]));
-let selectMode = (connection, mode) =>
-  connection.sendJson(intent("mode", [|("mode", Js.Json.string(mode))|]));
-
-let act = (connection, action) => {
-  let (kind, amount) =
-    switch (action) {
-    | Fold => ("fold", None)
-    | Check => ("check", None)
-    | Call => ("call", None)
-    | Bet(amount) => ("bet", Some(amount))
-    | RaiseTo(amount) => ("raise", Some(amount))
-    | AllIn => ("all_in", None)
-    };
-  let fields =
-    switch (amount) {
-    | Some(value) => [|("kind", Js.Json.string(kind)), ("amount", Js.Json.number(float_of_int(value)))|]
-    | None => [|("kind", Js.Json.string(kind))|]
-    };
-  connection.sendJson(intent("action", [|("action", jsonObject(fields))|]));
 };
 
 let streetName = street =>

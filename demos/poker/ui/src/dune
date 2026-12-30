@@ -1,3 +1,6 @@
+(copy_files (files ../../routes/RouteHandles.{re,rei}))
+(copy_files (files ../../routes/RouteTree.re))
+
 (melange.emit
  (package resync)
  (module_systems
@@ -14,6 +17,7 @@
    reason-react-ppx))
  (libraries
   poker_js
+  universal_reason_react_store_js
   universal_reason_react_router_js
   melange.belt
   melange.dom

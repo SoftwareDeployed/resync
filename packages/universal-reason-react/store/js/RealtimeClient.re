@@ -1,16 +1,41 @@
+let setActionId = (dict, actionId) => {
+  if (!UUID.isValidKey(actionId)) {
+    invalid_arg("actionId must be a valid UUID");
+  };
+  StoreJson.Object.setString(dict, "actionId", actionId);
+};
+
 [@melange_only]
-let mutationFrameString = (actionId: string, action: StoreJson.json) =>
+let mutationFrameString = (~channel=?, actionId: string, action: StoreJson.json) =>
   StoreJson.stringify(
     json => json,
     StoreJson.Object.make(dict => {
       StoreJson.Object.setString(dict, "type", "mutation");
-      StoreJson.Object.setString(dict, "actionId", actionId);
+      Option.iter(StoreJson.Object.setString(dict, "channel"), channel);
+      setActionId(dict, actionId);
       StoreJson.Object.setJson(dict, "action", action);
     }),
   );
 
+/* A session command explicitly names its subscription. It is never
+   accepted by the ordinary, durable mutation dispatch path. */
+let positionedCommandFrameString = (~channel, ~actionId, ~sequence, ~action) =>
+  StoreJson.stringify(
+    json => json,
+    StoreJson.Object.make(dict => {
+      StoreJson.Object.setString(dict, "type", "command");
+      StoreJson.Object.setString(dict, "channel", channel);
+      setActionId(dict, actionId);
+      StoreJson.Object.setFloat(dict, "sequence", sequence);
+      StoreJson.Object.setJson(dict, "action", action);
+    }),
+  );
+
+let commandFrameString = (~channel, ~actionId, ~sequence, ~action) =>
+  positionedCommandFrameString(~channel, ~actionId, ~sequence=float_of_int(sequence), ~action);
+
 [@native_only]
-let mutationFrameString = (_actionId, _action) => "";
+let mutationFrameString = (~channel as _=?, _actionId, _action) => "";
 
 [@melange_only]
 let selectFrameString = (subscription: string, updatedAt: float) =>
@@ -68,6 +93,14 @@ let channelIdOfSubscription = (subscription: string): string =>
 
 let connectionStateKey = (~eventUrl: string, ~baseUrl: string): string =>
   string_of_int(String.length(baseUrl)) ++ ":" ++ baseUrl ++ eventUrl;
+
+type recovery = Automatic | Manual;
+
+type sessionBinding = {
+  attach: unit => StoreJson.json,
+  onEnvelope: StoreJson.json => bool,
+  ready: unit => bool,
+};
 
 type select_request = (string, float);
 
@@ -143,8 +176,11 @@ module Socket = {
     false;
   };
 
-  let subscribeSynced =
+  let subscribeChecked =
       (~subscription: string,
+       ~recovery as _: option(recovery)=?,
+       ~onSnapshotConfirmed as _=?,
+       ~session as _: option(sessionBinding)=?,
        ~updatedAt: float,
        ~onOpen=() => (),
        ~onClose=() => (),
@@ -171,6 +207,15 @@ module Socket = {
     let _ = baseUrl;
     makeHandle();
   };
+
+  let subscribeSynced = (
+    ~subscription, ~updatedAt, ~onOpen=?, ~onClose=?, ~onPatch, ~onCustom=?,
+    ~onMedia=?, ~onError=?, ~onSnapshot, ~onAck, ~eventUrl, ~baseUrl, ~owner as _=?, (),
+  ) =>
+    subscribeChecked(
+      ~subscription, ~updatedAt, ~onOpen?, ~onClose?, ~onCustom?, ~onMedia?, ~onError?,
+      ~onPatch, ~onSnapshot, ~onAck, ~eventUrl, ~baseUrl, (),
+    );
 };
 
 [@melange_only]
@@ -181,31 +226,46 @@ module Socket = {
   external clearInterval: int => unit = "clearInterval";
   external setTimeout: (unit => unit, int) => int = "setTimeout";
   external clearTimeout: int => unit = "clearTimeout";
-  [@mel.scope "window"] external window: Webapi.Dom.Window.t = "window";
   type response;
   [@mel.get] external responseOk: response => bool = "ok";
-  external fetch: string => Js.Promise.t(response) = "fetch";
+  type controller;
+  type signal;
+  [@mel.new] external controller: unit => controller = "AbortController";
+  [@mel.get] external signal: controller => signal = "signal";
+  [@mel.send] external abort: controller => unit = "abort";
+  external fetch: (string, {. "signal": signal}) => Js.Promise.t(response) = "fetch";
 
-  type ready_probe = {mutable delay: int, mutable timer: option(int), mutable probing: bool};
-  let readyProbeState: ref(Js.Dict.t(ready_probe)) = ref(Js.Dict.empty());
+  type ready_probe = {
+    controller: controller,
+    mutable delay: int,
+    mutable timer: option(int),
+    mutable canceled: bool,
+  };
+  let newProbe = () => {controller: controller(), delay: 250, timer: None, canceled: false};
 
-  let closeOnPageHide = (socket: websocket) => {
+  [@mel.scope "window"] external listen: (string, unit => unit) => unit = "addEventListener";
+  [@mel.scope "window"] external unlisten: (string, unit => unit) => unit = "removeEventListener";
+
+  [@mel.scope "document"] external hidden: bool = "hidden";
+  [@mel.scope "document"] external listenDocument: (string, unit => unit) => unit = "addEventListener";
+  [@mel.scope "document"] external unlistenDocument: (string, unit => unit) => unit = "removeEventListener";
+
+  let pageListeners = (socket: websocket, wake) => {
+    let visible = () => if (!hidden) {wake()};
     let close = _event =>
       if (socket->WebSocket.readyState == 0 || socket->WebSocket.readyState == 1) {
         socket->WebSocket.close;
       };
-    Webapi.Dom.Window.addEventListenerWithOptions(
-      "pagehide",
-      close,
-      {"capture": false, "once": true, "passive": true},
-      window,
-    );
-    Webapi.Dom.Window.addEventListenerWithOptions(
-      "beforeunload",
-      close,
-      {"capture": false, "once": true, "passive": true},
-      window,
-    );
+    listen("pageshow", wake);
+    listenDocument("visibilitychange", visible);
+    listen("pagehide", close);
+    listen("beforeunload", close);
+    () => {
+      unlisten("pageshow", wake);
+      unlistenDocument("visibilitychange", visible);
+      unlisten("pagehide", close);
+      unlisten("beforeunload", close);
+    };
   };
 
   let readyUrlOfHref = href => {
@@ -219,73 +279,47 @@ module Socket = {
     Webapi.Url.href(url);
   };
 
-  let rec openWhenReady = (href, openSocket) => {
-    let probes = readyProbeState.contents;
-    let probe =
-      switch (Js.Dict.get(probes, href)) {
-      | Some(probe) => probe
-      | None =>
-        let probe = {delay: 250, timer: None, probing: false};
-        Js.Dict.set(probes, href, probe);
-        readyProbeState := probes;
-        probe;
-      };
-    if (!probe.probing) {
-      let retry = () => {
-        switch (probe.timer) {
-        | Some(timer) => clearTimeout(timer)
-        | None => ()
-        };
+  /* Probe ownership follows the connection, not the URL: two independent
+     stores with the same endpoint must both be allowed to open. */
+  let rec openWhenReady = (probe, href, openSocket) => {
+    let retry = () =>
+      if (!probe.canceled) {
         let delay = probe.delay;
-        probe.delay = min(max(probe.delay * 2, 500), 10000);
-        probe.timer =
-          Some(
-            setTimeout(
-              () => {
-                probe.timer = None;
-                openWhenReady(href, openSocket);
-              },
-              delay,
-            ),
-          );
+        probe.delay = min(delay * 2, 10000);
+        probe.timer = Some(setTimeout(() => {
+          probe.timer = None;
+          openWhenReady(probe, href, openSocket);
+        }, delay));
       };
-      probe.probing = true;
-      fetch(readyUrlOfHref(href))
-      |> Js.Promise.then_(response => {
-           probe.probing = false;
-           if (responseOk(response)) {
-             probe.delay = 250;
-             openSocket();
-           } else {
-             retry();
-           };
-           Js.Promise.resolve();
-         })
-      |> Js.Promise.catch(_error => {
-           probe.probing = false;
-           retry();
-           Js.Promise.resolve();
-         })
-      |> ignore;
-    };
+    fetch(readyUrlOfHref(href), {"signal": signal(probe.controller)})
+    |> Js.Promise.then_(response => {
+         if (!probe.canceled) {
+           if (responseOk(response)) {probe.delay = 250; openSocket()} else {retry()};
+         };
+         Js.Promise.resolve();
+       })
+    |> Js.Promise.catch(_ => {retry(); Js.Promise.resolve()})
+    |> ignore;
   };
-
-  let resetReadyBackoff = href =>
-    switch (Js.Dict.get(readyProbeState.contents, href)) {
-    | Some(probe) => probe.delay = 250
-    | None => ()
-    };
 
   let pingIntervalMs = 5000.0;
   let pingTimeoutMs = 15000.0;
 
+  module Events = RealtimeEventWindow;
+
   /* Subscription callbacks for a single channel */
   type subscription_callbacks = {
     id: string,
+    recovery: recovery,
+    mutable closeNotified: bool,
+    mutable selectPending: bool,
+    mutable serverEnded: bool,
+    session: option(sessionBinding),
     onOpen: unit => unit,
     onClose: unit => unit,
-    onPatch: (~payload: StoreJson.json, ~timestamp: float) => unit,
-    onSnapshot: StoreJson.json => unit,
+    onPatch: (~payload: StoreJson.json, ~timestamp: float) => bool,
+    onSnapshot: StoreJson.json => bool,
+    onSnapshotConfirmed: unit => unit,
     onAck: (string, string, option(string)) => unit,
     onCustom: option(StoreJson.json => unit),
     onMedia: option(StoreJson.json => unit),
@@ -294,6 +328,7 @@ module Socket = {
     subscription: string,
     channel: string,
     disposed: ref(bool),
+    events: Events.t,
   };
 
   /* Connection state for ping/pong tracking */
@@ -302,10 +337,29 @@ module Socket = {
     mutable last_pong: float,
   };
 
+  type closeEvent;
+  [@mel.get] external closeCode: closeEvent => int = "code";
+
+  /* One write belongs to one subscription, even when several callbacks
+     share a broadcast channel. Keep no action payloads here. */
+  type pending_ack = {
+    actionId: string,
+    origin: subscription_callbacks,
+    expiry: int,
+  };
+
   /* Multiplexed connection state - shared across all subscriptions */
   type multiplexed_state = {
     key: string,
     mutable websocket: option(websocket),
+    mutable probe: ready_probe,
+    mutable openingTimeoutId: option(int),
+    mutable unlisten: unit => unit,
+    mutable onConnected: unit => unit,
+    pendingAcks: Hashtbl.t((string, string), pending_ack),
+    mutable shared: bool,
+    mutable manual: bool,
+    mutable closeCode: int,
     mutable pingIntervalId: option(int),
     mutable reconnectTimeoutId: option(int),
     subscriptions: Js.Dict.t(array(subscription_callbacks)),
@@ -316,34 +370,40 @@ module Socket = {
     mutable isClosing: bool,
   };
 
-  external deleteState: (Js.Dict.t(multiplexed_state), string) => unit = "delete";
+  [@mel.scope "Reflect"] external deleteState: (Js.Dict.t('a), string) => bool = "deleteProperty";
 
   /* Global websocket state per URL combination */
   let globalStatesRef: ref(Js.Dict.t(multiplexed_state)) = ref(Js.Dict.empty());
 
-  let getOrCreateStateByKey = (~key: string, ~eventUrl: string, ~baseUrl: string) => {
+  /* Store owners are explicitly shared with queries, never pooled across
+     authenticated scopes. Only legacy standalone queries use the URL map. */
+  let createOwner = (~key, ~eventUrl, ~baseUrl) => {
+    key, eventUrl, baseUrl,
+    websocket: None,
+    probe: newProbe(),
+    openingTimeoutId: None,
+    unlisten: () => (),
+    shared: false,
+    manual: false,
+    closeCode: 1006,
+    onConnected: () => (),
+    pendingAcks: Hashtbl.create(8),
+    pingIntervalId: None,
+    reconnectTimeoutId: None,
+    subscriptions: Js.Dict.empty(),
+    connectionState: {last_ping: Js.Date.now(), last_pong: Js.Date.now()},
+    isConnecting: false,
+    isClosing: false,
+  };
+
+  let getOrCreateStateByKey = (~key: string, ~eventUrl: string, ~baseUrl: string) =>
     switch (globalStatesRef.contents->Js.Dict.get(key)) {
     | Some(state) => state
     | None =>
-      let state = {
-        key,
-        websocket: None,
-        pingIntervalId: None,
-        reconnectTimeoutId: None,
-        subscriptions: Js.Dict.empty(),
-        connectionState: {
-          last_ping: Js.Date.now(),
-          last_pong: Js.Date.now(),
-        },
-        eventUrl,
-        baseUrl,
-        isConnecting: false,
-        isClosing: false,
-      };
+      let state = createOwner(~key, ~eventUrl, ~baseUrl);
       globalStatesRef.contents->Js.Dict.set(key, state);
-      state
+      state;
     };
-  };
 
   let getOrCreateState = (~eventUrl: string, ~baseUrl: string) =>
     getOrCreateStateByKey(
@@ -371,12 +431,37 @@ module Socket = {
 
   let isCurrentWebSocket = (state, ws) =>
     switch (state.websocket) {
-    | Some(current) => current == ws
+    | Some(current) => current === ws
     | None => false
     };
 
+  let clearOpeningTimeout = state => {
+    Option.iter(clearTimeout, state.openingTimeoutId);
+    state.openingTimeoutId = None;
+  };
+
+  let forgetAcks = (state, matches) =>
+    Hashtbl.filter_map_inplace((_, pending) =>
+      if (matches(pending.origin)) {
+        clearTimeout(pending.expiry);
+        None;
+      } else {
+        Some(pending);
+      },
+      state.pendingAcks,
+    );
+
   let disposeState = state => {
+    forgetAcks(state, _ => true);
     state.isClosing = true;
+    state.isConnecting = false;
+    state.probe.canceled = true;
+    abort(state.probe.controller);
+    Option.iter(clearTimeout, state.probe.timer);
+    state.probe.timer = None;
+    clearOpeningTimeout(state);
+    state.unlisten();
+    state.unlisten = () => ();
     clearPingInterval(state);
     clearReconnectTimeout(state);
     switch (state.websocket) {
@@ -392,8 +477,12 @@ module Socket = {
     switch (state.websocket) {
     | Some(ws) =>
       if (ws->WebSocket.readyState == 1) {
-        ws->WebSocket.send_string(frame);
-        true;
+        try {
+          ws->WebSocket.send_string(frame);
+          true;
+        } {
+        | _ => false
+        };
       } else {
         false;
       }
@@ -417,6 +506,190 @@ module Socket = {
   let activeCallbacks = callbacks =>
     callbacks->Js.Array.filter(~f=callbacks => !callbacks.disposed.contents);
 
+  /* Only UUID channels are canonicalized by edge selections. */
+  let ackKey = (channel, id) => (
+    UUID.hasValidFormat(channel) ? String.lowercase_ascii(channel) : channel,
+    String.lowercase_ascii(id),
+  );
+
+  let sendWrite = (state, origin: subscription_callbacks, ~actionId, ~sequence, ~action) => {
+    let key = ackKey(origin.channel, actionId);
+    let previous = Hashtbl.find_opt(state.pendingAcks, key);
+    switch (previous) {
+    | _ when origin.disposed^ || (state.manual || origin.recovery == Manual) != Option.is_some(sequence) => false
+    | _ when Option.is_some(sequence) && Events.needsSnapshot(origin.events) => false
+    | Some(pending) when pending.origin !== origin => false
+    | _ =>
+      let channel = origin.channel;
+      let frame = switch (sequence) {
+      | Some(sequence) => positionedCommandFrameString(~channel, ~actionId, ~sequence, ~action)
+      | None => mutationFrameString(~channel, actionId, action)
+      };
+      if (sendFrame(state, frame)) {
+        /* Store retries own their deadlines. Also bound unanswered writes
+           for standalone clients without a store (e.g. NoAck). */
+        Option.iter(pending => clearTimeout(pending.expiry), previous);
+        let expiry = setTimeout(
+          () => Hashtbl.remove(state.pendingAcks, key),
+          StoreActionLedger.ackTimeoutMs * (StoreActionLedger.maxRetries + 1),
+        );
+        let original = switch (previous) {
+        | Some(pending) => pending.actionId
+        | None => actionId
+        };
+        Hashtbl.replace(state.pendingAcks, key, {actionId: original, origin, expiry});
+        true;
+      } else {
+        false;
+      };
+    };
+  };
+
+  let routeAck = (state, json) => {
+    let text = name =>
+      Option.bind(StoreJson.field(json, name), StoreJson.tryDecode(Melange_json.Primitives.string_of_json));
+    switch (text("actionId"), text("channel"), text("status")) {
+    | (Some(id), Some(channel), Some(("ok" | "error") as status)) when UUID.isValidKey(id) =>
+      let key = ackKey(channel, id);
+      switch (Hashtbl.find_opt(state.pendingAcks, key)) {
+      | Some({actionId, origin, expiry}) when !origin.disposed^ =>
+        /* Consume before calling user code: a duplicate in this very batch
+           must not reach either this caller or a sibling. */
+        Hashtbl.remove(state.pendingAcks, key);
+        clearTimeout(expiry);
+        origin.onAck(actionId, status, text("error"));
+      | _ => ()
+      }
+    | _ => ()
+    };
+  };
+
+  /* The first gap triggers one select per channel, not one per listener.
+     A dropped or overtaken recovery snapshot is retried on the existing
+     heartbeat. No new timer or replay queue outlives the owner. */
+  let requestSnapshot = (state, callbacks) =>
+    callbacks->Js.Array.find(~f=callback =>
+      !callback.disposed^ && Events.needsSnapshot(callback.events)
+    ) |> Option.iter(callback => {
+      callback.selectPending = sendFrame(state, selectFrameString(callback.subscription, 0.));
+      ();
+    });
+
+  let safely = f =>
+    try {f()} {
+    | _ => Js.Console.warn("RealtimeClient: invalid response")
+    };
+
+  /* Attach is a one-shot write on the selected manual origin. Never put
+     its payload in a retry queue or report a user callback's exception. */
+  let selected = (state, callback: subscription_callbacks) =>
+    switch (callback.session) {
+    | None => callback.onOpen()
+    | Some(session) =>
+      let sent = callback.selectPending && try {
+        let payload = session.attach();
+        let frame = StoreJson.Object.make(dict => {
+          StoreJson.Object.setString(dict, "type", "attach");
+          StoreJson.Object.setString(dict, "channel", callback.channel);
+          StoreJson.Object.setJson(dict, "payload", payload);
+        });
+        !callback.disposed^ && sendFrame(state, StoreJson.stringify(x => x, frame));
+      } {
+      | _ => false
+      };
+      if (sent) {safely(callback.onOpen)}
+      else {Option.iter(handler => handler("transport"), callback.onError)};
+    };
+
+  let routeChannel = (state, callbacks, kind, json) => {
+    let each = f => callbacks->Js.Array.forEach(~f=callback =>
+      if (!callback.disposed^) {safely(() => f(callback))}
+    );
+    let payload = () =>
+      StoreJson.requiredField(~json, ~fieldName="payload", ~decode=value => value);
+    switch (kind) {
+    | "patch" =>
+      let data = Option.value(StoreJson.field(json, "payload"), ~default=json);
+      let timestamp = switch (StoreJson.optionalField(
+        ~json, ~fieldName="timestamp", ~decode=Melange_json.Primitives.float_of_json,
+      )) {
+      | Some(value) => value
+      | None => Js.Date.now()
+      };
+      /* During a rolling upgrade older Dream servers nest the entire
+         PostgreSQL patch. Never use arbitrary row IDs as event metadata. */
+      let envelope =
+        if (StoreJson.field(json, "eventId") == None
+            && StoreJson.field(data, "type") == Some(Melange_json.Primitives.string_to_json("patch"))) {
+          data;
+        } else {
+          json;
+        };
+      let id = Events.identity(envelope);
+      let revision = Option.bind(id, _ => Events.revision(envelope));
+      let gap = ref(false);
+      each(callback => switch (Events.accept(callback.events, id, ~revision)) {
+      | Deliver =>
+        let applied = try {callback.onPatch(~payload=data, ~timestamp)} {
+        | _ =>
+          Js.Console.warn("RealtimeClient: patch handler failed");
+          false;
+        };
+        if (!applied && !callback.disposed^) {
+          Option.iter(n => {
+            Events.requireSnapshot(callback.events, n);
+            gap := true;
+          }, revision);
+        };
+      | RequestSnapshot => gap := true
+      | Ignore => ()
+      });
+      if (gap^) {requestSnapshot(state, callbacks)};
+    | "snapshot" =>
+      /* Complete the select before any listener can reject or subscribe again. */
+      each(callback => callback.selectPending = false);
+      each(callback => {
+        /* Rotate credentials even if the accompanying view is stale.
+           Full session views carry their revision inside the payload. */
+        let accepted = switch (callback.session) {
+        | None => true
+        | Some(binding) => binding.onEnvelope(json)
+        };
+        if (accepted && !callback.disposed^) {
+          let data = payload();
+          let revision = Events.revision(Option.is_some(callback.session) ? data : json);
+          if (Events.acceptsSnapshot(callback.events, revision)
+              && callback.onSnapshot(data) && !callback.disposed^) {
+            Events.confirmedSnapshot(callback.events, revision);
+            callback.onSnapshotConfirmed();
+          };
+        };
+      });
+    | "custom" =>
+      let data = payload();
+      let id = Events.identity(json);
+      each(callback => Option.iter(handler =>
+        if (Option.fold(~none=true, ~some=binding => binding.ready(), callback.session)
+            && Events.accept(callback.events, id, ~revision=None) == Deliver) {handler(data)},
+        callback.onCustom,
+      ));
+    | "media" =>
+      let data = payload();
+      each(callback => Option.iter(handler => handler(data), callback.onMedia));
+    | "error" =>
+      let message = StoreJson.requiredField(
+        ~json, ~fieldName="message", ~decode=Melange_json.Primitives.string_of_json,
+      );
+      each(callback => {
+        /* The server already released this binding. Only locally initiated
+           endings (including deadlines) need to send an unsubscribe. */
+        if (Option.is_some(callback.session)) {callback.serverEnded = true};
+        Option.iter(handler => handler(message), callback.onError);
+      });
+    | _ => ()
+    };
+  };
+
   /* Route message to the correct subscription based on channel */
   let rec routeMessage = (state, json: StoreJson.json) => {
     let messageKind =
@@ -431,210 +704,201 @@ module Socket = {
       | Some(rawMessages) =>
         switch (StoreJson.tryDecode(Melange_json.Primitives.array_of_json(message => message), rawMessages)) {
         | Some(messages) =>
-          messages->Js.Array.forEach(~f=message => routeMessage(state, message))
+          /* A callback can release and reopen the same owner synchronously. */
+          let attempt = state.probe;
+          messages->Js.Array.forEach(~f=message =>
+            if (!attempt.canceled && !state.isClosing) {safely(() => routeMessage(state, message))}
+          )
         | None => ()
         }
       | None => ()
       }
     | Some("pong") => updateLastPong(state)
-    | _ =>
-      switch (StoreJson.field(json, "channel")) {
-      | Some(rawChannel) =>
-        switch (StoreJson.tryDecode(Melange_json.Primitives.string_of_json, rawChannel)) {
-        | Some(channel) =>
-          switch (Js.Dict.get(state.subscriptions, channel)) {
-          | Some(callbacks) =>
-            let callbacks = activeCallbacks(callbacks);
-            callbacks->Js.Array.forEach(~f=callbacks =>
-              switch (messageKind) {
-              | Some("pong") => updateLastPong(state)
-              | Some("patch") =>
-                let payload =
-                  switch (StoreJson.field(json, "payload")) {
-                  | Some(payload) => payload
-                  | None => json
-                  };
-                let timestamp =
-                  switch (StoreJson.optionalField(~json, ~fieldName="timestamp", ~decode=Melange_json.Primitives.float_of_json)) {
-                  | Some(value) => value
-                  | None => Js.Date.now()
-                  };
-                callbacks.onPatch(~payload, ~timestamp);
-              | Some("snapshot") =>
-                let payload = StoreJson.requiredField(~json, ~fieldName="payload", ~decode=value => value);
-                callbacks.onSnapshot(payload);
-              | Some("ack") =>
-                let actionId = StoreJson.requiredField(~json, ~fieldName="actionId", ~decode=Melange_json.Primitives.string_of_json);
-                let status = StoreJson.requiredField(~json, ~fieldName="status", ~decode=Melange_json.Primitives.string_of_json);
-                let error = StoreJson.optionalField(~json, ~fieldName="error", ~decode=Melange_json.Primitives.string_of_json);
-                callbacks.onAck(actionId, status, error);
-              | Some("custom") =>
-                let payload = StoreJson.requiredField(~json, ~fieldName="payload", ~decode=value => value);
-                switch (callbacks.onCustom) {
-                | Some(handler) => handler(payload)
-                | None => ()
-                }
-              | Some("media") =>
-                let payload = StoreJson.requiredField(~json, ~fieldName="payload", ~decode=value => value);
-                switch (callbacks.onMedia) {
-                | Some(handler) => handler(payload)
-                | None => ()
-                }
-              | Some("error") =>
-                let message = StoreJson.requiredField(~json, ~fieldName="message", ~decode=Melange_json.Primitives.string_of_json);
-                switch (callbacks.onError) {
-                | Some(handler) => handler(message)
-                | None => ()
-                }
-              | _ => ()
-              }
-            )
-          | None => ()
-          }
-        | None => ()
-        }
+    | Some("ack") => routeAck(state, json)
+    | Some(kind) =>
+      let channel = Option.bind(
+        StoreJson.field(json, "channel"), StoreJson.tryDecode(Melange_json.Primitives.string_of_json),
+      );
+      switch (Option.bind(channel, name => Js.Dict.get(state.subscriptions, name))) {
+      | Some(callbacks) => routeChannel(state, callbacks, kind, json)
       | None => ()
       };
+    | None => ()
     };
   };
 
   /* Close websocket if no active subscriptions */
-  let maybeClose = state => {
-    let hasActive = ref(false);
-    let subs = Js.Dict.entries(state.subscriptions);
-    for (i in 0 to Array.length(subs) - 1) {
-      let (_, callbacks) = subs[i];
-      if (Array.length(activeCallbacks(callbacks)) > 0) {
-        hasActive := true;
-      };
-    };
-    if (!hasActive.contents) {
-      disposeState(state);
-      deleteState(globalStatesRef.contents, state.key);
+  let release = state => {
+    disposeState(state);
+    switch (Js.Dict.get(globalStatesRef.contents, state.key)) {
+    | Some(current) when current === state => deleteState(globalStatesRef.contents, state.key)->ignore
+    | _ => ()
     };
   };
 
-  let rec connect = state => {
-    if (!state.isConnecting && !state.isClosing) {
-      switch (state.websocket) {
-      | Some(ws) =>
-        switch (ws->WebSocket.readyState) {
-        | 0
-        | 1 => () /* Already connecting or connected */
-        | _ =>
-          state.websocket = None;
-          state.isConnecting = false;
+  let hasSubscriptions = state =>
+    Js.Dict.entries(state.subscriptions)
+    ->Js.Array.some(~f=((_, callbacks)) => Array.length(activeCallbacks(callbacks)) > 0);
+
+  let maybeClose = state => if (!hasSubscriptions(state)) {
+    release(state);
+    /* A new lease starts fresh. Only a retry inherits probe backoff. */
+    if (state.shared) {state.probe.delay = 250};
+  };
+
+  /* A consumer joining during backoff has not yet received a close. Mark
+     before calling user code: a close handler can retire the owner. */
+  let notifyClosed = callback =>
+    if (!callback.disposed^ && !callback.closeNotified) {
+      callback.closeNotified = true;
+      safely(callback.onClose);
+    };
+
+  let heartbeatExpired = (lastPing, lastPong) => lastPing -. lastPong > pingTimeoutMs;
+
+  let receiveFrame = (state, data) => {
+    if (!state.manual && !state.shared) {updateLastPong(state)};
+    switch (StoreJson.tryParse(data)) {
+    | Some(json) => safely(() => routeMessage(state, json))
+    | None => ()
+    };
+  };
+
+  /* Detach first: the native close event can arrive much later than a
+     timeout, after the application has already opened a replacement. */
+  let rec disconnected = (state, code) =>
+    if (!state.isClosing) {
+      state.closeCode = code;
+      disposeState(state);
+      let subs = Js.Dict.entries(state.subscriptions);
+      /* Install the single retry before invoking user code. A reentrant
+         join shares it; a reentrant last release cancels it. */
+      if (!state.manual && subs->Js.Array.some(~f=((_, callbacks)) =>
+        callbacks->Js.Array.some(~f=cb => !cb.disposed^ && cb.recovery == Automatic)
+      )) {
+        state.reconnectTimeoutId = Some(setTimeout(() => {
+          state.reconnectTimeoutId = None;
           state.isClosing = false;
           connect(state);
-        }
-      | None =>
-        state.isConnecting = true;
-        let url =
-          if (state.baseUrl == "") {
-            let loc = Webapi.Dom.window->Webapi.Dom.Window.location;
-            let protocol = loc->Webapi.Dom.Location.protocol;
-            let host = loc->Webapi.Dom.Location.host;
-            let wsProtocol = protocol == "https:" ? "wss:" : "ws:";
-            Webapi.Url.make(wsProtocol ++ "//" ++ host ++ state.eventUrl);
-          } else {
-            Webapi.Url.makeWith(state.eventUrl, ~base=state.baseUrl);
-          };
-        let isSecure = Webapi.Url.protocol(url) == "https:";
-        url->Webapi.Url.setProtocol(isSecure ? "wss" : "ws");
+        }, 1000));
+      };
+      subs->Js.Array.forEach(~f=((_, callbacks)) =>
+        callbacks->Js.Array.forEach(~f=notifyClosed)
+      );
+    }
 
-        let href = url->Webapi.Url.href;
-        let openSocket = () => {
-        switch (state.websocket) {
-        | Some(_) => ()
-        | None when state.isClosing => ()
-        | None =>
-        let ws: websocket = WebSocket.make(href);
-        state.websocket = Some(ws);
-        closeOnPageHide(ws);
-        state.connectionState = {
-          last_ping: Js.Date.now(),
-          last_pong: Js.Date.now(),
+  and connect = state => {
+    if (!state.isConnecting && !state.isClosing && state.websocket == None) {
+      clearReconnectTimeout(state);
+      state.isConnecting = true;
+      Js.Dict.entries(state.subscriptions)->Js.Array.forEach(~f=((_, callbacks)) =>
+        callbacks->Js.Array.forEach(~f=callback => {
+          callback.closeNotified = false;
+          callback.selectPending = false;
+        })
+      );
+      let probe = newProbe();
+      /* The opening deadline can expire during readiness backoff. */
+      probe.delay = state.probe.delay;
+      state.probe = probe;
+      let url =
+        if (state.baseUrl == "") {
+          let loc = Webapi.Dom.window->Webapi.Dom.Window.location;
+          let protocol = loc->Webapi.Dom.Location.protocol;
+          let host = loc->Webapi.Dom.Location.host;
+          let wsProtocol = protocol == "https:" ? "wss:" : "ws:";
+          Webapi.Url.make(wsProtocol ++ "//" ++ host ++ state.eventUrl);
+        } else {
+          Webapi.Url.makeWith(state.eventUrl, ~base=state.baseUrl);
         };
+      let isSecure = Webapi.Url.protocol(url) == "https:" || Webapi.Url.protocol(url) == "wss:";
+      url->Webapi.Url.setProtocol(isSecure ? "wss" : "ws");
+      let href = url->Webapi.Url.href;
+      /* Include readiness and the opening handshake in the recovery bound. */
+      state.openingTimeoutId = Some(setTimeout(() =>
+        if (!probe.canceled && state.isConnecting) {disconnected(state, 1006)},
+        15000,
+      ));
+      let openSocket = () =>
+        if (!probe.canceled && state.websocket == None) {
+          let ws: websocket = WebSocket.make(href);
+          state.websocket = Some(ws);
 
-        let sendPing = () => {
-          if (isCurrentWebSocket(state, ws) && ws->WebSocket.readyState == 1) {
-            let _ = sendFrame(state, pingFrameString());
-            updateLastPing(state);
-          };
-          let connState = state.connectionState;
-          if (isCurrentWebSocket(state, ws) && connState.last_ping -. connState.last_pong > pingTimeoutMs) {
-            Js.Console.warn("RealtimeClient: Ping timeout, closing connection");
-            ws->WebSocket.close;
-          };
-        };
-
-        WebSocket.onOpen(ws, () => {
-          if (isCurrentWebSocket(state, ws)) {
-            resetReadyBackoff(href);
-            state.isConnecting = false;
-            clearPingInterval(state);
-            state.pingIntervalId = Some(setInterval(sendPing, Float.to_int(pingIntervalMs)));
-            /* Send select for all active subscriptions */
-            let subs = Js.Dict.entries(state.subscriptions);
-            for (i in 0 to Array.length(subs) - 1) {
-              let (_, callbacks) = subs[i];
-              let callbacks = activeCallbacks(callbacks);
-              if (Array.length(callbacks) > 0) {
-                callbacks
-                ->Js.Array.map(~f=callback => (callback.subscription, callback.updatedAt))
-                ->uniqueSelectRequests
-                ->Js.Array.forEach(~f=((subscription, updatedAt)) => {
-                    let _ = sendFrame(state, selectFrameString(subscription, updatedAt));
-                    ();
-                  });
-                callbacks->Js.Array.forEach(~f=callbacks => callbacks.onOpen());
-              };
+          let sendPing = () => {
+            if (isCurrentWebSocket(state, ws) && ws->WebSocket.readyState == 1) {
+              let _ = sendFrame(state, pingFrameString());
+              updateLastPing(state);
+              Js.Dict.entries(state.subscriptions)->Js.Array.forEach(~f=((_, callbacks)) =>
+                requestSnapshot(state, callbacks)
+              );
+            };
+            let connState = state.connectionState;
+            if (isCurrentWebSocket(state, ws) && heartbeatExpired(connState.last_ping, connState.last_pong)) {
+              Js.Console.warn("RealtimeClient: Ping timeout, closing connection");
+              disconnected(state, 1006);
             };
           };
-        });
 
-        WebSocket.onClose(ws, () => {
-          if (isCurrentWebSocket(state, ws)) {
-            state.websocket = None;
-            state.isConnecting = false;
-            clearPingInterval(state);
-            if (!state.isClosing) {
-              /* Notify all subscriptions of close */
+          state.unlisten = pageListeners(ws, () =>
+            if (isCurrentWebSocket(state, ws) && !state.isConnecting) {
+              if (heartbeatExpired(Js.Date.now(), state.connectionState.last_pong)) {
+                disconnected(state, 1006);
+              } else {
+                sendPing();
+              };
+            }
+          );
+
+          WebSocket.onOpen(ws, () => {
+            if (isCurrentWebSocket(state, ws)) {
+              clearOpeningTimeout(state);
+              state.connectionState = {last_ping: Js.Date.now(), last_pong: Js.Date.now()};
+              state.isConnecting = false;
+              clearPingInterval(state);
+              state.pingIntervalId = Some(setInterval(sendPing, Float.to_int(pingIntervalMs)));
+              /* Opt into the server's heartbeat lease before a session can
+                 acquire a seat, even if the very first interval is missed. */
+              if (state.manual || state.shared) {
+                sendFrame(state, pingFrameString())->ignore;
+                updateLastPing(state);
+              };
+              /* Send select for all active subscriptions */
               let subs = Js.Dict.entries(state.subscriptions);
               for (i in 0 to Array.length(subs) - 1) {
                 let (_, callbacks) = subs[i];
-                activeCallbacks(callbacks)
-                ->Js.Array.forEach(~f=callbacks => callbacks.onClose());
+                let callbacks = activeCallbacks(callbacks);
+                if (isCurrentWebSocket(state, ws) && Array.length(callbacks) > 0) {
+                  let recovery = callbacks->Js.Array.some(~f=cb => Events.needsSnapshot(cb.events));
+                  callbacks
+                  ->Js.Array.map(~f=callback => (callback.subscription, recovery ? 0. : callback.updatedAt))
+                  ->uniqueSelectRequests
+                  ->Js.Array.forEach(~f=((subscription, updatedAt)) => {
+                      let sent = sendFrame(state, selectFrameString(subscription, updatedAt));
+                      callbacks->Js.Array.forEach(~f=cb =>
+                        if (cb.subscription == subscription) {cb.selectPending = sent}
+                      );
+                    });
+                  callbacks->Js.Array.forEach(~f=callback => if (!callback.disposed^ && isCurrentWebSocket(state, ws)) {safely(() => selected(state, callback))});
+                };
               };
-              /* Reconnect after delay */
-              clearReconnectTimeout(state);
-              state.reconnectTimeoutId = Some(
-                setTimeout(
-                  () => {
-                    state.reconnectTimeoutId = None;
-                    connect(state);
-                  },
-                  1000,
-                ),
-              );
+              if (isCurrentWebSocket(state, ws)) {state.onConnected()};
             };
-          };
-        });
+          });
 
-        WebSocket.onMessage(ws, event => {
-          if (isCurrentWebSocket(state, ws)) {
-            let data: string = event##data;
-            updateLastPong(state);
-            switch (StoreJson.tryParse(data)) {
-            | Some(json) => routeMessage(state, json)
-            | None => ()
+          WebSocket.addEventListener(ws, "error", () => {
+            if (isCurrentWebSocket(state, ws)) {disconnected(state, 1006)};
+          });
+          WebSocket.onClose(ws, (event: closeEvent) => {
+            if (isCurrentWebSocket(state, ws)) {disconnected(state, closeCode(event))};
+          });
+          WebSocket.onMessage(ws, event => {
+            if (isCurrentWebSocket(state, ws)) {
+              let data: string = event##data;
+              receiveFrame(state, data);
             };
-          };
-        });
+          });
         };
-        };
-        openWhenReady(href, openSocket);
-      };
+      openWhenReady(probe, href, openSocket);
     };
   };
 
@@ -643,13 +907,17 @@ module Socket = {
     channel: string,
     channelId: string,
     callbackId: string,
+    sendWrite: (~actionId: string, ~sequence: option(float), ~action: StoreJson.json) => bool,
     send: string => bool,
     dispose: unit => unit,
     disposedRef: ref(bool),
+    needsSnapshot: unit => bool,
   };
 
-  let subscribeSynced =
+  let subscribeChecked =
       (~subscription: string,
+       ~onSnapshotConfirmed=() => (),
+       ~session=?,
        ~updatedAt: float,
        ~onOpen=() => (),
        ~onClose=() => (),
@@ -661,19 +929,34 @@ module Socket = {
        ~onAck,
        ~eventUrl: string,
        ~baseUrl: string,
+       ~owner=?,
+       ~recovery=?,
+       ~onRegistered=_ => (),
        ()) => {
     let callbackId = UUID.make();
     let disposedRef = ref(false);
 
     let channelId = channelIdOfSubscription(subscription);
-    let state = getOrCreateState(~eventUrl, ~baseUrl);
+    let state = switch (owner) {
+    | Some(owner) => owner
+    | None => getOrCreateState(~eventUrl, ~baseUrl)
+    };
+    if (state.manual && state.isClosing) {
+      invalid_arg("RealtimeClient: closed manual owner must be replaced");
+    };
 
     let callbacks = {
       id: callbackId,
+      closeNotified: false,
+      selectPending: false,
+      serverEnded: false,
+      session,
+      recovery: Option.value(recovery, ~default=state.manual ? Manual : Automatic),
       onOpen,
       onClose,
       onPatch,
       onSnapshot,
+      onSnapshotConfirmed,
       onAck,
       onCustom,
       onMedia,
@@ -682,6 +965,7 @@ module Socket = {
       subscription,
       channel: channelId,
       disposed: disposedRef,
+      events: Events.create(),
     };
 
     /* Register subscription with channel ID as key. Multiple query entries can
@@ -691,43 +975,42 @@ module Socket = {
       | Some(callbacks) => callbacks
       | None => [||]
       };
-    let hadActiveSubscription = Array.length(activeCallbacks(existing)) > 0;
+    if ((Option.is_some(session) && (callbacks.recovery != Manual || channelId != subscription))
+        || existing->Js.Array.some(~f=cb =>
+          !cb.disposed^ && (Option.is_some(session) || Option.is_some(cb.session))
+        )) {
+      invalid_arg("A private session needs its own manual channel");
+    };
+    if (state.shared && existing->Js.Array.some(~f=cb =>
+      !cb.disposed^ && cb.recovery != callbacks.recovery
+    )) {
+      invalid_arg("Cannot mix manual and automatic listeners on one channel");
+    };
+    /* An independent late consumer cannot use another listener's cached
+       state. Share an in-flight select, but request a new baseline once
+       the previous one has already arrived. */
+    let shareSelect = activeCallbacks(existing)->Js.Array.some(~f=callback =>
+      callback.subscription == subscription &&
+      (!state.shared || callback.recovery == Manual || callback.selectPending)
+    );
     Js.Dict.set(
       state.subscriptions,
       channelId,
       existing->Js.Array.concat(~other=[|callbacks|]),
     );
 
-    /* Route changes can dispose the last old query and mount the next route's
-       queries in the same passive-effect flush. New subscriptions should be
-       able to reopen the shared query socket even if the previous route just
-       marked it as closing. */
-    state.isClosing = false;
-
-    /* Ensure connection is established */
-    connect(state);
-
-    /* Send select immediately if already connected */
-    switch (state.websocket) {
-    | Some(ws) =>
-      if (ws->WebSocket.readyState == 1) {
-        if (!hadActiveSubscription) {
-          let _ = sendFrame(state, selectFrameString(subscription, updatedAt));
-          ();
-        };
-        onOpen();
-      }
-    | None => ()
-    };
-
-    {
+    let handle = {
       channel: subscription,
       channelId,
       callbackId,
-      send: frame => sendFrame(state, frame),
+      sendWrite: sendWrite(state, callbacks),
+      needsSnapshot: () => Events.needsSnapshot(callbacks.events),
+      send: frame => !disposedRef.contents && sendFrame(state, frame),
       dispose: () => {
         if (!disposedRef.contents) {
           disposedRef := true;
+          Events.clear(callbacks.events);
+          forgetAcks(state, origin => origin === callbacks);
           let remaining =
             switch (Js.Dict.get(state.subscriptions, channelId)) {
             | Some(callbacks) =>
@@ -736,20 +1019,59 @@ module Socket = {
               )
             | None => [||]
             };
-          Js.Dict.set(state.subscriptions, channelId, remaining);
           if (Array.length(remaining) == 0) {
-            let _ = sendFrame(state, unsubscribeFrameString(channelId));
+            deleteState(state.subscriptions, channelId)->ignore;
+            if (!callbacks.serverEnded) {
+              sendFrame(state, unsubscribeFrameString(channelId))->ignore;
+            };
+          } else {
+            Js.Dict.set(state.subscriptions, channelId, remaining);
           };
           maybeClose(state);
         };
       },
       disposedRef,
     };
+    /* A hot subscription may open synchronously. Its owner and consumer
+       must both be able to release it from within that first callback. */
+    try {
+      onRegistered(handle);
+      if (!disposedRef^ && state.reconnectTimeoutId == None) {
+        state.isClosing = false;
+        connect(state);
+        switch (state.websocket) {
+        | Some(ws) when ws->WebSocket.readyState == 1 =>
+          callbacks.selectPending = shareSelect || sendFrame(state, selectFrameString(subscription, updatedAt));
+          selected(state, callbacks);
+        | _ => ()
+        };
+      };
+      handle;
+    } {
+    | exn => handle.dispose(); raise(exn)
+    };
   };
 
-  let sendAction = (~handle: connection_handle, ~actionId: string, ~action: StoreJson.json) =>
-    handle.send(mutationFrameString(actionId, action));
+  /* Existing consumers use unit callbacks. Checked consumers can decline
+     a delta or snapshot without throwing or advancing a recovery cursor. */
+  let subscribeSynced = (
+    ~subscription, ~updatedAt, ~onOpen=?, ~onClose=?, ~onPatch, ~onCustom=?,
+    ~onMedia=?, ~onError=?, ~onSnapshot, ~onAck, ~eventUrl, ~baseUrl, ~owner=?, (),
+  ) =>
+    subscribeChecked(
+      ~subscription, ~updatedAt, ~onOpen?, ~onClose?, ~onCustom?, ~onMedia?, ~onError?,
+      ~onPatch=(~payload, ~timestamp) => {onPatch(~payload, ~timestamp); true;},
+      ~onSnapshot=data => {onSnapshot(data); true;},
+      ~onAck, ~eventUrl, ~baseUrl, ~owner?, (),
+    );
 
+  let sendAction = (~handle: connection_handle, ~actionId: string, ~action: StoreJson.json) =>
+    handle.sendWrite(~actionId, ~sequence=None, ~action);
+
+  let sendCommand = (~handle: connection_handle, ~actionId, ~sequence, ~action) =>
+    handle.sendWrite(~actionId, ~sequence=Some(float_of_int(sequence)), ~action);
+
+  let sendOwnedFrame = sendFrame;
   let sendFrame = (~handle: connection_handle, ~frame: string) =>
     handle.send(frame);
 

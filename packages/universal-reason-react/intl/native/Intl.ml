@@ -55,9 +55,10 @@ module NumberFormatter = struct
   let format formatter value =
     Ocaml_icu4c.Icu4c_number.format formatter value
 
-  let formatToParts _formatter _value =
-    (* TODO: Implement formatToParts using ICU formatted-value APIs *)
-    []
+  (* The native ICU wrapper exposes formatted text but not field spans.
+     Preserve that text rather than returning an empty render on the server. *)
+  let literal value = [{ type_ = "literal"; value }]
+  let formatToParts formatter value = literal (format formatter value)
 
   let formatWithOptions ?locale ?style ?currency ?minimumFractionDigits ?maximumFractionDigits ?useGrouping value =
     let icu_opts =
@@ -73,9 +74,8 @@ module NumberFormatter = struct
     in
     Ocaml_icu4c.Icu4c_number.format_with_options icu_opts value
 
-  let formatToPartsWithOptions ?locale:_ ?style:_ ?currency:_ ?minimumFractionDigits:_ ?maximumFractionDigits:_ ?useGrouping:_ _value =
-    (* TODO: Implement formatToParts using ICU formatted-value APIs *)
-    []
+  let formatToPartsWithOptions ?locale ?style ?currency ?minimumFractionDigits ?maximumFractionDigits ?useGrouping value =
+    literal (formatWithOptions ?locale ?style ?currency ?minimumFractionDigits ?maximumFractionDigits ?useGrouping value)
 end
 
 module DateTimeFormatter = struct
@@ -219,9 +219,10 @@ module DateTimeFormatter = struct
   let format formatter value =
     Ocaml_icu4c.Icu4c_datetime.format formatter value
 
-  let formatToParts _formatter _value =
-    (* TODO: Implement formatToParts *)
-    []
+  (* The native ICU wrapper exposes formatted text but not field spans.
+     Preserve that text rather than returning an empty render on the server. *)
+  let literal value = [{ type_ = "literal"; value }]
+  let formatToParts formatter value = literal (format formatter value)
 
   let formatWithOptions ?locale ?timeZone ?dateStyle ?timeStyle ?weekday ?era ?year ?month ?day ?hour ?minute ?second ?fractionalSecondDigits ?timeZoneName ?hour12 ?hourCycle value =
     let icu_opts =
@@ -247,7 +248,6 @@ module DateTimeFormatter = struct
     in
     Ocaml_icu4c.Icu4c_datetime.format_with_options icu_opts value
 
-  let formatToPartsWithOptions ?locale:_ ?timeZone:_ ?dateStyle:_ ?timeStyle:_ ?weekday:_ ?era:_ ?year:_ ?month:_ ?day:_ ?hour:_ ?minute:_ ?second:_ ?fractionalSecondDigits:_ ?timeZoneName:_ ?hour12:_ ?hourCycle:_ _value =
-    (* TODO: Implement formatToParts *)
-    []
+  let formatToPartsWithOptions ?locale ?timeZone ?dateStyle ?timeStyle ?weekday ?era ?year ?month ?day ?hour ?minute ?second ?fractionalSecondDigits ?timeZoneName ?hour12 ?hourCycle value =
+    literal (formatWithOptions ?locale ?timeZone ?dateStyle ?timeStyle ?weekday ?era ?year ?month ?day ?hour ?minute ?second ?fractionalSecondDigits ?timeZoneName ?hour12 ?hourCycle value)
 end

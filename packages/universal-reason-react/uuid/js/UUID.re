@@ -49,6 +49,35 @@ let timestampJs = (uuid: string) => {
   }
 };
 
+/* Channels historically allow any UUID-shaped value. Write keys also
+   require an assigned version and the RFC 9562 variant. */
+let isHexDigit = c =>
+  switch (c) {
+  | '0' .. '9'
+  | 'a' .. 'f'
+  | 'A' .. 'F' => true
+  | _ => false
+  };
+
+let hasValidFormat = value => {
+  let rec check = i =>
+    switch (i) {
+    | 36 => true
+    | 8 | 13 | 18 | 23 => String.get(value, i) == '-' && check(i + 1)
+    | _ => isHexDigit(String.get(value, i)) && check(i + 1)
+    };
+  String.length(value) == 36 && check(0);
+};
+
+let isValidKey = value =>
+  hasValidFormat(value)
+  && (
+    switch (String.get(value, 14), String.get(value, 19)) {
+    | ('1' .. '8', ('8' | '9' | 'a' | 'A' | 'b' | 'B')) => true
+    | _ => false
+    }
+  );
+
 let make = () => makeJs();
 
 let timestamp = uuid => timestampJs(uuid);

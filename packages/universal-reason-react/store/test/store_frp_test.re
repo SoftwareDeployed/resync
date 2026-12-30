@@ -251,6 +251,33 @@ let suite =
         assertAppliesQueryResult(~label="buildCrud pipeline", input.queries);
         buildCrud(input);
       }),
+      Alcotest.test_case("checked session subscription compiles on native", `Quick, () => {
+        module S = RealtimeClient.Socket;
+        let session: RealtimeClient.sessionBinding = {
+          attach: () => failwith("native attach"),
+          onEnvelope: _ => true,
+          ready: () => false,
+        };
+        let handle = S.subscribeChecked(~subscription="seat", ~updatedAt=0.,
+          ~session, ~recovery=RealtimeClient.Manual,
+          ~onPatch=(~payload as _, ~timestamp as _) => true, ~onSnapshot=_ => true,
+          ~onAck=(_, _, _) => (), ~eventUrl="/_events", ~baseUrl="", ());
+        S.disposeHandle(handle);
+      }),
+      Alcotest.test_case("mux minimum subscription options compile on native", `Quick, () => {
+        module M = RealtimeClientMultiplexed.Multiplexed;
+        let mux = M.make(~eventUrl="/_events", ~baseUrl="");
+        let plain: M.subscription_handle = M.subscribe(~channel="one",
+          ~onPatch=(~payload as _, ~timestamp as _) => (), ~onSnapshot=_ => (),
+          ~onAck=(_, _, _) => (), mux);
+        let checked: M.subscription_handle = M.subscribeChecked(~channel="two",
+          ~recovery=RealtimeClient.Manual, ~onRegistered=_ => (),
+          ~onPatch=(~payload as _, ~timestamp as _) => true, ~onSnapshot=_ => true,
+          ~onAck=(_, _, _) => (), mux);
+        M.unsubscribe(mux, plain);
+        M.endSubscription(mux, checked);
+        M.dispose(mux);
+      }),
       Alcotest.test_case("native withCreatedProvider creates provider", `Quick, () => {
         let result =
           StoreBuilder.Bootstrap.withCreatedProvider(
