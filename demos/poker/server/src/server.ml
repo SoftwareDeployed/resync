@@ -11,11 +11,7 @@ let configured_key () =
   | _ -> None
 
 let status_handler _request =
-  Dream.json
-    (Yojson.Safe.to_string
-       (`Assoc
-         [ ("available", `Bool (configured_key () <> None));
-           ("model", `String (configured_model ())) ]))
+  Dream.json (Yojson.Safe.to_string (PokerRealtime.status ~configured_key ~configured_model))
 
 let upstream_decision ~key body =
   let operation =
@@ -67,12 +63,14 @@ let () =
       let pool = PokerStore.create url in
       Lwt_main.run (PokerStore.check pool);
       pool) (Sys.getenv_opt "DB_URL") in
+  let realtime = PokerRealtime.create ?store ~configured_key ~configured_model ~upstream_decision () in
   Server_builder.make
     ~doc_root
     ~port_var:"POKER_SERVER_PORT"
     ~default_interface:"127.0.0.1"
     ~default_port:8090
     ()
+  |> Server_builder.with_packed_adapter PokerRealtime.adapter
   |> Server_builder.with_providers ~router:Routes.router ~page:ssr
        (let open UniversalRouter.Assets in
         let assets = Server_builder.asset_bindings ~doc_root
@@ -85,7 +83,7 @@ let () =
             else if endpoint = script then endpoint, no_store_file doc_root "Index.re.js" "application/javascript"
             else if endpoint = style then endpoint, no_store_file doc_root "Index.re.css" "text/css"
             else endpoint, handler) in
-        Server_builder.health_binding :: assets @ RoutesRegistry.bindings
+        Server_builder.health_binding :: PokerRealtime.binding realtime :: assets @ RoutesRegistry.bindings
           ~status:status_handler
           ~stream:(PokerStream.handler ?store ~configured_model ~configured_key ~upstream_decision) ())
   |> Server_builder.run

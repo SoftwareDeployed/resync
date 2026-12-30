@@ -17,7 +17,9 @@ let rec finish (t : Room.table) =
 let with_room n test =
   let code = String.make 24 'y' in
   let messages = Array.make Room.capacity `Null in
-  let send i data = messages.(i) <- Yojson.Safe.from_string data in
+  let send i = function
+    | PokerProtocol.State json | Clock json -> messages.(i) <- json
+    | _ -> failwith "unexpected room event" in
   let now () = 0 in
   let host = ok (Room.host ~clock:(PokerClock.create now) ~after_hand:ignore ~code ~send:(send 0)) in
   Fun.protect ~finally:(fun () -> Room.dispose host.table) (fun () ->

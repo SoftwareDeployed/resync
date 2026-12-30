@@ -1,5 +1,9 @@
 open PokerTypes
 
+let room_message = function
+  | PokerProtocol.State json | Clock json -> Yojson.Safe.from_string (PokerProtocol.message json)
+  | _ -> failwith "unexpected room delivery"
+
 let get_ok = function Ok value -> value | Error message -> Alcotest.fail message
 let dealt () = get_ok (PokerEngine.startHand (PokerEngine.createGame ~seed:42 ()))
 
@@ -165,7 +169,7 @@ let test_clock () = PokerClock.create (fun () -> 0)
 
 let heads_up_privacy () =
   let first = ref `Null and other = ref `Null in
-  let receive latest data = latest := Yojson.Safe.from_string data in
+  let receive latest data = latest := room_message data in
   let code = String.make 24 'a' in
   let timers = Queue.create () in
   let after_hand callback = Queue.add callback timers in
@@ -227,7 +231,7 @@ let paced_room_runout () =
   let code = String.make 24 'r' and timers = Queue.create () in
   let after_hand f = Queue.add f timers in
   let views = Array.make 3 `Null in
-  let receive i data = views.(i) <- Yojson.Safe.from_string data in
+  let receive i data = views.(i) <- room_message data in
   let host = get_ok (PokerRoom.host ~clock:(test_clock ()) ~after_hand ~code ~send:(receive 0)) in
   let join i = get_ok (PokerRoom.join ~clock:(test_clock ()) ~code ~send:(receive i)) in
   let big = join 1 in
@@ -392,7 +396,7 @@ let timeouts () =
   let clock () = PokerClock.create (fun () -> !now) in
   let a = clock () and b = clock () in
   let first = ref `Null and other = ref `Null in
-  let receive latest data = latest := Yojson.Safe.from_string data in
+  let receive latest data = latest := room_message data in
   let code = String.make 24 'z' in
   let host = get_ok (PokerRoom.host ~clock:a ~after_hand ~code ~send:(receive first)) in
   let guest = get_ok (PokerRoom.join ~clock:b ~code ~send:(receive other)) in

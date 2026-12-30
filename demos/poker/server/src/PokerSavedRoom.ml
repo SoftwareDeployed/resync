@@ -128,12 +128,16 @@ let hook store (table : Room.table) =
           cancel live;
           let sends = ref [] in
           Room.iter table (fun _ c -> sends := c.send :: !sends);
-          Journal.close live.log !sends (fun () ->
-              forget live;
-              (* A reopened lobby gets fresh credentials. No new occupant
-                 can inherit the previous game's archive. *)
-              if not table.disposed then
-                save (register table (Journal.create store) None) notify);
+          let reopen () =
+            forget live;
+            if not table.disposed then
+              save (register table (Journal.create store) None) notify in
+          (* Guarded rotation stages both writes before COMMIT. The queued
+             path still waits for the close before creating the new game. *)
+          if Journal.staging () then begin
+            Journal.close live.log !sends ignore;
+            reopen ()
+          end else Journal.close live.log !sends reopen;
           if not (viewed table) then discard live
       | Some live -> save live notify)
 
