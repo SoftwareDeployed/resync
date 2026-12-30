@@ -53,9 +53,10 @@ let currentStatus = (lifecycle: t): StoreRuntimeTypes.status => {
 };
 
 let notifySubscribers = (lifecycle: t) => {
-  StoreEvents.Callback.emit(
-    ~registry=lifecycle.statusListenersRef,
-    currentStatus(lifecycle),
+  /* A listener can start work and notify recursively. Don't overwrite the
+     nested update with a stale snapshot when the outer notification resumes. */
+  lifecycle.statusListenersRef.contents->Js.Array.forEach(~f=((_, listener)) =>
+    listener(currentStatus(lifecycle))
   );
 };
 
