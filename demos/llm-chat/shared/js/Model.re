@@ -21,6 +21,7 @@ module Thread = {
 
 [@deriving json]
 type t = {
+  visitor_scope: string,
   threads: array(Thread.t),
   current_thread_id: option(string),
   messages: array(Message.t),

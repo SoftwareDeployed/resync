@@ -12,6 +12,7 @@
   server-reason-react.webapi
    universal_reason_react_store_native
    str)
+ (preprocessor_deps ../../server/sql/schema.sql)
  (preprocess
   (pps
    realtime_schema_ppx
