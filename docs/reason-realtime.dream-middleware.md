@@ -358,6 +358,12 @@ Pass optional `~participants: Realtime_membership.participants` to
 and command are ignored. Route sockets directly to Dream. Stateless edge
 rejects private selections, including aliases.
 
+[River Room](../demos/poker/README.md#realtime-poker) serves solo and
+multiplayer seats entirely through this interface. Its `PokerRealtime`
+binding checks Origin before upgrading `/_events`. Every attachment gets a
+new viewer; a seat restore uses a new channel, never a replayed command.
+Route every socket for the table to the same Dream instance.
+
 ```reason
 /* Realtime_frame */
 type credential = Keep | Clear | Replace(Yojson.Basic.t);

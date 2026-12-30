@@ -10,7 +10,7 @@ let viewer events =
     ~sink:(fun event -> events := event :: !events) ()
 
 let latest events =
-  List.find_map (function View (view, _) -> Some view | _ -> None) !events |> Option.get
+  List.find_map (function View view -> Some view | _ -> None) !events |> Option.get
 
 let private_view events =
   let v = latest events in
@@ -56,7 +56,8 @@ let run () =
   let initial = PokerEngine.createGame () in
   let expected = [P.status_message ~available:false ~model:"offline" ~show_jev_decisions:true Local;
                   P.state_message ~clock:(PokerClock.create (fun () -> 0)) initial] in
-  check "v1 lobby bytes" (List.concat_map PokerStream.frames !events = expected);
+  let lobby = latest events in
+  check "v1 lobby bytes" (List.map P.message [lobby.status; lobby.state] = expected);
   solo.release ();
   let h = ref [] and g = ref [] in
   let host = viewer h and guest = viewer g in

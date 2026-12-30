@@ -58,7 +58,7 @@ let database = () => {
   };
 };
 
-let start = (~mount=?, ~transport=?, database) => {
+let start = (~mount=?, database) => {
   let root = "./_build_browser_tests/default/demos/poker/";
   let options = TestServer.makeSpawnOptions(~cwd=TestServer.cwd(), ~stdio="inherit", ());
   TestServer.execFileSync("dune", [|
@@ -72,10 +72,6 @@ let start = (~mount=?, ~transport=?, database) => {
   |];
   let args = switch (mount) {
   | Some(path) => args->Js.Array.concat(~other=[|"RESYNC_BASE_PATH=" ++ path|])
-  | None => args
-  };
-  let args = switch (transport) {
-  | Some(value) => args->Js.Array.concat(~other=[|"POKER_TRANSPORT=" ++ value|])
   | None => args
   };
   let args = switch (database) {

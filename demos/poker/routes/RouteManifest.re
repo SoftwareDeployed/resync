@@ -5,6 +5,5 @@ generate(~app="poker", [
   provider(Realtime),
   provider(Assets),
   bind("Status", Get, "/api/poker/jev/status", ()),
-  bind("Stream", WebSocket, "/api/poker/stream", ()),
   page("Home", "/", ()),
 ]);

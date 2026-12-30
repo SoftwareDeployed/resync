@@ -25,7 +25,6 @@ type response;
 [@mel.scope "sessionStorage"] external setItem: (string, string) => unit = "setItem";
 [@mel.scope "window"] external bust: unit => unit = "pokerBust";
 [@mel.scope "window"] external idle: unit => unit = "pokerIdle";
-[@mel.scope "window"] external closeCode: int = "pokerCloseCode";
 [@mel.send] external finally: (t('a), unit => t(unit)) => t('a) = "finally";
 
 [@mel.scope "window"] external runFixture: string => unit = "pokerFixture";
@@ -210,8 +209,7 @@ let observe = (~viewer="host", ~timings={outstanding: 0, slowest: 0., interruptN
   onSocket(page, "websocket", socket => {
     let original = frames.sockets == 0;
     let url = socketUrl(socket);
-    frames.socketPath = String.ends_with(~suffix="/_events", url) ? "resync"
-      : String.ends_with(~suffix="/api/poker/stream", url) ? "bridge" : "unexpected";
+    frames.socketPath = url;
     let sent = ref([||]);
     frames.kinds = frames.kinds->Js.Array.concat(~other=[|sent|]);
     frames.sockets = frames.sockets + 1;
@@ -221,14 +219,13 @@ let observe = (~viewer="host", ~timings={outstanding: 0, slowest: 0., interruptN
       let now = Js.Date.now();
       frames.pingGap = now -. frames.lastPing;
       frames.lastPing = now;
-    | "restore" => frames.restores = frames.restores + 1
     | "select" | "attach" | "unsubscribe" => ()
     | action =>
       sent := (sent^)->Js.Array.concat(~other=[|action|]);
       frames.actions = frames.actions + 1
     });
     onFrame(socket, "framereceived", frame => switch (kind(id, payload(frame)->Js.Json.parseExn)) {
-    | "state" | "snapshot" => frames.states = frames.states + 1
+    | "snapshot" => frames.states = frames.states + 1
     | "pong" when original =>
       let now = Js.Date.now();
       if (frames.pongs > 0) {
@@ -242,7 +239,7 @@ let observe = (~viewer="host", ~timings={outstanding: 0, slowest: 0., interruptN
   frames;
 };
 
-type table = {transport: string, page: P.page, context: P.browserContext, server: Server.child, frames: counts};
+type table = {page: P.page, context: P.browserContext, server: Server.child, frames: counts};
 let deal = "button:text-is('Deal first hand'):enabled";
 let call = ".action-buttons button:has-text('Call'):enabled";
 let reconnect = "role=button[name='Reconnect']";
@@ -272,15 +269,13 @@ let heldShell = page => {
   resolve();
 };
 
-let scenario = (~base=Server.baseUrl, ~override=true, ~transport, browser, server, label, test) =>
+let scenario = (~base=Server.baseUrl, browser, server, label, test) =>
   using(P.newContext(browser), P.closeContext, context => {
-    let label = transport ++ " " ++ label;
     Js.log("[RUN] " ++ label);
     let* page = P.newPageInContext(context);
     let frames = observe(page);
     let errors = ref(0);
     P.onPageError(page, "pageerror", _ => errors := errors^ + 1);
-    let* () = override ? init(page, value => setItem("poker.transport", value), transport) : resolve();
     let* () = P.addInitScriptFile(page, {"path": "demos/poker/tests/browser/generated/poker-probe.js"});
     let hold = BrowserTestUtils.includes(label, "SSR, hydration");
     let* response = P.goto(page, base ++ (hold ? "/?hold" : ""));
@@ -293,9 +288,9 @@ let scenario = (~base=Server.baseUrl, ~override=true, ~transport, browser, serve
       fixture(page, "release");
     } else {resolve()};
     let* _ = wait(page, deal);
-    check(frames.sockets == 1 && frames.socketPath == transport
-      && frames.attaches == (transport == "bridge" ? 0 : 1), "wrong transport path or admission");
-    let* () = test({transport, page, context, server, frames})
+    check(frames.sockets == 1 && String.ends_with(frames.socketPath, ~suffix="/_events")
+      && frames.attaches == 1, "wrong socket path or admission");
+    let* () = test({page, context, server, frames})
       |> catch(error => {
         assertPrompt(frames.timings);
         Js.log4("actions / views / rejections", frames.actions, frames.states, frames.rejected);
@@ -314,18 +309,16 @@ let startHand = page => {
   resolve();
 };
 
-let mounted = (browser, server, transport, label) =>
+let mounted = (browser, server, label) =>
   using(PokerMount.start(), PokerMount.stop, edge =>
-    scenario(~base=edge.base, ~transport, browser, server, label, ({page, frames, _}) => {
+    scenario(~base=edge.base, browser, server, label, ({page, frames, _}) => {
       let* () = startHand(page);
       let* _ = wait(page, call);
-      let resync = transport == "resync";
       check(!edge.outside, "request escaped the poker mount");
       check(edge.refused == [], "non-GET request through the poker mount");
       check(List.mem("/app.js", edge.paths) && List.mem("/style.css", edge.paths), "missing mounted assets");
-      /* The bridge upgrades directly; only the store probes readiness. */
-      check(List.mem("/readyz", edge.paths) == resync, "unexpected mounted readiness traffic");
-      check(edge.upgrades == [resync ? "/_events" : "/api/poker/stream"] && frames.actions == 1,
+      check(List.mem("/readyz", edge.paths), "missing mounted readiness probe");
+      check(edge.upgrades == ["/_events"] && frames.actions == 1,
         "expected one stripped upgrade and one confirmed deal");
       resolve();
     })
@@ -339,7 +332,7 @@ let smoke = ({page, server, frames, _}) => {
   Server.pause(server);
   let states = frames.states;
   let* () = P.click(page, call);
-  let* () = if (frames.attaches > 0) {P.click(page, call)} else {resolve()};
+  let* () = P.click(page, call);
   let* () = sleep(350);
   let* pending = stack();
   check(frames.actions == 2 && states == frames.states && before == pending, "unconfirmed call changed chips");
@@ -361,7 +354,7 @@ let assertLost = (page, ~focused=false, ()) => {
   } else {resolve()};
 };
 
-let recover = ({page, frames, server, transport, _}, ~focused=false, ()) => {
+let recover = ({page, frames, server, _}, ~focused=false, ()) => {
   let* _ = wait(page, disconnected);
   let* () = assertLost(page, ~focused, ());
   let actions = frames.actions;
@@ -373,7 +366,7 @@ let recover = ({page, frames, server, transport, _}, ~focused=false, ()) => {
   let* _ = wait(page, deal);
   let* () = sleep(500);
   let sockets = frames.sockets;
-  check(frames.actions == actions && (transport == "bridge" ? sockets == 2 : frames.attaches == 2),
+  check(frames.actions == actions && frames.attaches == 2,
     "replayed action or extra binding on reconnect");
   let* () = startHand(page);
   /* Also cover retries deferred until it is our turn on the new hand. */
@@ -384,9 +377,7 @@ let recover = ({page, frames, server, transport, _}, ~focused=false, ()) => {
   resolve();
 };
 
-let idleHeartbeat = ({page, frames, server, transport, _}) => {
-  /* Several failures end on the same disconnected screen. Require the
-     client's own heartbeat verdict, not just a disconnect in the window. */
+let idleHeartbeat = ({page, frames, server, _}) => {
   let pingTimeout = ref(false);
   P.onConsole(page, "console", message =>
     if (BrowserTestUtils.includes(P.text(message), "Ping timeout")) {pingTimeout := true}
@@ -406,7 +397,7 @@ let idleHeartbeat = ({page, frames, server, transport, _}) => {
   Server.resume(server);
   let* () = P.click(page, reconnect);
   let* _ = wait(page, deal);
-  check(transport == "bridge" ? frames.sockets == 2 : frames.attaches == 2, "missing manual recovery");
+  check(frames.attaches == 2, "missing manual recovery");
   resolve();
 };
 
@@ -422,9 +413,7 @@ let silent = (({page, frames, server, _}) as table) => {
   Js.log2("silent from last pong (ms)", elapsed);
   /* The private command deadline precedes the transport deadline. */
   let delay = Js.Date.now() -. submitted;
-  check(frames.actions == 2 && (table.transport == "resync"
-    ? delay >= 4900. && delay < 9000.
-    : frames.lastPong > 0. && elapsed >= 14900. && elapsed < 26000.), "heartbeat or ack window");
+  check(frames.actions == 2 && delay >= 4900. && delay < 9000., "ack window");
   recover(table, ());
 };
 
@@ -473,27 +462,20 @@ let background = (({page, context, server, frames, _}) as table) => {
   recover(table, ());
 };
 
-let expiry = (~slow, {page, frames, transport, _}) => {
+let expiry = (~slow, {page, frames, _}) => {
   let* () = P.click(page, "button:text-is('Play with friends')");
   let* _ = wait(page, "#table-invite");
-  let* views = transport == "bridge" ? resolve(0) : P.evaluate(page, () => loaded);
+  let* views = P.evaluate(page, () => loaded);
   let started = Js.Date.now();
   let* () = slow ? resolve() : P.evaluate(page, () => idle());
   let* _ = P.waitForSelectorWithTimeout(page, idleMessage, ~timeout=slow ? 625000 : 5000);
   let elapsed = Js.Date.now() -. started;
-  let* () = if (transport == "bridge") {
-    let* code = P.evaluate(page, () => closeCode);
-    check(code == 4001, "not player-idle close");
-    resolve();
-  } else {
-    let* () = until(() => {
-      let* updates = P.evaluate(page, () => loaded);
-      resolve(updates > views);
-    }, 100, "no new poker-status result reached the query consumer after idle");
-    check(frames.sockets == 1 && views > 0 && frames.publicViews > views && frames.attaches == 2,
-      "idle ended sibling query or retried");
-    resolve();
-  };
+  let* () = until(() => {
+    let* updates = P.evaluate(page, () => loaded);
+    resolve(updates > views);
+  }, 100, "no new poker-status result reached the query consumer after idle");
+  check(frames.sockets == 1 && views > 0 && frames.publicViews > views && frames.attaches == 2,
+    "idle ended sibling query or retried");
   if (slow) {
     Js.log3("seated idle elapsed ms / pongs", elapsed, frames.pongs);
     Js.log2("maximum original socket pong gap (ms)", frames.maxPongGap);
@@ -504,7 +486,7 @@ let expiry = (~slow, {page, frames, transport, _}) => {
   assertLost(page, ());
 };
 
-let persisted = ({page, server, frames, transport, _}) => {
+let persisted = ({page, server, frames, _}) => {
   let* () = P.click(page, "button:text-is('Play with friends')");
   let invite = () => inputValue(P.locator(page, "#table-invite"));
   let* before = invite();
@@ -547,19 +529,18 @@ let persisted = ({page, server, frames, transport, _}) => {
   let* restored = cards();
   let* restoredHistory = BrowserTestUtils.textOrEmpty(page, ".rr-log");
   check(BrowserTestUtils.includes(restoredHistory, history), "action history lost on restore");
-  check(original == restored && frames.actions == (transport == "bridge" ? 3 : 2), "hand changed or action replayed");
+  check(original == restored && frames.actions == 2, "hand changed or action replayed");
   resolve();
 };
 
 /* Three players: the first button times out, the other two complete
    hand one, and the button misses the next natural big blind. */
-let bank = ({page, context, transport, frames, _}) => {
+let bank = ({page, context, frames, _}) => {
   let* () = P.click(page, "button:text-is('Play with friends')");
   let* url = inputValue(P.locator(page, "#table-invite"));
   let guest = () => {
     let* other = P.newPageInContext(context);
     let _ = observe(~timings=frames.timings, ~viewer="guest", other);
-    let* () = init(other, value => setItem("poker.transport", value), transport);
     let* _ = P.goto(other, url);
     let* _ = wait(other, ".next-hand-status:has-text('Waiting for the host')");
     resolve(other);
@@ -618,13 +599,12 @@ let events = ({page, _}) => {
   resolve();
 };
 
-let shared = (~persisted=false, ~guest, ~sameContext, browser, {page, context, frames, transport, _}) => {
+let shared = (~persisted=false, ~sameContext, browser, {page, context, frames, _}) => {
   let* () = P.click(page, "button:text-is('Play with friends')");
   let* url = inputValue(P.locator(page, "#table-invite"));
   let join = guestContext => {
     let* other = P.newPageInContext(guestContext);
     let otherFrames = observe(~timings=frames.timings, ~viewer="guest", other);
-    let* () = init(other, value => setItem("poker.transport", value), guest);
     let* () = P.addInitScriptFile(other, {"path": "demos/poker/tests/browser/generated/poker-probe.js"});
     let* _ = P.goto(other, url);
     let* _ = wait(other, ".next-hand-status:has-text('Waiting for the host')");
@@ -649,8 +629,8 @@ let shared = (~persisted=false, ~guest, ~sameContext, browser, {page, context, f
       let* visitorSeen = BrowserTestUtils.textOrEmpty(page, ".seat:not(.seat-0) .stack");
       check(host == hostSeen && visitor == visitorSeen && host != visitor, "inconsistent blind stacks");
       check(frames.sockets == 1 && otherFrames.sockets == 1
-        && frames.attaches == (transport == "resync" ? 1 + round : 0)
-        && otherFrames.attaches == (guest == "resync" ? round : 0), "wrong socket or binding count");
+        && frames.attaches == 1 + round
+        && otherFrames.attaches == round, "wrong socket or binding count");
       let* () = P.click(page, ".action-buttons .raise-action:enabled");
       let* _ = wait(other, call);
       let* raised = stack(page, "0");
@@ -684,7 +664,6 @@ let duringAdmission = ({page, context, _}) => {
   let* url = inputValue(P.locator(page, "#table-invite"));
   let* guest = P.newPageInContext(context);
   let frames = observe(~viewer="guest", guest);
-  let* () = init(guest, value => setItem("poker.transport", value), "resync");
   let* () = P.addInitScriptFile(guest, {"path": "demos/poker/tests/browser/generated/poker-probe.js"});
   let* _ = P.goto(guest, Server.baseUrl ++ "/?hold");
   let* () = heldShell(guest);
@@ -741,7 +720,7 @@ let switchDuringDeal = (~host, {page, frames, _}) => {
   resolve();
 };
 
-let inviteFromSeat = (~shared, ~restore, {page, transport, frames, _}) => {
+let inviteFromSeat = (~shared, ~restore, {page, frames, _}) => {
   let* () = if (shared) {
     let* () = P.click(page, "button:text-is('Play with friends')");
     let* _ = wait(page, "#table-invite");
@@ -765,7 +744,7 @@ let inviteFromSeat = (~shared, ~restore, {page, transport, frames, _}) => {
   let attaches = frames.attaches;
   let* () = followInvite(page);
   let* () = if (restore) {
-    let* () = transport == "resync" ? stripped(page) : resolve();
+    let* () = stripped(page);
     fixture(page, "release");
   } else {resolve()};
   let* () = stripped(page);
@@ -774,58 +753,41 @@ let inviteFromSeat = (~shared, ~restore, {page, transport, frames, _}) => {
   let* shown = count(P.locator(page, ".status-bar:has-text('" ++ notice ++ "')"));
   let* saved = stored();
   check(saved == original && frames.attaches == attaches && shown == 1,
-    "refused switch lost the seat, sent another attach or changed the bridge notice");
+    "refused switch lost the seat, sent another attach or changed the notice");
   let* _ = wait(page, shared ? "#table-invite" : call);
   resolve();
 };
 
-let deniedFromLobby = ({page, transport, frames, _}) => {
+let deniedFromLobby = ({page, frames, _}) => {
   let* () = followInvite(page);
   let* () = stripped(page);
-  if (transport == "bridge") {
-    let* _ = wait(page, ".status-bar:has-text('This table link has expired.')");
-    let* _ = wait(page, deal);
-    resolve();
-  } else {
-    let* _ = wait(page, ".next-hand-status:has-text('Invalid table link')");
-    let* () = shellRecovery(page);
-    check(frames.attaches == 2, "denied join retried itself");
-    let* () = P.click(page, reconnect);
-    let* _ = wait(page, deal);
-    check(frames.restores == 0 && frames.attaches == 3, "expected a fresh lobby on explicit reconnect");
-    resolve();
-  };
+  let* _ = wait(page, ".next-hand-status:has-text('Invalid table link')");
+  let* () = shellRecovery(page);
+  check(frames.attaches == 2, "denied join retried itself");
+  let* () = P.click(page, reconnect);
+  let* _ = wait(page, deal);
+  check(frames.restores == 0 && frames.attaches == 3, "expected a fresh lobby on explicit reconnect");
+  resolve();
 };
 
 /* A different document has no confirmed table yet. Its fragment wins
    over restore, but a denial is not a revocation of the stored seat. */
-/* A saved solo lobby is not restorable: PokerSolo requires handNumber > 0.
-   On initial navigation the bridge forgets the old seat before trying
-   the invite. Resync deliberately keeps it for an explicit Reconnect. */
-let deniedWithSeat = ({page, frames, transport, _}) => {
+let deniedWithSeat = ({page, frames, _}) => {
   let* () = startHand(page);
   let* _ = wait(page, call);
   let stored = () => P.evaluate(page, () => getItem("poker.session.v1"));
   let* original = stored();
   check(Js.Null.toOption(original) != None, "no saved hand before admission");
   let* _ = P.goto(page, Server.baseUrl ++ "/?denied#table=" ++ String.make(24, 'X'));
-  if (transport == "bridge") {
-    let* _ = wait(page, ".status-bar:has-text('This table link has expired.')");
-    let* _ = wait(page, deal);
-    let* saved = stored();
-    check(Js.Null.toOption(saved) == None && frames.restores == 0, "bridge did not discard the previous seat");
-    resolve();
-  } else {
-    let* _ = wait(page, ".next-hand-status:has-text('Invalid table link')");
-    let* () = shellRecovery(page);
-    let* saved = stored();
-    check(saved == original && frames.attaches == 2 && frames.restores == 0,
-      "denied admission forgot or automatically restored the saved hand");
-    let* () = P.click(page, reconnect);
-    let* _ = wait(page, hand);
-    check(frames.attaches == 3 && frames.restores == 1, "expected a single manual restore");
-    resolve();
-  };
+  let* _ = wait(page, ".next-hand-status:has-text('Invalid table link')");
+  let* () = shellRecovery(page);
+  let* saved = stored();
+  check(saved == original && frames.attaches == 2 && frames.restores == 0,
+    "denied admission forgot or automatically restored the saved hand");
+  let* () = P.click(page, reconnect);
+  let* _ = wait(page, hand);
+  check(frames.attaches == 3 && frames.restores == 1, "expected a single manual restore");
+  resolve();
 };
 
 let refused = ({page, context, _}) => {
@@ -837,7 +799,6 @@ let refused = ({page, context, _}) => {
     let* tab = P.newPageInContext(context);
     let frames = observe(~viewer="copy", tab);
     let* () = init(tab, value => {
-      setItem("poker.transport", "resync");
       setItem("poker.session.v1", value);
     }, secret);
     let* _ = P.goto(tab, Server.baseUrl);
@@ -893,93 +854,65 @@ let verifyAdmission = () => {
 let run = browser => {
   verifyAdmission();
   verifyWatchdog();
-  let selected = (transport, name) =>
-    switch (Js.Dict.get(TestServer.env, "POKER_BROWSER_FILTER")) {
-    | Some(filter) => BrowserTestUtils.includes(transport ++ " " ++ name, filter)
-    | None => true
+  let filter = Js.Dict.get(TestServer.env, "POKER_BROWSER_FILTER");
+  let matches = ref(0);
+  let selected = name =>
+    switch (filter) {
+    | Some(value) when !BrowserTestUtils.includes(name, value) => false
+    | _ => incr(matches); true
     };
   let label = "mounted assets, readiness, upgrade and deal";
-  let* () = if (selected("bridge", label) || selected("resync", label)) {
-    using(Server.start(~mount=PokerMount.prefix, None), Server.stop, server => {
-      let test = transport => selected(transport, label) ? mounted(browser, server, transport, label) : resolve();
-      let* () = test("bridge");
-      test("resync");
-    });
+  let* () = if (selected(label)) {
+    using(Server.start(~mount=PokerMount.prefix, None), Server.stop, server =>
+      mounted(browser, server, label));
   } else {resolve()};
-  let scenario = (~override=true, ~transport, browser, server, name, run) =>
-    selected(transport, name) ? scenario(~override, ~transport, browser, server, name, run) : resolve();
-  let rollout = (server, label, default) => {
-    let run = (~override=true, transport) =>
-      scenario(~transport, ~override, browser, server,
-        "rollout " ++ label ++ (override ? " overridden by " ++ transport : " without override"),
-        _ => resolve());
-    let* () = run(~override=false, default);
-    let* () = run("bridge");
-    run("resync");
-  };
-  let checkDefault = (value, expected) =>
-    if (selected("resync", "rollout " ++ value) || selected("bridge", "rollout " ++ value)) {
-      using(Server.start(~transport=value, None), Server.stop, server => rollout(server, value, expected));
-    } else {resolve()};
-  let* () = checkDefault("resync", "resync");
-  let* () = checkDefault("unknown", "bridge");
+  let test = (server, name, run) =>
+    selected(name) ? scenario(browser, server, name, run) : resolve();
   let* () = using(Server.start(None), Server.stop, server => {
-    let* () = rollout(server, "unset", "bridge");
-    let runFor = transport => {
-      let test = (name, run) => scenario(~transport, browser, server, name, run);
-      let* () = test("SSR, hydration and confirmed chips", smoke);
-      let* () = test("denied invite from lobby", deniedFromLobby);
-      let* () = test("invite from active solo", inviteFromSeat(~shared=false, ~restore=false));
-      let* () = test("invite from shared lobby", inviteFromSeat(~shared=true, ~restore=false));
-      let* () = test("two viewers, betting, restart and leave", shared(~guest=transport, ~sameContext=false, browser));
-      let* () = if (transport == "resync") {
-        let* () = test("mixed same-origin tabs", shared(~guest="bridge", ~sameContext=true, browser));
-        let* () = test("invite during admission", duringAdmission);
-        let* () = test("host during pending Deal", switchDuringDeal(~host=true));
-        let* () = test("invite during pending Deal", switchDuringDeal(~host=false));
-        let* () = test("invalid invite", invalid);
-        let* () = test("stale second click", expiredTurn);
-        test("same-hand events and duplicate batches", events);
-      } else {resolve()};
-      let* () = test("time bank, missed blind return and replay", bank);
-      let* () = test("idle heartbeat stops with Dream", idleHeartbeat);
-      let* () = test("silent server with action in flight", silent);
-      let* () = test("reconnect focus replaces empty-stack dialog", felted);
-      let* () = test("frozen tab with action in flight", background);
-      let* () = test("idle close event fixture", expiry(~slow=false));
-      if (Js.Dict.get(TestServer.env, "POKER_BROWSER_SLOW") == Some("1")) {
-        test("ten-minute player idle with transport heartbeat", expiry(~slow=true));
-      } else {resolve()};
-    };
-    let* () = runFor("resync");
-    runFor("bridge");
+    let test = test(server);
+    let* () = test("SSR, hydration and confirmed chips", smoke);
+    let* () = test("denied invite from lobby", deniedFromLobby);
+    let* () = test("invite from active solo", inviteFromSeat(~shared=false, ~restore=false));
+    let* () = test("invite from shared lobby", inviteFromSeat(~shared=true, ~restore=false));
+    let* () = test("two viewers, betting, restart and leave", shared(~sameContext=false, browser));
+    let* () = test("same-origin tabs", shared(~sameContext=true, browser));
+    let* () = test("invite during admission", duringAdmission);
+    let* () = test("host during pending Deal", switchDuringDeal(~host=true));
+    let* () = test("invite during pending Deal", switchDuringDeal(~host=false));
+    let* () = test("invalid invite", invalid);
+    let* () = test("stale second click", expiredTurn);
+    let* () = test("same-hand events and duplicate batches", events);
+    let* () = test("time bank, missed blind return and replay", bank);
+    let* () = test("idle heartbeat stops with Dream", idleHeartbeat);
+    let* () = test("silent server with action in flight", silent);
+    let* () = test("reconnect focus replaces empty-stack dialog", felted);
+    let* () = test("frozen tab with action in flight", background);
+    let* () = test("idle close event fixture", expiry(~slow=false));
+    if (Js.Dict.get(TestServer.env, "POKER_BROWSER_SLOW") == Some("1")) {
+      test("ten-minute player idle with transport heartbeat", expiry(~slow=true));
+    } else {resolve()};
   });
-  switch (Server.database()) {
+  let* () = switch (Server.database()) {
   | None => resolve()
   | Some(_) as db => using(Server.start(db), Server.stop, server => {
-      let invites = transport => {
-        let test = (shared, restore) => scenario(~transport, browser, server,
-          "invite " ++ (restore ? "during persisted " : "from persisted ")
-          ++ (shared ? "shared" : "solo") ++ (restore ? " restore" : " seat"),
-          inviteFromSeat(~shared, ~restore));
-        let* () = test(false, false);
-        let* () = test(false, true);
-        let* () = test(true, false);
-        test(true, true);
-      };
-      let* () = invites("bridge");
-      let* () = invites("resync");
-      let* () = scenario(~transport="bridge", browser, server, "denied invite with saved seat", deniedWithSeat);
-      let* () = scenario(~transport="resync", browser, server, "denied invite with saved seat", deniedWithSeat);
-      let* () = scenario(~transport="resync", browser, server, "persisted double replacement",
-        shared(~persisted=true, ~guest="resync", ~sameContext=false, browser));
-      let test = transport => scenario(~transport, browser, server, "persisted host, explicit leave and solo hand", persisted);
-      let* () = test("bridge");
-      let* () = test("resync");
-      let* () = scenario(~transport="resync", browser, server, "busy and revoked restore", refused);
-      scenario(~transport="resync", browser, server, "committed call without ack", ackLoss);
+      let test = test(server);
+      let invite = (shared, restore) => test(
+        "invite " ++ (restore ? "during persisted " : "from persisted ")
+        ++ (shared ? "shared" : "solo") ++ (restore ? " restore" : " seat"),
+        inviteFromSeat(~shared, ~restore));
+      let* () = invite(false, false);
+      let* () = invite(false, true);
+      let* () = invite(true, false);
+      let* () = invite(true, true);
+      let* () = test("denied invite with saved seat", deniedWithSeat);
+      let* () = test("persisted double replacement", shared(~persisted=true, ~sameContext=false, browser));
+      let* () = test("persisted host, explicit leave and solo hand", persisted);
+      let* () = test("busy and revoked restore", refused);
+      test("committed call without ack", ackLoss);
     })
   };
+  check(matches^ > 0, "POKER_BROWSER_FILTER matched no poker scenarios");
+  resolve();
 };
 
 using(P.launch(P.chromium, P.makeLaunchOptions(~headless=true, ())), P.close, run)

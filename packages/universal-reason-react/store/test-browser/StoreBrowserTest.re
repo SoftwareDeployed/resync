@@ -920,32 +920,6 @@ let testQueryCacheKeepsHydratedQueryWithoutTransport = () => {
 
 module Socket = RealtimeClient.Socket;
 
-let testSessionHeartbeat = () => {
-  let state = Socket.getOrCreateState(~eventUrl="/test-session", ~baseUrl="");
-  let frames = ref(0);
-  let disconnects = ref(0);
-  let stream: Socket.stream = {
-    onFrame: _ => incr(frames),
-    onDisconnect: _ => incr(disconnects),
-  };
-  state.stream = Some(stream);
-  state.connectionState.last_pong = 0.0;
-  Socket.receiveFrame(state, {|{"type":"state"}|});
-  let silent = state.connectionState.last_pong == 0.0;
-  Socket.receiveFrame(state, {|{ "type" : "pong" }|});
-  let alive = state.connectionState.last_pong > 0.0;
-  Socket.finishStream(state, 1006);
-  Socket.finishStream(state, 1006);
-  BrowserTestUtils.assertTrue(
-    ~label="Session heartbeat separates game frames from pongs and disconnects once",
-    silent && alive && frames^ == 1 && disconnects^ == 1
-    && !Socket.heartbeatExpired(15000.0, 0.0)
-    && Socket.heartbeatExpired(20000.0, 0.0)
-    && Socket.InternalForTests.activeStateCount() == 0,
-    ~details="Invalid heartbeat timeout, frame routing, or cleanup",
-  );
-};
-
 module Mux = RealtimeClientMultiplexed.Multiplexed;
 
 let testSharedOwner = () => {
@@ -972,12 +946,17 @@ let testSharedOwner = () => {
   let table = subscribe(owner, "seat:table");
   let query = subscribe(owner, "history");
   let _ = subscribe(independent, "history");
+  owner.owner.connectionState.last_pong = 0.;
   Socket.receiveFrame(owner.owner, "malformed");
   Socket.receiveFrame(owner.owner, {|{"type":"batch","messages":[
     {"type":"snapshot","channel":"table","payload":{}},
     {"type":"patch","channel":"history","payload":{}},
     {"type":"ack","channel":"table","actionId":"1","status":"ok"}
   ]}|});
+  let silent = owner.owner.connectionState.last_pong == 0.;
+  Socket.receiveFrame(owner.owner, {|{ "type" : "pong" }|});
+  let heartbeat = silent && owner.owner.connectionState.last_pong > 0.
+    && !Socket.heartbeatExpired(15000., 0.) && Socket.heartbeatExpired(20000., 0.);
   Mux.unsubscribe(owner, table);
   Mux.unsubscribe(owner, table);
   let peerSurvived = !owner.owner.isClosing && Hashtbl.length(owner.handles) == 1;
@@ -993,8 +972,8 @@ let testSharedOwner = () => {
   BrowserTestUtils.assertTrue(
     ~label="Scoped subscriptions survive peer release and disconnect once",
     snapshots^ == 1 && updates^ == 2 && acks^ == 0 && closes^ == 1
-    && peerSurvived && isolated && independent.owner.probe.canceled,
-    ~details="Channel fanout, isolation, or manual close policy regressed",
+    && heartbeat && peerSurvived && isolated && independent.owner.probe.canceled,
+    ~details="Heartbeat, channel fanout, isolation, or manual close policy regressed",
   );
 };
 
@@ -1681,7 +1660,6 @@ let run = () => {
   |> then_(_ => testQueryCacheErrorsUncachedQueryWithoutTransport())
   |> then_(_ => testQueryCacheKeepsHydratedQueryWithoutTransport())
   |> then_(_ => testRealtimeClientKeepsStatesPerUrl())
-  |> then_(_ => testSessionHeartbeat())
   |> then_(_ => testSharedOwner())
   |> then_(_ => testHydratedProvidersPreserveOuterToInnerOrder())
   |> then_(_ => testWhenIdleWaitsForPendingActionSettlement())

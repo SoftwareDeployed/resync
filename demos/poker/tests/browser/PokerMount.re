@@ -11,18 +11,19 @@ type upstream;
 type socket;
 type buffer;
 [@mel.module "node:http"] external create: ((request, response) => unit) => server = "createServer";
+[@mel.get] external requestMethod: request => string = "method";
 [@mel.get] external url: request => string = "url";
-[@mel.get] external method_: request => string = "method";
 [@mel.get] external headers: request => headers = "headers";
 [@mel.get] external raw: request => array(string) = "rawHeaders";
 [@mel.get] external status: request => int = "statusCode";
 [@mel.module "node:http"] external get: (string, {. "headers": headers}, request => unit) => upstream = "get";
+[@mel.send] external rejectMethod: (response, int) => unit = "writeHead";
 [@mel.send] external writeHead: (response, int, headers) => unit = "writeHead";
-[@mel.send] external writeStatus: (response, int) => unit = "writeHead";
 [@mel.send] external finish: response => unit = "end";
 [@mel.send] external pipeResponse: (request, response) => unit = "pipe";
 [@mel.send] external upgrade: (server, string, (request, socket, buffer) => unit) => unit = "on";
 [@mel.module "node:net"] external connect: (int, string) => socket = "connect";
+[@mel.send] external endSocket: (socket, string) => unit = "end";
 [@mel.send] external write: (socket, string) => unit = "write";
 [@mel.send] external writeHeadBytes: (socket, buffer) => unit = "write";
 [@mel.send] external pipe: (socket, socket) => unit = "pipe";
@@ -35,11 +36,11 @@ type buffer;
 type t = {
   server,
   base: string,
+  mutable refused: list(string),
   mutable paths: list(string),
   mutable upgrades: list(string),
   mutable sockets: list(socket),
   mutable outside: bool,
-  mutable refused: list(string),
 };
 
 let start = () => make((~resolve, ~reject) => {
@@ -56,13 +57,11 @@ let start = () => make((~resolve, ~reject) => {
   };
   let server = create((req, response) => switch (strip(req)) {
   | None => finish(response)
-  | Some(_) when method_(req) != "GET" =>
-    /* An edge keeps the verb. Refuse it here, so a request that changed
-       its method cannot pass by being forwarded as a GET. */
+  | Some(_) when requestMethod(req) != "GET" =>
     let edge = Option.get(state^);
-    edge.refused = [method_(req), ...edge.refused];
-    writeStatus(response, 405);
-    finish(response);
+    edge.refused = [requestMethod(req), ...edge.refused];
+    rejectMethod(response, 405);
+    finish(response)
   | Some(path) =>
     let edge = Option.get(state^);
     edge.paths = [path, ...edge.paths];
@@ -74,6 +73,10 @@ let start = () => make((~resolve, ~reject) => {
   });
   upgrade(server, "upgrade", (req, browser, head) => switch (strip(req)) {
   | None => destroy(browser)
+  | Some(_) when requestMethod(req) != "GET" =>
+    let edge = Option.get(state^);
+    edge.refused = [requestMethod(req), ...edge.refused];
+    endSocket(browser, "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")
   | Some(path) =>
     let edge = Option.get(state^);
     let dream = connect(PokerTestServer.port, loopback);
@@ -95,7 +98,7 @@ let start = () => make((~resolve, ~reject) => {
   once(server, "error", () => reject(. Failure("Cannot bind poker test proxy")));
   listen(server, 0, loopback, () => {
     let base = "http://" ++ loopback ++ ":" ++ string_of_int(address(server)##port) ++ prefix ++ "/";
-    let edge = {server, base, paths: [], upgrades: [], sockets: [], outside: false, refused: []};
+    let edge = {server, base, refused: [], paths: [], upgrades: [], sockets: [], outside: false};
     state := Some(edge);
     resolve(. edge);
   });

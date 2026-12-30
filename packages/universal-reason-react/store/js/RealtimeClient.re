@@ -337,9 +337,6 @@ module Socket = {
     mutable last_pong: float,
   };
 
-  /* An ordered session stream uses the same transport as query subscriptions,
-     but its server negotiates sessions instead of select/unsubscribe frames. */
-  type stream = {onFrame: StoreJson.json => unit, onDisconnect: int => unit};
   type closeEvent;
   [@mel.get] external closeCode: closeEvent => int = "code";
 
@@ -355,7 +352,6 @@ module Socket = {
   type multiplexed_state = {
     key: string,
     mutable websocket: option(websocket),
-    mutable stream: option(stream),
     mutable probe: ready_probe,
     mutable openingTimeoutId: option(int),
     mutable unlisten: unit => unit,
@@ -384,7 +380,6 @@ module Socket = {
   let createOwner = (~key, ~eventUrl, ~baseUrl) => {
     key, eventUrl, baseUrl,
     websocket: None,
-    stream: None,
     probe: newProbe(),
     openingTimeoutId: None,
     unlisten: () => (),
@@ -719,7 +714,6 @@ module Socket = {
       | None => ()
       }
     | Some("pong") => updateLastPong(state)
-    | _ when state.stream != None => Option.iter(stream => stream.onFrame(json), state.stream)
     | Some("ack") => routeAck(state, json)
     | Some(kind) =>
       let channel = Option.bind(
@@ -742,15 +736,6 @@ module Socket = {
     };
   };
 
-  let finishStream = (state, code) =>
-    switch (state.stream) {
-    | None => ()
-    | Some(stream) =>
-      state.stream = None;
-      release(state);
-      stream.onDisconnect(code);
-    };
-
   let hasSubscriptions = state =>
     Js.Dict.entries(state.subscriptions)
     ->Js.Array.some(~f=((_, callbacks)) => Array.length(activeCallbacks(callbacks)) > 0);
@@ -772,7 +757,7 @@ module Socket = {
   let heartbeatExpired = (lastPing, lastPong) => lastPing -. lastPong > pingTimeoutMs;
 
   let receiveFrame = (state, data) => {
-    if (state.stream == None && !state.manual && !state.shared) {updateLastPong(state)};
+    if (!state.manual && !state.shared) {updateLastPong(state)};
     switch (StoreJson.tryParse(data)) {
     | Some(json) => safely(() => routeMessage(state, json))
     | None => ()
@@ -784,26 +769,22 @@ module Socket = {
   let rec disconnected = (state, code) =>
     if (!state.isClosing) {
       state.closeCode = code;
-      switch (state.stream) {
-      | Some(_) => finishStream(state, code)
-      | None =>
-        disposeState(state);
-        let subs = Js.Dict.entries(state.subscriptions);
-        /* Install the single retry before invoking user code. A reentrant
-           join shares it; a reentrant last release cancels it. */
-        if (!state.manual && subs->Js.Array.some(~f=((_, callbacks)) =>
-          callbacks->Js.Array.some(~f=cb => !cb.disposed^ && cb.recovery == Automatic)
-        )) {
-          state.reconnectTimeoutId = Some(setTimeout(() => {
-            state.reconnectTimeoutId = None;
-            state.isClosing = false;
-            connect(state);
-          }, 1000));
-        };
-        subs->Js.Array.forEach(~f=((_, callbacks)) =>
-          callbacks->Js.Array.forEach(~f=notifyClosed)
-        );
+      disposeState(state);
+      let subs = Js.Dict.entries(state.subscriptions);
+      /* Install the single retry before invoking user code. A reentrant
+         join shares it; a reentrant last release cancels it. */
+      if (!state.manual && subs->Js.Array.some(~f=((_, callbacks)) =>
+        callbacks->Js.Array.some(~f=cb => !cb.disposed^ && cb.recovery == Automatic)
+      )) {
+        state.reconnectTimeoutId = Some(setTimeout(() => {
+          state.reconnectTimeoutId = None;
+          state.isClosing = false;
+          connect(state);
+        }, 1000));
       };
+      subs->Js.Array.forEach(~f=((_, callbacks)) =>
+        callbacks->Js.Array.forEach(~f=notifyClosed)
+      );
     }
 
   and connect = state => {
@@ -877,7 +858,7 @@ module Socket = {
               state.pingIntervalId = Some(setInterval(sendPing, Float.to_int(pingIntervalMs)));
               /* Opt into the server's heartbeat lease before a session can
                  acquire a seat, even if the very first interval is missed. */
-              if (state.stream != None || state.manual || state.shared) {
+              if (state.manual || state.shared) {
                 sendFrame(state, pingFrameString())->ignore;
                 updateLastPing(state);
               };
@@ -917,41 +898,7 @@ module Socket = {
             };
           });
         };
-      switch (state.stream) {
-      | Some(_) => openSocket()
-      | None => openWhenReady(probe, href, openSocket)
-      };
-    };
-  };
-
-  type stream_handle = {
-    ready: unit => bool,
-    sendText: string => unit,
-    close: unit => unit,
-  };
-
-  let openStream = (~eventUrl, ~onFrame, ~onDisconnect): stream_handle => {
-    let state = getOrCreateState(~eventUrl, ~baseUrl="");
-    if (state.stream != None || Array.length(Js.Dict.keys(state.subscriptions)) > 0) {
-      invalid_arg("RealtimeClient: endpoint already in use");
-    };
-    state.stream = Some({onFrame, onDisconnect});
-    let close = () =>
-      if (state.stream != None) {
-        state.stream = None;
-        release(state);
-      };
-    try (connect(state)) {
-    | exn => close(); raise(exn)
-    };
-    {
-      ready: () =>
-        switch (state.websocket) {
-        | Some(ws) => ws->WebSocket.readyState == 1
-        | None => false
-        },
-      sendText: frame => sendFrame(state, frame)->ignore,
-      close,
+      openWhenReady(probe, href, openSocket);
     };
   };
 
@@ -996,9 +943,6 @@ module Socket = {
     };
     if (state.manual && state.isClosing) {
       invalid_arg("RealtimeClient: closed manual owner must be replaced");
-    };
-    if (state.stream != None) {
-      invalid_arg("RealtimeClient: endpoint reserved for a session stream");
     };
 
     let callbacks = {

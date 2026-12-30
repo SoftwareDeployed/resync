@@ -46,10 +46,8 @@ let no_store_file root path mime request =
   Dream.set_header response "Cache-Control" "no-store";
   Lwt.return response
 
-let app = EntryServer.app ~resync:(Sys.getenv_opt "POKER_TRANSPORT" = Some "resync") ()
-
 let ssr request =
-  let* response = UniversalRouterDream.handler ~app request in
+  let* response = UniversalRouterDream.handler ~app:EntryServer.app request in
   Dream.set_header response "Content-Type" "text/html; charset=utf-8";
   Dream.set_header response "Cache-Control" "no-store";
   Lwt.return response
@@ -86,6 +84,5 @@ let () =
             else if endpoint = style then endpoint, no_store_file doc_root "Index.re.css" "text/css"
             else endpoint, handler) in
         Server_builder.health_binding :: PokerRealtime.binding realtime :: assets @ RoutesRegistry.bindings
-          ~status:status_handler
-          ~stream:(PokerStream.handler ?store ~configured_model ~configured_key ~upstream_decision) ())
+          ~status:status_handler ())
   |> Server_builder.run

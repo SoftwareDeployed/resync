@@ -61,7 +61,7 @@ type jevLogEntry = {
   handNumber: int,
   street: street,
   actionLabel: string,
-  decision: PokerStreamClient.decision,
+  decision: PokerView.decision,
 };
 
 type connectionState =
@@ -77,7 +77,7 @@ let make = () => {
   let (confirmed, setConfirmed) = React.useState(() => false);
   let (game, setGame) = React.useState(() => PokerEngine.createGame());
   PokerCard.useMotion(game);
-  let (room, setRoom) = React.useState(() => PokerStreamClient.solo);
+  let (room, setRoom) = React.useState(() => PokerView.solo);
   let (history, setHistory) = React.useState(() => PokerHistory.empty);
   let (remote, setRemote) = React.useState(() => (None: option(PokerArchive.source)));
   let archive = React.useMemo2(() => switch (remote) {
@@ -95,7 +95,7 @@ let make = () => {
   let waitingForBlind = room.blindChoice == "wait";
   let postingBlinds = room.blindChoice == "post";
   let postAmount = min(room.missedBlinds, game.players[0].chips);
-  let (clock, setClock) = React.useState(() => (None: option(PokerStreamClient.clock)));
+  let (clock, setClock) = React.useState(() => (None: option(PokerView.clock)));
   let (alerts, setAlerts) = React.useState(() => true);
   let (copyStatus, setCopyStatus) = React.useState(() => "");
   let (betTarget, setBetTarget) = React.useState(() => PokerEngine.bigBlindAmount);
@@ -205,7 +205,7 @@ let make = () => {
           setThinkingSeat(_ => None);
           setMessage(_ => message);
         },
-        state: (next, nextRoom: PokerStreamClient.room) => {
+        state: (next, nextRoom: PokerView.room) => {
           setConfirmed(_ => true);
           let current = gameRef.current;
           setRoom(_ => nextRoom);
@@ -236,15 +236,15 @@ let make = () => {
         },
         clock: value => setClock(_ => value),
         archive: source => setRemote(_ => Some(source)),
-        status: (status: PokerStreamClient.status) => {
+        status: (status: PokerView.status) => {
           persistent := status.persistent;
           setJevStatus(_ => status.available ? Available(status.model, status.showJevDecisions) : Unavailable);
           setOpponentMode(_ => status.opponentMode == "jev" ? JevMode : LocalMode);
           setThinkingSeat(_ => None);
         },
         thinking: seat => setThinkingSeat(_ => Some(seat)),
-        decision: (event: PokerStreamClient.jevDecision) => {
-          if (!persistent^) {pendingJev.current = Some(PokerStreamClient.archiveDecision(event))};
+        decision: (event: PokerView.jevDecision) => {
+          if (!persistent^) {pendingJev.current = Some(PokerView.archiveDecision(event))};
           logJevDecision(event.seat, event.handNumber, event.street, event.actionLabel, event.decision);
           setMessage(_ => "");
         },
@@ -758,7 +758,7 @@ let make = () => {
                       let decision = entry.decision;
                       let handLabel =
                         "Hand " ++ string_of_int(entry.handNumber)
-                        ++ " | " ++ PokerStreamClient.streetName(entry.street);
+                        ++ " | " ++ PokerView.streetName(entry.street);
                       <li key={string_of_int(entry.id)}>
                         <article ariaLabel={game.players[entry.seat].name ++ ", " ++ handLabel ++ ", " ++ entry.actionLabel}>
                           <header className="jev-entry-heading">
