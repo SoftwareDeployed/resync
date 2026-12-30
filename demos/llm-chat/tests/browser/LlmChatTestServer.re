@@ -2,6 +2,13 @@ let defaultPort = 9998;
 
 let baseUrl = "http://127.0.0.1:" ++ Js.Int.toString(defaultPort);
 
+/* The database the suite's own SQL goes to: DB_URL, or the compose default. */
+let dbUrl =
+  switch (Js.Dict.get(TestServer.env, "DB_URL")) {
+  | Some(url) => url
+  | None => "postgres://executor:executor-password@localhost:5432/executor_db"
+  };
+
 let start = () =>
   TestServer.buildAndStart(
     ~buildArgs=[|
@@ -15,7 +22,7 @@ let start = () =>
         "LLM_CHAT_DOC_ROOT=./_build_browser_tests/default/demos/llm-chat/ui/src",
          "SERVER_PORT=" ++ Js.Int.toString(defaultPort),
         "SERVER_INTERFACE=127.0.0.1",
-        "DB_URL=postgres://executor:executor-password@localhost:5432/executor_db",
+        "DB_URL=" ++ dbUrl,
         "./_build_browser_tests/default/demos/llm-chat/server/src/server.exe",
       |],
     ~baseUrl,
