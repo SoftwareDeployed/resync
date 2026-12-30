@@ -549,6 +549,8 @@ module Synced = {
   type queriesConfig('state) = Local.queriesConfig('state);
 
   type broadcast_channel = StoreBroadcast.channel;
+  module Mux = RealtimeClientMultiplexed.Multiplexed;
+  type connection = (Mux.t, Mux.subscription_handle);
 
   [@melange_only]
   external setTimeout: (unit => unit, int) => int = "setTimeout";
@@ -571,8 +573,8 @@ module Synced = {
     type listener_id = StoreEvents.listener_id;
 
     /* Connection state owned by controller */
-    let getConnectionHandle: unit => option(RealtimeClientMultiplexed.Multiplexed.t);
-    let setConnectionHandle: option(RealtimeClientMultiplexed.Multiplexed.t) => unit;
+    let getConnectionHandle: unit => option(connection);
+    let setConnectionHandle: option(connection) => unit;
     let disposeConnectionHandle: unit => unit;
     let getHasOpened: unit => bool;
     let setHasOpened: bool => unit;
@@ -583,6 +585,7 @@ module Synced = {
 
     /* Ack timers */
     let clearAckTimeout: string => unit;
+    let awaitingAck: string => bool;
     let scheduleAckTimeout: (string, unit => unit) => unit;
 
     /* Typed listener registry with queued dispatch */
@@ -602,7 +605,7 @@ module Synced = {
     type listener_id = StoreEvents.listener_id;
 
     /* Connection state */
-    let connectionHandleRef: ref(option(RealtimeClientMultiplexed.Multiplexed.t)) = ref(None);
+    let connectionHandleRef: ref(option(connection)) = ref(None);
     let hasOpenedRef: ref(bool) = ref(false);
 
     let getConnectionHandle = () => connectionHandleRef.contents;
@@ -610,8 +613,8 @@ module Synced = {
 
     let disposeConnectionHandle = () => {
       switch (connectionHandleRef.contents) {
-      | Some(handle) =>
-        RealtimeClientMultiplexed.Multiplexed.dispose(handle);
+      | Some((handle, _)) =>
+        Mux.dispose(handle);
         connectionHandleRef := None;
       | None => ()
       };
@@ -627,6 +630,8 @@ module Synced = {
 
     /* Ack timers */
     let timers: Hashtbl.t(string, int) = Hashtbl.create(8);
+
+    let awaitingAck = actionId => Hashtbl.mem(timers, actionId);
 
     let clearAckTimeout = actionId => {
       switch (Hashtbl.find_opt(timers, actionId)) {
@@ -753,7 +758,6 @@ module Synced = {
   };
 
   module MakeWithPolicy = (Schema: PolicySchema) => {
-    module Mux = RealtimeClientMultiplexed.Multiplexed;
     let privateOnline = switch (Schema.policy) {
     | OfflineFirst => false
     | PrivateOnline(_) => true
@@ -799,9 +803,6 @@ module Synced = {
     let cacheSetState = (record: StoreCache.state_record(state)) =>
       Cache.setState(~storeName=Schema.storeName, record);
 
-    let cacheGetAction = (~id, ()) =>
-      Cache.getAction(~storeName=Schema.storeName, ~id, ());
-
     let cachePutAction = (record: StoreCache.action_record(action)) =>
       Cache.putAction(~storeName=Schema.storeName, record);
 
@@ -810,16 +811,6 @@ module Synced = {
 
     let cacheDeleteActions = (~ids, ()) =>
       Cache.deleteActions(~storeName=Schema.storeName, ~ids, ());
-
-    let shouldAcceptAckForCacheRecord =
-        (cacheRecord: option(StoreCache.action_record(action))) =>
-      switch (cacheRecord) {
-      | Some(record) =>
-        StoreActionLedger.shouldAcceptAck(
-          StoreActionLedger.statusOfString(record.status),
-        )
-      | None => true
-      };
 
     /* Hydration and source state stay outside the controller */
     let sourceRef: ref(option(StoreSource.actions(state))) = ref(None);
@@ -899,19 +890,13 @@ module Synced = {
       rememberSettledActionId(actionId);
     };
 
-    let getActionRecord = (~id, ()) =>
-      switch (Hashtbl.find_opt(pendingActions, id)) {
-      | Some(record) => Js.Promise.resolve(Some(record))
-      | None => cacheGetAction(~id, ())
-      };
-
     /* Emit through the controller for stable snapshot and queued dispatch */
     let emitEvent = (event: store_event) => Controller.emit(event);
 
     /* Command IDs live only until a reply or disconnect. In particular,
        do not put the action (which may contain a credential) in a ledger. */
     let commandSequence = ref(0);
-    let commandChannel = ref(None: option(string));
+    let commandReady = ref(false);
     let commands: Hashtbl.t(string, action) = Hashtbl.create(4);
 
     let settleCommand = (id, outcome) =>
@@ -926,7 +911,7 @@ module Synced = {
       };
 
     let stopCommands = () => {
-      commandChannel := None;
+      commandReady := false;
       commandSequence := 0;
       Hashtbl.iter((id, _) =>
         settleCommand(id, Error("Session ended; command outcome unknown"))->ignore,
@@ -935,14 +920,13 @@ module Synced = {
     };
 
     let sendCommand = (id, action) =>
-      switch (Controller.getConnectionHandle(), commandChannel^) {
-      | (Some(handle), Some(channel)) =>
+      switch (Controller.getConnectionHandle()) {
+      | Some((handle, subscription)) when commandReady^ =>
         let sequence = commandSequence^ + 1;
         let sent = try {
-          let frame = RealtimeClient.commandFrameString(
-            ~channel, ~actionId=id, ~sequence, ~action=Schema.action_to_json(action),
+          Mux.sendCommand(
+            ~subscription, ~actionId=id, ~sequence, ~action=Schema.action_to_json(action), handle,
           );
-          Mux.sendFrame(~frame, handle);
         } {
         | _ => false
         };
@@ -1170,7 +1154,7 @@ module Synced = {
       /* A malformed persisted key cannot be repaired by reconnecting. */
       | _ when !UUID.isValidKey(record.id) => Error("actionId must be a valid UUID")
       | None => Ok(false)
-      | Some(handle) =>
+      | Some((handle, subscription)) =>
         switch (try(Ok(Schema.action_to_json(record.action))) {
                 | error => Error(Printexc.to_string(error))
                 }) {
@@ -1178,7 +1162,8 @@ module Synced = {
         | Ok(payload) =>
           /* A socket can close between readyState and send. Keep the
              durable action pending for reconnect in that case. */
-          try(Ok(RealtimeClientMultiplexed.Multiplexed.sendAction(
+          try(Ok(Mux.sendMutation(
+            ~subscription,
             ~actionId=record.id,
             ~action=payload,
             handle,
@@ -1201,12 +1186,15 @@ module Synced = {
          Leave its ledger row for that scope's next subscription. */
       let currentScope = () =>
         record.scopeKey == Schema.scopeKeyOfState(confirmedStateRef.contents);
-      if (!currentScope() || hasSettledActionId(record.id)) {
+      /* A dispatch's initial ledger write can complete during the very
+         same open that reads it back. Only one path may arm a retry. */
+      if (sourceRef^ == None || !currentScope() || hasSettledActionId(record.id)
+          || Controller.awaitingAck(record.id)) {
         Js.Promise.resolve();
       } else {
         switch (sendToTransport(record)) {
         | Error(message) =>
-          settleAction(~shouldApplySideEffects=currentScope, record.id, Some(record), Error(message))
+          settleAction(~shouldApplySideEffects=currentScope, record, Error(message))
         | Ok(sent) =>
           let status = sent ? StoreActionLedger.Syncing : StoreActionLedger.Pending;
           let nextRecord = {...record, status: StoreActionLedger.statusToString(status)};
@@ -1238,28 +1226,21 @@ module Synced = {
       };
     }
 
-    and settleAction = (~shouldApplySideEffects, actionId, cacheRecord, outcome) => {
-      if (!hasSettledActionId(actionId) && shouldAcceptAckForCacheRecord(cacheRecord)) {
+    and settleAction = (~shouldApplySideEffects, record: StoreCache.action_record(action), outcome) => {
+      let actionId = record.id;
+      if (!hasSettledActionId(actionId)
+          && StoreActionLedger.shouldAcceptAck(StoreActionLedger.statusOfString(record.status))) {
+        Controller.clearAckTimeout(actionId);
         markActionSettledInMemory(actionId);
-        let persist =
-          switch (cacheRecord) {
-          | None => Js.Promise.resolve()
-          | Some(record) =>
-            let (status, error) =
-              switch (outcome) {
-              | Ok(()) => (StoreActionLedger.Acked, None)
-              | Error(message) => (StoreActionLedger.Failed, Some(message))
-              };
-            tryLedgerWrite(() => cachePutAction({
-              ...record,
-              status: StoreActionLedger.statusToString(status),
-              error,
-            }))
-          };
-        persist
+        let (status, error) = switch (outcome) {
+        | Ok(()) => (StoreActionLedger.Acked, None)
+        | Error(message) => (StoreActionLedger.Failed, Some(message))
+        };
+        tryLedgerWrite(() => cachePutAction({
+          ...record, status: StoreActionLedger.statusToString(status), error,
+        }))
         |> Js.Promise.then_(() => {
-             let action = Option.map((r: StoreCache.action_record(action)) => r.action, cacheRecord);
-             finishAction(~shouldApplySideEffects, ~actionId, ~action, outcome);
+             finishAction(~shouldApplySideEffects, ~actionId, ~action=Some(record.action), outcome);
              Js.Promise.resolve();
            });
       } else {
@@ -1283,8 +1264,7 @@ module Synced = {
               settleAction(
                 ~shouldApplySideEffects=() =>
                   record.scopeKey == Schema.scopeKeyOfState(confirmedStateRef.contents),
-                actionId,
-                Some(record),
+                record,
                 Error("Timed out waiting for acknowledgement"),
               );
             };
@@ -1358,29 +1338,43 @@ module Synced = {
     let resumePendingActions = scopeGeneration =>
       switch%platform () {
       | Melange =>
+        let scopeKey = Schema.scopeKeyOfState(confirmedStateRef^);
+        /* Merge one durable scan with live dispatches. Storage can be
+           disabled or unavailable; never depend on a second socket queue. */
         let _ =
-          Js.Promise.then_(
-            records => {
-              StoreActionLedger.sortByEnqueuedAt(records)
-              ->Js.Array.forEach(~f=(record: StoreCache.action_record(action)) =>
-                  if (
-                    isCurrentScopeGeneration(scopeGeneration)
-                    && !hasSettledActionId(record.id)
-                    && StoreActionLedger.shouldSendOnOpen(
-                      StoreActionLedger.statusOfString(record.status),
-                    )
-                  ) {
-                    let _ = sendQueuedRecord(record);
-                    ();
-                  }
-                );
-              Js.Promise.resolve();
-            },
-            cacheGetActionsByScope(
-              ~scopeKey=Schema.scopeKeyOfState(confirmedStateRef.contents),
-              (),
-            ),
-          );
+          cacheGetActionsByScope(~scopeKey, ())
+          |> Js.Promise.catch(_ => Js.Promise.resolve([||]))
+          |> Js.Promise.then_(records => {
+               if (isCurrentScopeGeneration(scopeGeneration)) {
+                 let missing = Hashtbl.copy(pendingActions);
+                 records->Js.Array.forEach(~f=(row: StoreCache.action_record(action)) => {
+                   Hashtbl.remove(missing, row.id);
+                   let status = StoreActionLedger.statusOfString(row.status);
+                   if (StoreActionLedger.isTerminalStatus(status) && Hashtbl.mem(pendingActions, row.id)) {
+                     /* A different tab already settled this row while this
+                        connection was offline. Do not reopen it. */
+                     Controller.clearAckTimeout(row.id);
+                     markActionSettledInMemory(row.id);
+                     let outcome = status == Acked ? Ok(()) :
+                       Error(Option.value(row.error, ~default="Mutation failed"));
+                     finishAction(
+                       ~shouldApplySideEffects=() => isCurrentScopeGeneration(scopeGeneration),
+                       ~actionId=row.id, ~action=Some(row.action), outcome,
+                     );
+                   };
+                 });
+                 let all = Hashtbl.fold((_, row, acc) =>
+                   acc->Js.Array.concat(~other=[|row|]), missing, records);
+                 StoreActionLedger.sortByEnqueuedAt(all)
+                 ->Js.Array.forEach(~f=(row: StoreCache.action_record(action)) =>
+                     if (isCurrentScopeGeneration(scopeGeneration)
+                         && StoreActionLedger.shouldSendOnOpen(StoreActionLedger.statusOfString(row.status))) {
+                       sendQueuedRecord(row)->ignore;
+                     }
+                   );
+               };
+               Js.Promise.resolve();
+             });
         ();
       | Native => ()
       };
@@ -1410,14 +1404,12 @@ module Synced = {
           };
         }
       | Some(outcome) =>
-        Controller.clearAckTimeout(actionId);
-        let _ =
-          getActionRecord(~id=actionId, ())
-          |> Js.Promise.catch(_ => Js.Promise.resolve(None))
-          |> Js.Promise.then_(record =>
-               settleAction(~shouldApplySideEffects, actionId, record, outcome)
-             );
-        ();
+        /* Replay registers a pending record just like an initial dispatch.
+           An unsolicited ack must not read or settle a different ledger row. */
+        switch (Hashtbl.find_opt(pendingActions, actionId)) {
+        | Some(record) => settleAction(~shouldApplySideEffects, record, outcome)->ignore
+        | None => ()
+        }
       };
     };
 
@@ -1453,14 +1445,8 @@ module Synced = {
            replay complete before any future snapshot-adjacent events fire. Raw
            snapshot transport frames are intentionally not part of the public
            event surface. */
-        if (privateOnline) {
-          /* The server-supplied snapshot cannot change which channel a
-             command targets. Use the subscription we actually selected. */
-          commandChannel := Option.map(
-            subscription => RealtimeClient.channelIdOfSubscription(Schema.encodeSubscription(subscription)),
-            Schema.subscriptionOfState(confirmedStateRef^),
-          );
-        };
+        /* The selected handle, never a snapshot field, owns the target. */
+        if (privateOnline) {commandReady := true};
         applyConfirmed(snapshotState);
       };
     };
@@ -1538,7 +1524,7 @@ module Synced = {
               ~baseUrl=Schema.baseUrl,
             );
           if (privateOnline) {Mux.setManual(multiplexed)};
-          let _ =
+          let origin =
             Mux.subscribe(
               ~channel=Schema.encodeSubscription(subscription),
               ~updatedAt=Schema.timestampOfState(state),
@@ -1568,6 +1554,9 @@ module Synced = {
                   if (privateOnline) {
                     stopCommands();
                     resolveScopeReady();
+                  } else {
+                    /* Reconnect, not the old socket's timers, resumes these. */
+                    Hashtbl.iter((id, _) => Controller.clearAckTimeout(id), pendingActions);
                   };
                   StoreRuntimeLifecycle.markConnectionWaiting(lifecycle);
                   emitEvent(StoreEvents.Close);
@@ -1577,7 +1566,7 @@ module Synced = {
                   };
                 },
               ~onPatch=(~payload, ~timestamp) =>
-                if (isCurrentScopeGeneration(scopeGeneration) && (!privateOnline || commandChannel^ != None)) {
+                if (isCurrentScopeGeneration(scopeGeneration) && (!privateOnline || commandReady^)) {
                   handlePatch(~payload, ~timestamp);
                 },
               ~onSnapshot=snapshotJson =>
@@ -1606,7 +1595,7 @@ module Synced = {
                 },
               multiplexed,
             );
-          Controller.setConnectionHandle(Some(multiplexed));
+          Controller.setConnectionHandle(Some((multiplexed, origin)));
           switch (Schema.onMultiplexedHandle) {
           | Some(callback) => callback(multiplexed)
           | None => ()
@@ -1618,8 +1607,8 @@ module Synced = {
         Js.Promise.resolve()
       };
 
-    /* Stop waiting for the previous scope, but leave its durable rows
-       intact. A late ack can still update them without firing UI callbacks. */
+    /* Stop waiting for the previous scope, but keep durable rows so the
+       next mount can retry with the original ID. */
     let detachOtherScopes = scopeKey => {
       Hashtbl.iter(
         (id, record: StoreCache.action_record(action)) =>

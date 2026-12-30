@@ -221,11 +221,73 @@ module PolicyTest = {
   [@mel.send] external routeWebSocket: (Playwright.page, string, socket => unit) => Js.Promise.t(unit) = "routeWebSocket";
   [@mel.send] external onMessage: (socket, string => unit) => unit = "onMessage";
   [@mel.send] external send: (socket, string) => unit = "send";
+  [@mel.send] external drop: socket => Js.Promise.t(unit) = "close";
   [@mel.send] external addScript: (Playwright.page, {. "path": string}) => Js.Promise.t(unit) = "addScriptTag";
   let (let*) = (promise, f) => then_(f, promise);
 
+  let mount = (page, mode) => {
+    let* _ = Playwright.goto(page, StoreTestServer.baseUrl ++ "/readyz" ++ mode);
+    addScript(page, {"path": Playwright.cwd()
+      ++ "/packages/universal-reason-react/store/test-browser/generated/StorePolicyApp.bundle.js"});
+  };
+
+  let ack = (socket, id) => {
+    let reply = (channel, status) =>
+      StoreJson.stringify(value => value, StoreJson.Object.make(dict => {
+        StoreJson.Object.setString(dict, "type", "ack");
+        StoreJson.Object.setString(dict, "channel", channel);
+        StoreJson.Object.setString(dict, "actionId", String.lowercase_ascii(id));
+        StoreJson.Object.setString(dict, "status", status);
+      }));
+    send(socket, {|{"type":"batch","messages":[|} ++ reply("wrong", "error")
+      ++ "," ++ reply("todos", "ok") ++ "," ++ reply("todos", "error") ++ "]}");
+  };
+
+  let handoff = browser => {
+    let* context = Playwright.newContext(browser);
+    let* sender = Playwright.newPageInContext(context);
+    let* peer = Playwright.newPageInContext(context);
+    let original = ref(None);
+    let writes = ref([||]);
+    let route = (page, first) =>
+      routeWebSocket(page, "**/_events", socket =>
+        onMessage(socket, frame => {
+          let json = StoreJson.parse(frame);
+          let field = fieldName =>
+            StoreJson.requiredField(~json, ~fieldName, ~decode=Melange_json.Primitives.string_of_json);
+          if (field("type") == "mutation" && field("channel") == "todos") {
+            let id = field("actionId");
+            writes := (writes^)->Js.Array.concat(~other=[|id|]);
+            if (first) {
+              original := Some(socket);
+              send(socket, {|{"type":"custom","channel":"todos","payload":"sent"}|});
+            } else {
+              ack(socket, id);
+            };
+          };
+        })
+      );
+    let* () = route(sender, true);
+    let* () = route(peer, false);
+    let* () = mount(sender, "#sender");
+    let* _ = Playwright.waitForSelector(sender, "body[data-write-sent]");
+    let* () = mount(peer, "#peer");
+    let* _ = Playwright.waitForSelector(peer, "body[data-policy-result]");
+    let* peerId = BrowserTestUtils.bodyText(peer);
+    let* () = drop(Option.get(original^));
+    let* _ = Playwright.waitForSelector(sender, "body[data-policy-result]");
+    let* senderId = BrowserTestUtils.bodyText(sender);
+    let* () = Playwright.closeContext(context);
+    BrowserTestUtils.assertTrue(
+      ~label="A peer tab resumes one write; the origin settles on reconnect without another send",
+      UUID.isValidKey(senderId) && peerId == senderId && writes^ == [|senderId, senderId|],
+      ~details="The tabs disagreed on the UUID or reopened a completed action",
+    );
+  };
+
   let run = browser => {
     let commands = ref([||]);
+    let attempts = ref([||]);
     let replays = ref(0);
     let connections = ref(0);
     let* page = Playwright.newPage(browser);
@@ -241,23 +303,26 @@ module PolicyTest = {
           send(socket, {|{"type":"snapshot","channel":"private","payload":"confirmed"}|})
         | "command" =>
           commands := (commands^)->Js.Array.concat(~other=[|field("action")|])
-        | "mutation" =>
-          if (field("action") == "add todo") {incr(replays)};
-          send(socket, StoreJson.stringify(value => value, StoreJson.Object.make(dict => {
-            StoreJson.Object.setString(dict, "type", "ack");
-            StoreJson.Object.setString(dict, "channel", "todos");
-            StoreJson.Object.setString(dict, "actionId", field("actionId"));
-            StoreJson.Object.setString(dict, "status", "ok");
-          })));
+        | "mutation" when field("channel") == "todos" =>
+          let id = field("actionId");
+          if (field("action") == "add todo") {
+            incr(replays);
+            ack(socket, id);
+          } else {
+            attempts := (attempts^)->Js.Array.concat(~other=[|id|]);
+            switch (Array.length(attempts^)) {
+            | 1 => drop(socket)->ignore
+            | 2 => () /* Lose a reply after reconnect to exercise the retry timer. */
+            | _ => ack(socket, id)
+            };
+          };
         | _ => ()
         };
       });
     });
-    let* _ = Playwright.goto(page, StoreTestServer.baseUrl ++ "/readyz");
-    let* () = addScript(page, {"path": Playwright.cwd()
-      ++ "/packages/universal-reason-react/store/test-browser/generated/StorePolicyApp.bundle.js"});
+    let* () = mount(page, "");
     let* _ = Playwright.waitForSelectorWithTimeout(
-      page, "body[data-policy-result]", ~timeout=15000,
+      page, "body[data-policy-result]", ~timeout=25000,
     );
     let* outcome = BrowserTestUtils.bodyText(page);
     let* () = BrowserTestUtils.assertTrue(
@@ -265,11 +330,18 @@ module PolicyTest = {
       outcome == "Policy checks passed",
       ~details=outcome,
     );
-    BrowserTestUtils.assertTrue(
-      ~label="No private retransmission; the default synced store still replays a pending todo",
-      commands^ == [|"timeout", "dispose"|] && replays^ == 1 && connections^ == 3,
-      ~details="Unexpected private sends, automatic reconnect, or missing todo replay",
+    let* () = BrowserTestUtils.assertTrue(
+      ~label="Only durable writes retry; one UUID survives reconnect and timeout",
+      commands^ == [|"timeout", "dispose"|] && replays^ == 1 && connections^ == 4
+      && switch (attempts^) {
+         | [|first, reconnect, retry, second|] =>
+           UUID.isValidKey(first) && first == reconnect && first == retry
+           && UUID.isValidKey(second) && second != first
+         | _ => false
+         },
+      ~details="Unexpected private send, replay count or action identity",
     );
+    handoff(browser);
   };
 };
 
@@ -841,7 +913,7 @@ let testSharedOwner = () => {
   Mux.dispose(independent);
   BrowserTestUtils.assertTrue(
     ~label="Scoped subscriptions survive peer release and disconnect once",
-    snapshots^ == 1 && updates^ == 2 && acks^ == 1 && closes^ == 1
+    snapshots^ == 1 && updates^ == 2 && acks^ == 0 && closes^ == 1
     && peerSurvived && isolated && independent.owner.probe.canceled,
     ~details="Channel fanout, isolation, or manual close policy regressed",
   );
@@ -987,6 +1059,51 @@ module PrivateProbe = StoreOffline.Synced.MakeWithPolicy({
 [@mel.obj]
 external testWire: (~readyState: int, ~send: (string => unit), ~close: (unit => unit), unit) => WebSocket.t = "";
 
+let testAckRouting = () => {
+  let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
+  mux.owner.isConnecting = true;
+  let received = ref([||]);
+  let subscribe = channel => Mux.subscribe(
+    ~channel,
+    ~onPatch=(~payload as _, ~timestamp as _) => (),
+    ~onSnapshot=_ => (),
+    ~onAck=(id, status, _) =>
+      received := (received^)->Js.Array.concat(~other=[|(channel, id, status)|]),
+    mux,
+  );
+  let first = subscribe("store:table");
+  let _ = subscribe("query:table");
+  let _ = subscribe("history");
+  let writes = ref([||]);
+  let send = frame => writes := (writes^)->Js.Array.concat(~other=[|frame|]);
+  mux.owner.websocket = Some(testWire(~readyState=1, ~send, ~close=() => (), ()));
+  let id = "019ebb8d-9185-74d6-a7b7-ed347907b650";
+  let action = ProbeSchema.action_to_json("change");
+  let sent = Mux.sendMutation(~subscription=first, ~actionId=id, ~action, mux);
+  let reply = (key, channel, status) =>
+    {|{"type":"ack","channel":"|} ++ channel ++ {|","actionId":"|} ++ key
+    ++ {|","status":"|} ++ status ++ {|"}|};
+  let receive = Socket.receiveFrame(mux.owner);
+  receive(reply(id, "history", "error"));
+  receive(reply(UUID.make(), "table", "ok"));
+  receive(reply(id, "table", "later"));
+  let ignored = Array.length(received^) == 0;
+  receive({|{"type":"batch","messages":[|} ++ reply(String.uppercase_ascii(id), "table", "ok")
+    ++ "," ++ reply(id, "table", "error") ++ "]}");
+  let next = UUID.make();
+  let _ = Mux.sendMutation(~subscription=first, ~actionId=next, ~action, mux);
+  Mux.unsubscribe(mux, first);
+  receive(reply(next, "table", "ok"));
+  let channel = StoreJson.field(StoreJson.parse((writes^)[0]), "channel");
+  Mux.dispose(mux);
+  BrowserTestUtils.assertTrue(
+    ~label="Acks match the sending subscription and UUID exactly once",
+    sent && ignored && channel == Some(ProbeSchema.action_to_json("table"))
+    && received^ == [|("store:table", id, "ok")|],
+    ~details="Unknown, duplicate, wrong-channel or released writes reached a sibling",
+  );
+};
+
 let testActionIds = () => {
   let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
   let action = ProbeSchema.action_to_json("change");
@@ -1029,7 +1146,7 @@ let testPrivateOnline = () => {
   let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
   Mux.setManual(mux);
   mux.owner.isConnecting = true;
-  let _ = Mux.subscribe(
+  let origin = Mux.subscribe(
     ~channel="seat:table",
     ~onClose=P.stopCommands,
     ~onPatch=P.handlePatch,
@@ -1037,7 +1154,7 @@ let testPrivateOnline = () => {
     ~onAck=(id, status, error) => P.handleAck(~shouldApplySideEffects=() => true, id, status, error),
     mux,
   );
-  P.Controller.setConnectionHandle(Some(mux));
+  P.Controller.setConnectionHandle(Some((mux, origin)));
   let writes = ref(0);
   let keys = ref([||]);
   let send = frame => {
@@ -1066,7 +1183,7 @@ let testPrivateOnline = () => {
   let id = P.lifecycle.pendingActionIdsRef.contents[0];
   Socket.receiveFrame(mux.owner, {|{"type":"ack","channel":"other","status":"ok","actionId":"|} ++ id ++ {|"}|});
   let stillPending = P.status().pendingActions == 1 && confirmed^ == "100" && writes^ == 1;
-  P.handleAck(~shouldApplySideEffects=() => true, id, "ok", None);
+  Socket.receiveFrame(mux.owner, {|{"type":"ack","channel":"table","status":"ok","actionId":"|} ++ id ++ {|"}|});
   let lost = rejected(dispatch());
   /* Commit arrived but its acknowledgement did not. */
   snapshot("80");
@@ -1075,6 +1192,7 @@ let testPrivateOnline = () => {
   let queued = Mux.sendAction(~actionId=UUID.make(), ~action=ProbeSchema.action_to_json("bet"), mux);
   mux.owner.onConnected();
   let safe = !queued && Array.length(mux.pending) == 0 && writes^ == 2
+    && Hashtbl.length(mux.owner.pendingAcks) == 0
     && Array.length(keys^) == 2 && (keys^)[0] == id && (keys^)[1] != id
     && confirmed^ == "80" && P.serializeSnapshot("80") == "null"
     && Hashtbl.length(P.pendingActions) == 0 && Hashtbl.length(P.commands) == 0
@@ -1326,6 +1444,7 @@ let run = () => {
   |> then_(_ => testPersistenceFailure())
   |> then_(_ => testAckSettlement())
   |> then_(_ => testActionIds())
+  |> then_(_ => testAckRouting())
   |> then_(_ => testPrivateOnline())
   |> then_(_ => testBootFailure())
   |> then_(_ => testPrunableAckedActionIdsHandleMalformedUuid())

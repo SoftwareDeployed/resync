@@ -20,7 +20,7 @@ let send_result = (~channel, ~action_id, ~send, result) => {
 
 let mutation = (~execute: Realtime_actions.t, ~channel, ~send, ~close, request, frame) =>
   switch (frame) {
-  | Frame.Mutation(action) =>
+  | Frame.Mutation(_, action) =>
     let* result = execute(request, action);
     send_result(~channel, ~action_id=action.action_id, ~send, result);
   | InvalidMutation(action_id, error) =>
@@ -58,8 +58,19 @@ let handle = (
   | Unsubscribe(channel) =>
     let* () = unsubscribe(channel);
     Lwt.return(without(channel));
-  | Mutation(_) | InvalidMutation(_, _) =>
-    let* () = mutation(~execute, ~channel=current, ~send, ~close, request, frame);
+  | Mutation(Some(channel), action) when !List.mem(channel, channels) =>
+    /* An explicit target must already belong to this socket. Never redirect
+       a stale writer to the last selected query, or touch its receipt. */
+    let* () = send(Frame.ack(
+      ~channel, ~action_id=action.action_id, ~status="error", ~error="Not subscribed", (),
+    ));
+    unchanged();
+  | Mutation(_, _) | InvalidMutation(_, _) =>
+    let channel = switch (frame) {
+    | Mutation(Some(id), _) => id
+    | _ => current
+    };
+    let* () = mutation(~execute, ~channel, ~send, ~close, request, frame);
     unchanged();
   | Media(payload) =>
     switch (media, channels) {

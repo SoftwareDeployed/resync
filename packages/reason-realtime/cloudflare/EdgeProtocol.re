@@ -11,7 +11,7 @@ type message =
   | Ping
   | Subscribe(string)
   | Unsubscribe(string)
-  | Write(mutation)
+  | Write(option(string), mutation)
   | Invalid(int, string);
 
 type reply =
@@ -45,7 +45,14 @@ let decode = data =>
     | (Some(actionId), Some(action))
         when UUID.isValidKey(actionId)
           && Option.is_some(text(action, "kind")) =>
-      Write({actionId, action})
+      switch (field(data, "channel")) {
+      | None => Write(None, {actionId, action})
+      | Some(raw) =>
+        switch (Json.decodeString(raw)->Option.bind(channel)) {
+        | Some(id) => Write(Some(id), {actionId, action})
+        | None => Invalid(1008, "Invalid channel")
+        }
+      }
     | _ => Invalid(1008, "Unsupported command")
     }
   | _ => Invalid(1008, "Invalid command")
@@ -70,6 +77,14 @@ let selection = (~prefix, ~current, subscription) =>
     };
   } else {
     None;
+  };
+
+/* Only select grants membership. Older writers sent no channel. */
+let writeChannel = (~current, target) =>
+  switch (target) {
+  | Some(id) when current->Js.Array.includes(~value=id) => Some(id)
+  | None when Array.length(current) > 0 => Some(current[0])
+  | _ => None
   };
 
 let body = (~subscription, command) => {

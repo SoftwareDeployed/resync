@@ -69,7 +69,14 @@ let handle = (t: Middleware.t, ~token, request) =>
       | Some(channel) when kind == "select" =>
         let* state = snapshot(t, request, channel);
         reply([state]);
-      | Some(channel) => mutate(t, request, channel, frame)
+      | Some(channel) =>
+        /* The resolved subscription is authoritative even for callers
+           forwarding an explicit WebSocket reply channel. */
+        switch (Realtime_frame.field("channel", frame)) {
+        | None => mutate(t, request, channel, frame)
+        | Some(`String(id)) when id == channel => mutate(t, request, channel, frame)
+        | _ => Dream.respond(~status=`Bad_Request, "")
+        }
       };
     | _ => Dream.respond(~status=`Bad_Request, "")
     };

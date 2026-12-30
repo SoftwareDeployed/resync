@@ -166,21 +166,23 @@ let handle = (hub, config, socket, message) => {
         };
         P.resolve()
       }
-    | Write(action) when prefix == "list:" && Array.length(current) > 0 =>
-      /* Like Dream, use the most recent selection, never an id in the write. */
-      let id = current[0];
-      command(hub, config, id, Mutate(action))
-      |> P.then_(result => {
-           switch (result: Protocol.reply) {
-           | Committed(snapshot, ack) =>
-             publish(hub, id, snapshot);
-             send(socket, ack);
-           | Rejected(ack) => send(socket, ack)
-           | Selected(_) => Js.Exn.raiseError("Missing acknowledgment")
-           };
-           P.resolve();
-         })
-      |> P.catch(_ => P.resolve(subscribers(hub, id, resubscribe)))
+    | Write(target, action) when prefix == "list:" =>
+      switch (Protocol.writeChannel(~current, target)) {
+      | None => invalid("Not subscribed")
+      | Some(id) =>
+        command(hub, config, id, Mutate(action))
+        |> P.then_(result => {
+             switch (result: Protocol.reply) {
+             | Committed(snapshot, ack) =>
+               publish(hub, id, snapshot);
+               send(socket, ack);
+             | Rejected(ack) => send(socket, ack)
+             | Selected(_) => Js.Exn.raiseError("Missing acknowledgment")
+             };
+             P.resolve();
+           })
+        |> P.catch(_ => P.resolve(subscribers(hub, id, resubscribe)))
+      }
     | _ => invalid("Unsupported command")
     };
   };

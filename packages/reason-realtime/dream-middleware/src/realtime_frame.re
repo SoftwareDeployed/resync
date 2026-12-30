@@ -6,7 +6,7 @@ type t =
   | Ping
   | Select(string)
   | Unsubscribe(string)
-  | Mutation(mutation)
+  | Mutation(option(string), mutation)
   | InvalidMutation(string, string)
   | Media(string)
   | Malformed
@@ -34,7 +34,13 @@ let decode_mutation = json =>
   switch (action_id(json), field("action", json)) {
   | (Some(action_id), Some(action)) =>
     switch (text("kind", action)) {
-    | Some(mutation_name) => Mutation({action_id, mutation_name, action})
+    | Some(mutation_name) =>
+      let write = {action_id, mutation_name, action};
+      switch (field("channel", json)) {
+      | None => Mutation(None, write)
+      | Some(`String(channel)) when channel != "" => Mutation(Some(channel), write)
+      | _ => InvalidMutation(action_id, "Invalid mutation frame: invalid channel")
+      }
     | None => InvalidMutation(action_id, "Invalid mutation frame: missing kind")
     }
   | (None, _) when Option.is_some(field("actionId", json)) =>
