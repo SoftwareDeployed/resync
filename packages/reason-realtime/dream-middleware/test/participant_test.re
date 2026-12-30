@@ -901,6 +901,62 @@ let saturated_expiry = () => {
   });
 };
 
+/* Whatever identified a request can end the sockets it opened, and hears
+   when one has ended by itself. Both kinds of socket honour it. */
+let watched = () => {
+  let (participants, _, _, _) = owner();
+  let ordinary = Middleware.create(
+    ~adapter=Adapter.pack((module F.Fake_adapter), F.Fake_adapter.create()),
+    ~resolve_subscription=(_, channel) => Lwt.return_some(channel),
+    ~load_snapshot=(_, _) => Lwt.return("null"), ());
+  let managed = runtime(~participants, ~resolve=Lwt.return_some, ~load=_ => Lwt.return("null"),
+    ~disconnect=ref(0), F.Fake_adapter.create());
+  let watched_by = (watcher, t) => {
+    let request = Dream.request("");
+    Dream.set_field(request, Realtime_connection.watcher, watcher);
+    let* response = Middleware.websocket(t, request);
+    Lwt.return(Option.get(W.get_websocket(response)));
+  };
+  let opened = t => {
+    let close = ref(_ => failwith("not watched"));
+    let ended = ref(0);
+    let* ws = watched_by(stop => {
+      close := stop;
+      () => incr(ended);
+    }, t);
+    let* () = W.send(fst(ws), select("ordinary"));
+    let* _ = W.receive(fst(ws));
+    Lwt.return((ws, close^, ended));
+  };
+  List.iter(t => dream(() => {
+    let* (ws, close, ended) = opened(t);
+    check("told nothing while it is open", ended^ == 0);
+    let closed = close_code(ws);
+    close(4401);
+    let* code = closed;
+    let* told = eventually(() => ended^ == 1);
+    check("closed with the given code", code == 4401 && told);
+    let* (ws, _, ended) = opened(t);
+    let* () = W.close_websocket(ws);
+    let* told = eventually(() => ended^ == 1);
+    check("told once when the client leaves", told);
+    /* The owner of the request may be gone before its socket is open. */
+    let left = Weak.create(1);
+    let* () = {
+      let* ws = watched_by(stop => {stop(4401); () => ()}, t);
+      Weak.set(left, 0, Some(ws));
+      let* code = close_code(ws);
+      check("closed before it was used", code == 4401);
+      Lwt.return_unit;
+    };
+    let* () = Lwt.pause();
+    Gc.full_major();
+    check("and not kept", !Weak.check(left, 0));
+    let* _ = opened(t);
+    Lwt.return_unit;
+  }), [ordinary, managed]);
+};
+
 let rotated = last_processed => J.from_string(Frame.private_snapshot(~channel="p.a",
   ~last_processed, ~credential=Replace(`String("new-token")), `String("p.a")));
 let replace = (target: M.target) => {
@@ -1129,6 +1185,7 @@ let suite = ("participants", [
   Alcotest.test_case("waiting inputs keep their order", `Quick, inputs_keep_order),
   Alcotest.test_case("waiting inputs are bounded", `Quick, inputs_are_bounded),
   Alcotest.test_case("expiry with waiting inputs", `Quick, saturated_expiry),
+  Alcotest.test_case("sockets that end with their request's owner", `Quick, watched),
   Alcotest.test_case("late attach and writer loss", `Quick, races),
   Alcotest.test_case("long session and eviction", `Quick, positions),
 ]);
