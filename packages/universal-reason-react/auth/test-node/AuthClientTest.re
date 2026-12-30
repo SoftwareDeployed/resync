@@ -21,6 +21,9 @@ type listener;
 [@mel.send] external listen: (listener, int, string, unit => unit) => unit = "listen";
 [@mel.send] external on: (listener, string, 'event => unit) => unit = "on";
 [@mel.send] external close: (listener, unit => unit) => unit = "close";
+type connection;
+[@mel.send] external hang_up_after: (connection, int, unit => unit) => unit = "setTimeout";
+[@mel.send] external destroy: connection => unit = "destroy";
 
 type response;
 type headers;
@@ -178,6 +181,32 @@ let () = {
     };
     let* second = next;
     equal(second, Ok(Auth.Authenticated(ada)));
+    P.resolve();
+  });
+
+  test("a call that nobody answers does not hold up the sign-out behind it", () => {
+    let auth = Auth.make(~initial=Auth.Authenticated(ada), ());
+    /* Takes connections and never says a word. It hangs up after 5 s, so that
+       this test ends even when the time limit does not work. */
+    let silent = createServer();
+    on(silent, "connection", connection => hang_up_after(connection, 5000, () => destroy(connection)));
+    let* port = free_port(20000 + (pid + 5000) mod 10000, 50);
+    let* _ =
+      P.make((~resolve, ~reject as _) =>
+        listen(silent, port, "127.0.0.1", () => resolve(. port))
+      );
+    let stuck =
+      AuthClient.refresh(~path="http://127.0.0.1:" ++ string_of_int(port) ++ "/auth", ~timeout=300, auth);
+    let leaving = AuthClient.sign_out(~path=path(), ~headers=own(), auth);
+    let* first = stuck;
+    let* second = leaving;
+    close(silent, () => ());
+    switch (first) {
+    | Error(message) => equal(Js.String.includes(~search="TimeoutError", message), true)
+    | Ok(_) => equal("an error", "an answer")
+    };
+    equal(second, Ok(Auth.Anonymous));
+    equal(Auth.state(auth), Auth.Anonymous);
     P.resolve();
   });
 

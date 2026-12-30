@@ -37,11 +37,11 @@ type store =
 
     Realtime sockets opened under this middleware close with code 4401 when
     their session ends. A sign-out on this server closes them at once, and the
-    end of the lifetime closes them on time. A sign-out on another server is
-    noticed within [recheck] seconds, 30 by default. If the store does not
-    answer that check within another [recheck] seconds, the socket closes too.
-    A socket opened by a page of another site or of a sibling subdomain that
-    carries the cookie gets 403. */
+    end of the lifetime closes them on time. Other servers ask the store about
+    each of their sockets every [recheck] seconds, 30 by default. They close
+    it when the answer says that the session has ended, or when there is no
+    answer after another [recheck] seconds. A socket opened by a page of
+    another site or of a sibling subdomain that carries the cookie gets 403. */
 let middleware:
   (
     ~store: store=?,
@@ -70,8 +70,9 @@ let user: Dream.request => option(Auth.user);
     Read the account inside the check, and verify a credential there: that the
     account exists says nothing about who is asking. When
     [sign_out_everywhere] ends the user's sessions while the check is running,
-    the check runs again, since it may have seen the old password or the old
-    role. If that happens three times, [sign_in] raises [Failure]. */
+    a user that it accepts is checked again, since it may have seen the old
+    password or the old role. If that happens three times, [sign_in] raises
+    [Failure]. */
 let sign_in:
   (Dream.request, Dream.request => Lwt.t(result(Auth.user, 'error))) =>
   Lwt.t(result(Auth.user, 'error));
@@ -82,12 +83,12 @@ let sign_in:
 let sign_out: Dream.request => Lwt.t(unit);
 
 /** End every session of a user, on every device. Call it when a password or a
-    role has changed and when an account is closed, after saving the change. A
-    sign-in of that user that is under way checks the account again. To stay
-    signed in, call [sign_in] afterwards. Do not call this from within its
-    check, where it would undo the sign-in it is part of. If the store fails,
-    this raises and the sessions may still be there. Raises [Failure] if
-    [middleware] is not installed. */
+    role has changed and when an account is closed, after saving the change. If
+    a sign-in of that user is under way and its check accepts, the check runs
+    once more. To stay signed in, call [sign_in] afterwards. Do not call this
+    from within its check, where it would undo the sign-in it is part of. If
+    the store fails, this raises and the sessions may still be there. Raises
+    [Failure] if [middleware] is not installed. */
 let sign_out_everywhere: (Dream.request, ~user_id: string) => Lwt.t(unit);
 
 /** [require(handler)] calls [handler(user, request)] for a signed-in user.

@@ -3,6 +3,9 @@ type answer = Js.Promise.t(result(Auth.auth_state, string));
 [@melange_only]
 module Browser = {
   type response;
+  type signal;
+  /* Aborts the request, or the reading of its answer. */
+  [@mel.scope "AbortSignal"] external after: int => signal = "timeout";
   [@mel.get] external status: response => int = "status";
   [@mel.send] external text: response => Js.Promise.t(string) = "text";
   external fetch:
@@ -13,6 +16,7 @@ module Browser = {
         "method": string,
         "headers": Js.Dict.t(string),
         "body": Js.Undefined.t(string),
+        "signal": signal,
       }
     ) =>
     Js.Promise.t(response) =
@@ -36,7 +40,8 @@ let refusal = text =>
    sent at once can be answered in either order, and the later answer would
    win: a refresh overtaken by a sign-out would put the old user back. The
    last call of each holder is kept here, and the holder can still be
-   collected. */
+   collected. A call has a time limit, or one that hangs would hold up the
+   sign-out behind it. */
 [@melange_only]
 module Turns = {
   type t;
@@ -65,7 +70,7 @@ let in_turn = (auth, send: unit => answer): answer => {
 };
 
 [@melange_only]
-let call = (~verb, ~url, ~headers, ~body, auth): answer => {
+let call = (~verb, ~url, ~headers, ~timeout, ~body, auth): answer => {
   module P = Js.Promise;
   in_turn(auth, () =>
     Browser.fetch(
@@ -74,6 +79,7 @@ let call = (~verb, ~url, ~headers, ~body, auth): answer => {
         "method": verb,
         "headers": Js.Dict.fromList(headers),
         "body": Js.Undefined.fromOption(body),
+        "signal": Browser.after(timeout),
       },
     )
     |> P.then_(response =>
@@ -106,16 +112,16 @@ let call = (~verb, ~url, ~headers, ~body, auth): answer => {
 };
 
 [@melange_only]
-let refresh = (~path="/auth", ~headers=[], auth) =>
-  call(~verb="GET", ~url=path ++ "/session", ~headers, ~body=None, auth);
+let refresh = (~path="/auth", ~headers=[], ~timeout=30000, auth) =>
+  call(~verb="GET", ~url=path ++ "/session", ~headers, ~timeout, ~body=None, auth);
 
 [@melange_only]
-let sign_in = (~path="/auth", ~headers=[], ~body, auth) =>
-  call(~verb="POST", ~url=path ++ "/sign-in", ~headers, ~body=Some(body), auth);
+let sign_in = (~path="/auth", ~headers=[], ~timeout=30000, ~body, auth) =>
+  call(~verb="POST", ~url=path ++ "/sign-in", ~headers, ~timeout, ~body=Some(body), auth);
 
 [@melange_only]
-let sign_out = (~path="/auth", ~headers=[], auth) =>
-  call(~verb="POST", ~url=path ++ "/sign-out", ~headers, ~body=None, auth);
+let sign_out = (~path="/auth", ~headers=[], ~timeout=30000, auth) =>
+  call(~verb="POST", ~url=path ++ "/sign-out", ~headers, ~timeout, ~body=None, auth);
 
 /* The server renders pages; it does not call its own routes. */
 [@native_only]
@@ -123,11 +129,14 @@ let browser_only = (): answer =>
   Js.Promise.resolve(Error("AuthClient only runs in the browser"));
 
 [@native_only]
-let refresh = (~path as _="/auth", ~headers as _=[], _auth: Auth.t) => browser_only();
-
-[@native_only]
-let sign_in = (~path as _="/auth", ~headers as _=[], ~body as _: string, _auth: Auth.t) =>
+let refresh = (~path as _="/auth", ~headers as _=[], ~timeout as _=0, _auth: Auth.t) =>
   browser_only();
 
 [@native_only]
-let sign_out = (~path as _="/auth", ~headers as _=[], _auth: Auth.t) => browser_only();
+let sign_in =
+    (~path as _="/auth", ~headers as _=[], ~timeout as _=0, ~body as _: string, _auth: Auth.t) =>
+  browser_only();
+
+[@native_only]
+let sign_out = (~path as _="/auth", ~headers as _=[], ~timeout as _=0, _auth: Auth.t) =>
+  browser_only();

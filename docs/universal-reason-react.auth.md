@@ -140,8 +140,8 @@ in
 ```
 
 Save the change first. If a check is still running at that moment, it may have
-read the old password or the old role, so it runs again before anybody is signed
-in. Three rules follow for a check:
+read the old password or the old role. A user that it accepts is therefore
+checked again before anybody is signed in. Three rules follow for a check:
 
 - Read the account inside it, not before.
 - Verify a credential, as the example does. Finding the account is not enough:
@@ -225,7 +225,8 @@ for a status, or the browser's words for a network failure.
 
 Calls on one holder run one after another, in the order you make them. A
 refresh that is still out when the user signs out cannot put the old user back
-when its answer arrives late.
+when its answer arrives late. A call without an answer ends with an `Error`
+after 30 seconds, or after `~timeout` milliseconds, and the next one goes out.
 
 Read the holder with `Auth.user`, `Auth.is_authenticated` and `Auth.has_role`.
 In a component, call `Tilia.React.useTilia()` first, as elsewhere in Resync.
