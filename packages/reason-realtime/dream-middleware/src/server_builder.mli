@@ -27,6 +27,8 @@ val with_middleware :
   ?handle_mutation:(Middleware.broadcast_fn -> Dream.request -> db:(module Caqti_lwt.CONNECTION) -> action_id:string -> mutation_name:string -> Yojson.Basic.t -> Mutation_result.t Lwt.t) ->
   ?handle_mutation_without_db:Middleware.handle_mutation_without_db ->
   ?dispatch_mutation:Middleware.dispatch_mutation ->
+  ?authorize_action:Realtime_actions.authorize_action ->
+  ?scoped_action_store:(module Action_store.Scoped) ->
   ?validate_mutation:(Dream.request -> Yojson.Basic.t -> (unit, string) result Lwt.t) ->
   ?handle_media:(Middleware.broadcast_fn -> Dream.request -> string -> string -> (unit, string) result Lwt.t) ->
   ?handle_disconnect:(Middleware.broadcast_fn -> string -> unit Lwt.t) ->

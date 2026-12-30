@@ -1,3 +1,8 @@
+(library
+ (name guard_contract)
+ (modules guard_contract)
+ (libraries alcotest lwt.unix reason_realtime_dream_middleware yojson))
+
 (executable
  (name dream_middleware_test)
  (modules
@@ -8,15 +13,31 @@
   delivery_test
   cloudflare_compat_test
   action_store_test
+  scoped_guard_test
   test_db)
  (libraries
   alcotest
+  guard_contract
   dream
   dream-pure
   lwt.unix
   reason_realtime_dream_middleware
   yojson)
   (modes native))
+
+(executable
+ (name scoped_postgres_test)
+ (modules scoped_postgres_test)
+ (libraries
+  guard_contract
+  reason_realtime_dream_middleware
+  caqti.classic
+  caqti-lwt.unix
+  caqti-driver-postgresql
+  dream
+  yojson
+  lwt.unix)
+ (modes native))
 
 (alias
  (name dream-middleware-tests)

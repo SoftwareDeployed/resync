@@ -8,10 +8,11 @@ Dream websocket middleware and adapter hook for realtime server-to-client update
 
 This package provides a minimal websocket transport for pushing messages from server-side data sources into connected Dream clients and for accepting JSON mutation frames from connected browsers.
 
-The middleware owns websocket lifecycle and channel subscriptions; it delegates three important decisions to your app:
+The middleware owns websocket lifecycle and channel subscriptions; it delegates these decisions to your app:
 
 - how a client selection string maps to a channel (`~resolve_subscription`)
 - how to load a channel snapshot (`~load_snapshot`)
+- how to authorize writes and resolve their receipt scope (`~authorize_action`, opt-in)
 - how to execute a typed action frame (`~handle_mutation` or `~handle_mutation_without_db`, optional)
 - how to auto-dispatch SQL mutations (`~dispatch_mutation`, optional)
 
@@ -144,6 +145,9 @@ let create: (
   ~load_snapshot: (Dream.request => string => string Lwt.t),
   ?handle_mutation: (Middleware.broadcast_fn => Dream.request => db:(module Caqti_lwt.CONNECTION) => action_id:string => mutation_name:string => Yojson.Basic.t => Mutation_result.t Lwt.t),
   ?handle_mutation_without_db: (Middleware.broadcast_fn => Dream.request => action_id:string => mutation_name:string => Yojson.Basic.t => Mutation_result.t Lwt.t),
+  ?authorize_action: Realtime_actions.authorize_action,
+  ?scoped_action_store: (module Action_store.Scoped),
+  ?action_store: (module Action_store.S),
   ?dispatch_mutation: ((module Caqti_lwt.CONNECTION) => mutation_name:string => Yojson.Basic.t => (unit, string) result Lwt.t option),
   unit,
 ) => Middleware.t;
@@ -151,7 +155,39 @@ let create: (
 
 Build middleware and provide callbacks for subscription resolution, snapshot loading, and optional action execution. If `~dispatch_mutation` is provided, it is tried first for every mutation frame; only mutations it returns `None` for fall through to `~handle_mutation`.
 
-Use `~handle_mutation_without_db` only when the server intentionally has no `Dream.sql` pool, such as an in-memory demo transport. It is selected when neither `~dispatch_mutation` nor DB-backed `~handle_mutation` is configured. Each middleware runtime keeps its own in-memory receipts keyed by mutation name and normalized UUID. Concurrent and later retries receive the same acknowledgement, not another copy of the `Ack_after_commit` callback. A no-DB handler exception is replayed as an error; `NoAck` releases the key for retry. These receipts do not survive a restart or coordinate separate processes.
+Use `~handle_mutation_without_db` only when the server intentionally has no `Dream.sql` pool, such as an in-memory demo transport. It is selected when neither `~dispatch_mutation` nor DB-backed `~handle_mutation` is configured. Without `authorize_action`, the existing per-runtime memory key remains (mutation name, normalized UUID); exceptions produce error acknowledgements. Existing database handlers and custom `Action_store.S` stores retain their unscoped interface. These legacy keys are not isolation boundaries for private data.
+
+#### Scoped action receipts
+
+Pass `~authorize_action` to `Middleware.create` or `Server_builder.with_middleware`. Supply a server-side decision, not a principal or resource copied from a client frame:
+
+```reason
+let authorize_action = (request, ~channel, action) => {
+  let* access = authorize_write(request, ~channel, action);
+  Lwt.return(Result.map(grant => {
+    Action_claim.principal: grant.occupancy_id,
+    resource: grant.room_id,
+  }, access));
+};
+
+let runtime = Middleware.create(
+  ~adapter, ~resolve_subscription, ~load_snapshot, ~authorize_action,
+  ~handle_mutation, (),
+);
+```
+
+Both Dream and the HTTP edge path check the UUID, resolve access, then run optional `validate_mutation` **on every attempt**, before looking up a result. Reject unauthorized requests even if a previous request succeeded. The channel is routing context, not proof of access. Use stable, namespaced identifiers that change when the participant is replaced. Keep state-dependent business decisions in the guarded handler so retries can replay the original decision.
+
+A receipt is keyed by a SHA-256 digest of the principal/resource pair and the lowercase UUID. A second digest binds the operation and JSON, including command position. Object keys are sorted recursively; array order and number types are significant. Duplicate object keys and non-finite floats are rejected. Different requests sharing a key conflict without revealing a previous outcome. Only hashes, operation name, UUID and outcome metadata are retained. Use a short public error for `Ack(Error(message))`; that message is stored and replayed verbatim.
+
+- **PostgreSQL:** apply the [offline migration](../packages/reason-realtime/dream-middleware/sql/README.md) before enabling scoped writes. Do not mix old and scoped writers. The default `Sql_action_store.with_claim` owns a single transaction on the supplied connection. Use that connection for all writes; do not commit inside the handler. A business rejection rolls back handler work to a savepoint and commits only the rejection. An explicit `NoAck` or handler exception rolls back the claim, allowing a later attempt. The guard confirms the original PostgreSQL transaction ID after commit: a driver can reconnect and successfully send an empty `COMMIT`. Unconfirmed outcomes return `NoAck`, never a fabricated success or failure. A later authorized attempt with the same key consults the ledger. Retain rows beyond the maximum retry horizon. Deleting a receipt permits reuse of that key.
+- **Memory:** each no-DB runtime has 4,096 slots, with completed receipts expiring after one hour or earlier under capacity pressure. `In_memory_action_store.create(~capacity, ~ttl, ())` accepts custom limits in seconds for direct use. Pending claims are never evicted; a full set of pending claims returns `NoAck`. Unlike SQL, memory cannot roll back. In scoped mode both a handler's `NoAck` and an exception suppress re-execution while retained. Unscoped `NoAck` still releases the key. Memory cannot coordinate processes or survive restart.
+- **Side effects:** concurrent duplicates share the outcome, never the `Ack_after_commit` callback. Put nontransactional broadcasts there, not inside a transaction that might roll back. The callback may be lost if the original caller disappears. Use a transactional outbox when delivery must survive a crash.
+- **Custom stores:** supply `~scoped_action_store` implementing `Action_store.Scoped` alongside `~authorize_action`. Do not pass `~action_store` in scoped mode. An unconfirmed outcome must not invoke a separate failure recorder.
+
+For ordered sessions use `Action_guard.command` with the same backend, for example `In_memory_action_store.with_claim(receipts)` or `Sql_action_store.with_claim(db)`. The server owns one `Action_guard.cursor(~scope, ~last_processed)` per ordered session, not per socket. Success and business rejection advance the cursor. Stale positions are replay-only: a missing receipt or gap requires resync, never re-execution. After an unknown outcome, resync from authoritative state. Private commands must not be automatically resent on reconnect.
+
+For PostgreSQL, call `Sql_action_store.load_cursor(db, ~scope)` **after authorization** to start or resume the session. The SQL guard reserves the next position for that scope before the handler savepoint: business rejection preserves the position, transaction rollback releases it, and another process cannot take it with a different UUID. Receipt cleanup never resets the position. Use one ordered stream per authorized scope; on reattach continue from the server's position. Custom durable stores must provide equivalent serialization and recovery. The in-process cursor alone is not a distributed lock.
 
 #### `Middleware.route`
 
@@ -256,7 +292,7 @@ rather than settling the wrong caller.
 The [Resync migration plan](poker-realtime-plan.md) adds privacy and
 participant lifecycle to ordinary subscriptions on the shared WebSocket.
 It does not require a separate session runtime or a second action ledger.
-The following describes the target behavior for R1–R3 and G, not a released API.
+UUID routing and the scoped guard are available. Participant attachment, command frames on the shared socket and event deduplication are still planned.
 
 **Authorization and delivery.** A `select` identifies a subscription; it
 does not grant access. Authenticate the participant before sending a
