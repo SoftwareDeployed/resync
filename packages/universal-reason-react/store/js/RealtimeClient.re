@@ -91,6 +91,8 @@ let channelIdOfSubscription = (subscription: string): string =>
 let connectionStateKey = (~eventUrl: string, ~baseUrl: string): string =>
   string_of_int(String.length(baseUrl)) ++ ":" ++ baseUrl ++ eventUrl;
 
+type recovery = Automatic | Manual;
+
 type select_request = (string, float);
 
 let hasSelectRequest = (~subscription: string, requests: array(select_request)) =>
@@ -226,14 +228,23 @@ module Socket = {
   [@mel.scope "window"] external listen: (string, unit => unit) => unit = "addEventListener";
   [@mel.scope "window"] external unlisten: (string, unit => unit) => unit = "removeEventListener";
 
-  let closeOnPageHide = (socket: websocket) => {
+  [@mel.scope "document"] external hidden: bool = "hidden";
+  [@mel.scope "document"] external listenDocument: (string, unit => unit) => unit = "addEventListener";
+  [@mel.scope "document"] external unlistenDocument: (string, unit => unit) => unit = "removeEventListener";
+
+  let pageListeners = (socket: websocket, wake) => {
+    let visible = () => if (!hidden) {wake()};
     let close = _event =>
       if (socket->WebSocket.readyState == 0 || socket->WebSocket.readyState == 1) {
         socket->WebSocket.close;
       };
+    listen("pageshow", wake);
+    listenDocument("visibilitychange", visible);
     listen("pagehide", close);
     listen("beforeunload", close);
     () => {
+      unlisten("pageshow", wake);
+      unlistenDocument("visibilitychange", visible);
       unlisten("pagehide", close);
       unlisten("beforeunload", close);
     };
@@ -281,6 +292,9 @@ module Socket = {
   /* Subscription callbacks for a single channel */
   type subscription_callbacks = {
     id: string,
+    recovery: recovery,
+    mutable closeNotified: bool,
+    mutable selectPending: bool,
     onOpen: unit => unit,
     onClose: unit => unit,
     onPatch: (~payload: StoreJson.json, ~timestamp: float) => bool,
@@ -326,7 +340,8 @@ module Socket = {
     mutable openingTimeoutId: option(int),
     mutable unlisten: unit => unit,
     mutable onConnected: unit => unit,
-    pendingAcks: Hashtbl.t(string, pending_ack),
+    pendingAcks: Hashtbl.t((string, string), pending_ack),
+    mutable shared: bool,
     mutable manual: bool,
     mutable closeCode: int,
     mutable pingIntervalId: option(int),
@@ -339,7 +354,7 @@ module Socket = {
     mutable isClosing: bool,
   };
 
-  [@mel.scope "Reflect"] external deleteState: (Js.Dict.t(multiplexed_state), string) => bool = "deleteProperty";
+  [@mel.scope "Reflect"] external deleteState: (Js.Dict.t('a), string) => bool = "deleteProperty";
 
   /* Global websocket state per URL combination */
   let globalStatesRef: ref(Js.Dict.t(multiplexed_state)) = ref(Js.Dict.empty());
@@ -353,6 +368,7 @@ module Socket = {
     probe: newProbe(),
     openingTimeoutId: None,
     unlisten: () => (),
+    shared: false,
     manual: false,
     closeCode: 1006,
     onConnected: () => (),
@@ -475,11 +491,17 @@ module Socket = {
   let activeCallbacks = callbacks =>
     callbacks->Js.Array.filter(~f=callbacks => !callbacks.disposed.contents);
 
+  /* Only UUID channels are canonicalized by edge selections. */
+  let ackKey = (channel, id) => (
+    UUID.hasValidFormat(channel) ? String.lowercase_ascii(channel) : channel,
+    String.lowercase_ascii(id),
+  );
+
   let sendWrite = (state, origin: subscription_callbacks, ~actionId, ~sequence, ~action) => {
-    let key = String.lowercase_ascii(actionId);
+    let key = ackKey(origin.channel, actionId);
     let previous = Hashtbl.find_opt(state.pendingAcks, key);
     switch (previous) {
-    | _ when origin.disposed^ || state.manual != Option.is_some(sequence) => false
+    | _ when origin.disposed^ || (state.manual || origin.recovery == Manual) != Option.is_some(sequence) => false
     | _ when Option.is_some(sequence) && Events.needsSnapshot(origin.events) => false
     | Some(pending) when pending.origin !== origin => false
     | _ =>
@@ -508,18 +530,14 @@ module Socket = {
     };
   };
 
-  /* Edge selections canonicalize UUIDs; opaque channel names remain exact. */
-  let sameChannel = (a, b) =>
-    a == b || (UUID.hasValidFormat(a) && String.lowercase_ascii(a) == String.lowercase_ascii(b));
-
   let routeAck = (state, json) => {
     let text = name =>
       Option.bind(StoreJson.field(json, name), StoreJson.tryDecode(Melange_json.Primitives.string_of_json));
     switch (text("actionId"), text("channel"), text("status")) {
     | (Some(id), Some(channel), Some(("ok" | "error") as status)) when UUID.isValidKey(id) =>
-      let key = String.lowercase_ascii(id);
+      let key = ackKey(channel, id);
       switch (Hashtbl.find_opt(state.pendingAcks, key)) {
-      | Some({actionId, origin, expiry}) when !origin.disposed^ && sameChannel(origin.channel, channel) =>
+      | Some({actionId, origin, expiry}) when !origin.disposed^ =>
         /* Consume before calling user code: a duplicate in this very batch
            must not reach either this caller or a sibling. */
         Hashtbl.remove(state.pendingAcks, key);
@@ -538,7 +556,7 @@ module Socket = {
     callbacks->Js.Array.find(~f=callback =>
       !callback.disposed^ && Events.needsSnapshot(callback.events)
     ) |> Option.iter(callback => {
-      let _ = sendFrame(state, selectFrameString(callback.subscription, 0.));
+      callback.selectPending = sendFrame(state, selectFrameString(callback.subscription, 0.));
       ();
     });
 
@@ -592,6 +610,8 @@ module Socket = {
       });
       if (gap^) {requestSnapshot(state, callbacks)};
     | "snapshot" =>
+      /* Complete the select before any listener can reject or subscribe again. */
+      each(callback => callback.selectPending = false);
       let data = payload();
       let revision = Events.revision(json);
       each(callback =>
@@ -682,12 +702,24 @@ module Socket = {
     Js.Dict.entries(state.subscriptions)
     ->Js.Array.some(~f=((_, callbacks)) => Array.length(activeCallbacks(callbacks)) > 0);
 
-  let maybeClose = state => if (!hasSubscriptions(state)) {release(state)};
+  let maybeClose = state => if (!hasSubscriptions(state)) {
+    release(state);
+    /* A new lease starts fresh. Only a retry inherits probe backoff. */
+    if (state.shared) {state.probe.delay = 250};
+  };
+
+  /* A consumer joining during backoff has not yet received a close. Mark
+     before calling user code: a close handler can retire the owner. */
+  let notifyClosed = callback =>
+    if (!callback.disposed^ && !callback.closeNotified) {
+      callback.closeNotified = true;
+      safely(callback.onClose);
+    };
 
   let heartbeatExpired = (lastPing, lastPong) => lastPing -. lastPong > pingTimeoutMs;
 
   let receiveFrame = (state, data) => {
-    if (state.stream == None && !state.manual) {updateLastPong(state)};
+    if (state.stream == None && !state.manual && !state.shared) {updateLastPong(state)};
     switch (StoreJson.tryParse(data)) {
     | Some(json) => safely(() => routeMessage(state, json))
     | None => ()
@@ -704,18 +736,20 @@ module Socket = {
       | None =>
         disposeState(state);
         let subs = Js.Dict.entries(state.subscriptions);
-        subs->Js.Array.forEach(~f=((_, callbacks)) =>
-          callbacks->Js.Array.forEach(~f=callback =>
-            if (!callback.disposed^) {callback.onClose()}
-          )
-        );
-        if (!state.manual && state.isClosing && hasSubscriptions(state)) {
+        /* Install the single retry before invoking user code. A reentrant
+           join shares it; a reentrant last release cancels it. */
+        if (!state.manual && subs->Js.Array.some(~f=((_, callbacks)) =>
+          callbacks->Js.Array.some(~f=cb => !cb.disposed^ && cb.recovery == Automatic)
+        )) {
           state.reconnectTimeoutId = Some(setTimeout(() => {
             state.reconnectTimeoutId = None;
             state.isClosing = false;
             connect(state);
           }, 1000));
         };
+        subs->Js.Array.forEach(~f=((_, callbacks)) =>
+          callbacks->Js.Array.forEach(~f=notifyClosed)
+        );
       };
     }
 
@@ -723,6 +757,12 @@ module Socket = {
     if (!state.isConnecting && !state.isClosing && state.websocket == None) {
       clearReconnectTimeout(state);
       state.isConnecting = true;
+      Js.Dict.entries(state.subscriptions)->Js.Array.forEach(~f=((_, callbacks)) =>
+        callbacks->Js.Array.forEach(~f=callback => {
+          callback.closeNotified = false;
+          callback.selectPending = false;
+        })
+      );
       let probe = newProbe();
       /* The opening deadline can expire during readiness backoff. */
       probe.delay = state.probe.delay;
@@ -749,7 +789,6 @@ module Socket = {
         if (!probe.canceled && state.websocket == None) {
           let ws: websocket = WebSocket.make(href);
           state.websocket = Some(ws);
-          state.unlisten = closeOnPageHide(ws);
 
           let sendPing = () => {
             if (isCurrentWebSocket(state, ws) && ws->WebSocket.readyState == 1) {
@@ -766,6 +805,16 @@ module Socket = {
             };
           };
 
+          state.unlisten = pageListeners(ws, () =>
+            if (isCurrentWebSocket(state, ws) && !state.isConnecting) {
+              if (heartbeatExpired(Js.Date.now(), state.connectionState.last_pong)) {
+                disconnected(state, 1006);
+              } else {
+                sendPing();
+              };
+            }
+          );
+
           WebSocket.onOpen(ws, () => {
             if (isCurrentWebSocket(state, ws)) {
               clearOpeningTimeout(state);
@@ -775,25 +824,30 @@ module Socket = {
               state.pingIntervalId = Some(setInterval(sendPing, Float.to_int(pingIntervalMs)));
               /* Opt into the server's heartbeat lease before a session can
                  acquire a seat, even if the very first interval is missed. */
-              if (state.stream != None || state.manual) {sendPing()};
+              if (state.stream != None || state.manual || state.shared) {
+                sendFrame(state, pingFrameString())->ignore;
+                updateLastPing(state);
+              };
               /* Send select for all active subscriptions */
               let subs = Js.Dict.entries(state.subscriptions);
               for (i in 0 to Array.length(subs) - 1) {
                 let (_, callbacks) = subs[i];
                 let callbacks = activeCallbacks(callbacks);
-                if (Array.length(callbacks) > 0) {
+                if (isCurrentWebSocket(state, ws) && Array.length(callbacks) > 0) {
                   let recovery = callbacks->Js.Array.some(~f=cb => Events.needsSnapshot(cb.events));
                   callbacks
                   ->Js.Array.map(~f=callback => (callback.subscription, recovery ? 0. : callback.updatedAt))
                   ->uniqueSelectRequests
                   ->Js.Array.forEach(~f=((subscription, updatedAt)) => {
-                      let _ = sendFrame(state, selectFrameString(subscription, updatedAt));
-                      ();
+                      let sent = sendFrame(state, selectFrameString(subscription, updatedAt));
+                      callbacks->Js.Array.forEach(~f=cb =>
+                        if (cb.subscription == subscription) {cb.selectPending = sent}
+                      );
                     });
-                  callbacks->Js.Array.forEach(~f=callback => if (!callback.disposed^) {callback.onOpen()});
+                  callbacks->Js.Array.forEach(~f=callback => if (!callback.disposed^ && isCurrentWebSocket(state, ws)) {safely(callback.onOpen)});
                 };
               };
-              state.onConnected();
+              if (isCurrentWebSocket(state, ws)) {state.onConnected()};
             };
           });
 
@@ -875,6 +929,8 @@ module Socket = {
        ~eventUrl: string,
        ~baseUrl: string,
        ~owner=?,
+       ~recovery=?,
+       ~onRegistered=_ => (),
        ()) => {
     let callbackId = UUID.make();
     let disposedRef = ref(false);
@@ -893,6 +949,9 @@ module Socket = {
 
     let callbacks = {
       id: callbackId,
+      closeNotified: false,
+      selectPending: false,
+      recovery: Option.value(recovery, ~default=state.manual ? Manual : Automatic),
       onOpen,
       onClose,
       onPatch,
@@ -916,37 +975,25 @@ module Socket = {
       | Some(callbacks) => callbacks
       | None => [||]
       };
-    let hadActiveSubscription =
-      activeCallbacks(existing)->Js.Array.some(~f=callback => callback.subscription == subscription);
+    if (state.shared && existing->Js.Array.some(~f=cb =>
+      !cb.disposed^ && cb.recovery != callbacks.recovery
+    )) {
+      invalid_arg("Cannot mix manual and automatic listeners on one channel");
+    };
+    /* An independent late consumer cannot use another listener's cached
+       state. Share an in-flight select, but request a new baseline once
+       the previous one has already arrived. */
+    let shareSelect = activeCallbacks(existing)->Js.Array.some(~f=callback =>
+      callback.subscription == subscription &&
+      (!state.shared || callback.recovery == Manual || callback.selectPending)
+    );
     Js.Dict.set(
       state.subscriptions,
       channelId,
       existing->Js.Array.concat(~other=[|callbacks|]),
     );
 
-    /* Route changes can dispose the last old query and mount the next route's
-       queries in the same passive-effect flush. New subscriptions should be
-       able to reopen the shared query socket even if the previous route just
-       marked it as closing. */
-    state.isClosing = false;
-
-    /* Ensure connection is established */
-    connect(state);
-
-    /* Send select immediately if already connected */
-    switch (state.websocket) {
-    | Some(ws) =>
-      if (ws->WebSocket.readyState == 1) {
-        if (!hadActiveSubscription) {
-          let _ = sendFrame(state, selectFrameString(subscription, updatedAt));
-          ();
-        };
-        onOpen();
-      }
-    | None => ()
-    };
-
-    {
+    let handle = {
       channel: subscription,
       channelId,
       callbackId,
@@ -966,14 +1013,34 @@ module Socket = {
               )
             | None => [||]
             };
-          Js.Dict.set(state.subscriptions, channelId, remaining);
           if (Array.length(remaining) == 0) {
-            let _ = sendFrame(state, unsubscribeFrameString(channelId));
+            deleteState(state.subscriptions, channelId)->ignore;
+            sendFrame(state, unsubscribeFrameString(channelId))->ignore;
+          } else {
+            Js.Dict.set(state.subscriptions, channelId, remaining);
           };
           maybeClose(state);
         };
       },
       disposedRef,
+    };
+    /* A hot subscription may open synchronously. Its owner and consumer
+       must both be able to release it from within that first callback. */
+    try {
+      onRegistered(handle);
+      if (!disposedRef^ && state.reconnectTimeoutId == None) {
+        state.isClosing = false;
+        connect(state);
+        switch (state.websocket) {
+        | Some(ws) when ws->WebSocket.readyState == 1 =>
+          callbacks.selectPending = shareSelect || sendFrame(state, selectFrameString(subscription, updatedAt));
+          onOpen();
+        | _ => ()
+        };
+      };
+      handle;
+    } {
+    | exn => handle.dispose(); raise(exn)
     };
   };
 

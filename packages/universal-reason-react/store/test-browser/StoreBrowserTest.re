@@ -243,6 +243,63 @@ module PolicyTest = {
       ++ "," ++ reply("todos", "ok") ++ "," ++ reply("todos", "error") ++ "]}");
   };
 
+  /* Inspect document listeners through CDP without injecting script. */
+  type cdp;
+  [@mel.send] external context: Playwright.page => Playwright.browserContext = "context";
+  [@mel.send] external session: (Playwright.browserContext, Playwright.page) => Js.Promise.t(cdp) = "newCDPSession";
+  [@mel.send] external dispatchEvent: (Playwright.page, string, string) => Js.Promise.t(unit) = "dispatchEvent";
+  type nodeResult;
+  type listener;
+  [@mel.get] external remote: nodeResult => Js.t({. objectId: string}) = "object";
+  [@mel.get] external eventName: listener => string = "type";
+  [@mel.send] external documentNode: (cdp, string) =>
+    Js.Promise.t(Js.t({. root: Js.t({. nodeId: int})})) = "send";
+  [@mel.send] external resolveNode: (cdp, string, {. "nodeId": int}) =>
+    Js.Promise.t(nodeResult) = "send";
+  [@mel.send] external listeners: (cdp, string, {. "objectId": string}) =>
+    Js.Promise.t(Js.t({. listeners: array(listener)})) = "send";
+  let visibilityListeners = client => {
+    let* doc = documentNode(client, "DOM.getDocument");
+    let* node = resolveNode(client, "DOM.resolveNode", {"nodeId": doc##root##nodeId});
+    let* result = listeners(client, "DOMDebugger.getEventListeners", {"objectId": remote(node)##objectId});
+    resolve(Array.length(result##listeners->Js.Array.filter(~f=l => eventName(l) == "visibilitychange")));
+  };
+
+  let owner = browser => {
+    let baseUrl = "http://127.0.0.1:8096";
+    let* cleanup = Owner_wire.start();
+    let test = (mode, label) => {
+      let* page = Playwright.newPage(browser);
+      let* _ = Playwright.goto(page, baseUrl ++ "/#" ++ mode);
+      let* client = session(context(page), page);
+      let* initial = visibilityListeners(client);
+      let* () = addScript(page, {"path": Playwright.cwd()
+        ++ "/packages/universal-reason-react/store/test-browser/generated/StorePolicyApp.bundle.js"});
+      let* () = if (mode == "visibility") {
+        let* _ = Playwright.waitForSelector(page, "body[data-ready]");
+        let* active = visibilityListeners(client);
+        let* () = BrowserTestUtils.assertTrue(~label="One visibility listener while active",
+          active == initial + 1, ~details="Unexpected visibility listener count");
+        /* Headless Chromium does not reliably change document visibility on
+           freeze/thaw. Bubble a visibilitychange to the real document while
+           it is visible; the listener and elapsed-time check are unmocked. */
+        dispatchEvent(page, "body", "visibilitychange");
+      } else {resolve()};
+      let* _ = Playwright.waitForSelector(page, "body[data-policy-result]");
+      let* result = BrowserTestUtils.bodyText(page);
+      let* () = BrowserTestUtils.assertTrue(~label, result == "Owner checks passed", ~details=result);
+      let* remaining = visibilityListeners(client);
+      BrowserTestUtils.assertTrue(~label=mode ++ ": visibility listener removed",
+        remaining == initial, ~details="Visibility listener leaked");
+    };
+    test("owner", "Shared transport: real upgrades, recovery, wake, stalled handshake and release")
+    |> then_(() => test("review", "Lease retirement, setManual, query isolation, late baselines and private endings"))
+    |> then_(() => test("mixed", "Two mounted stores and queries: routing, replay, release orders and retirement"))
+    |> then_(() => test("visibility", "A visible document checks elapsed heartbeat time"))
+    |> catch(error => {cleanup(); BrowserTestUtils.rejectPromiseError(error)})
+    |> then_(() => {cleanup(); resolve()});
+  };
+
   let handoff = (browser, suffix) => {
     let* context = Playwright.newContext(browser);
     let* sender = Playwright.newPageInContext(context);
@@ -1596,6 +1653,7 @@ let run = () => {
             |> then_(_ => testOptionalQueryHooksPreserveHookOrder(~browser))
             |> then_(_ => testUseMutationResultBrowserState(~browser))
             |> then_(_ => PolicyTest.run(browser))
+            |> then_(_ => PolicyTest.owner(browser))
             |> then_(_ => browser->Playwright.close)
           )
      })

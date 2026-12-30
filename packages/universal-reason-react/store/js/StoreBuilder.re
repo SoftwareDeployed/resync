@@ -873,6 +873,7 @@ let buildSynced =
       type p,
       type se,
       type ss,
+      ~owner=?,
       input: synced_input(s, a, st, sub, p, se, ss),
     )
     : (module Runtime.SyncedStore with type state = s and type action = a and type t = st and type stream_event = se and type streaming_state = ss) => {
@@ -880,7 +881,8 @@ let buildSynced =
   let hooks = input.hooks;
 
   module M =
-    StoreOffline.Synced.MakeWithPolicy({
+    StoreOffline.Synced.MakeConfigured({
+      let owner = owner;
       type state = s;
       type action = a;
       type store = st;
@@ -929,7 +931,7 @@ let buildSynced =
 };
 
 let buildCrud =
-    (type s, type a, type st, type sub, type r, input: synced_crud_input(s, a, st, sub, r))
+    (type s, type a, type st, type sub, type r, ~owner=?, input: synced_crud_input(s, a, st, sub, r))
     : (module Runtime.SyncedStore with type state = s and type action = a and type t = st and type stream_event = unit and type streaming_state = unit) => {
   let stateElementId = stateElementIdOrDefault(input.persistence.stateElementId);
   let hooks = input.hooks;
@@ -947,7 +949,9 @@ let buildCrud =
     );
 
   module M =
-    StoreOffline.Synced.Make({
+    StoreOffline.Synced.MakeConfigured({
+      let owner = owner;
+      let policy = StoreOffline.Synced.OfflineFirst;
       type state = s;
       type action = a;
       type store = st;

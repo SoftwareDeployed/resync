@@ -74,6 +74,15 @@ let getQueryCache = (): QueryCache.t => {
   QueryCache.make();
 };
 
+let initCacheWithOwner = owner =>
+  QueryCache.initWithOwner(~owner, getQueryCache());
+
+let disposeCache = () => {
+  let previous = queryCacheRef^;
+  queryCacheRef := None;
+  Option.iter(QueryCache.dispose, previous);
+};
+
 // Initialize query cache with WebSocket URLs
 [@melange_only]
 let initCache = (~eventUrl: string, ~baseUrl: string) => {
