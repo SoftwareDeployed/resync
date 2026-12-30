@@ -92,6 +92,33 @@ let subscribe = (registry, ws, channel) =>
   Lwt_main.run(M.subscribe(registry, ~connection_id=1, ~load_snapshot=_ => Lwt.return("{}"), ws, channel))
   |> ignore;
 
+let rejection = () => {
+  let tasks = Queue.create();
+  let (blocked, release) = Lwt.wait();
+  let writes = ref([]);
+  let adapter = F.Fake_adapter.create();
+  let membership = registry(adapter, tasks, payload => {
+    writes := [payload, ...writes^];
+    blocked;
+  }, ());
+  let base = F.make_runtime(adapter);
+  let runtime: Middleware.t = {...base, membership};
+  let ws = F.make_test_websocket();
+  subscribe(membership, ws, "room");
+  let handling = Middleware.handle_message(runtime, F.request, ws, 1, ["room"],
+    {|{"type":"mutation","actionId":"bad","action":{"kind":"save"}}|});
+  Alcotest.(check(bool, "wait for scheduled drain", true, Lwt.is_sleeping(handling)));
+  let drain = Queue.take(tasks)();
+  Alcotest.(check(bool, "wait for blocked writer", true, Lwt.is_sleeping(handling)));
+  Lwt.wakeup_later(release, `Sent);
+  Lwt_main.run(drain);
+  ignore(Lwt_main.run(handling));
+  let ack = Middleware.ack_message(~channel="room", ~action_id="", ~status="error",
+    ~error="Invalid mutation frame: actionId must be a valid UUID", ());
+  Alcotest.(check(bool, "rejection delivered with snapshot", true,
+    String.includes(~affix=ack, List.hd(writes^))));
+};
+
 let identity = () => {
   let open Yojson.Basic.Util;
   let tasks = Queue.create();
@@ -217,6 +244,7 @@ let accounting = () => {
 let suite = (
   "outbound delivery",
   [
+    Alcotest.test_case("drain a rejection before closing", `Quick, rejection),
     Alcotest.test_case("bounded FIFO with one drain", `Quick, batch),
     Alcotest.test_case("patch and custom identities survive batching and fan-out", `Quick, identity),
     Alcotest.test_case("versioned patches and snapshot-only edge recovery", `Quick, revisions),

@@ -243,7 +243,7 @@ module PolicyTest = {
       ++ "," ++ reply("todos", "ok") ++ "," ++ reply("todos", "error") ++ "]}");
   };
 
-  let handoff = browser => {
+  let handoff = (browser, suffix) => {
     let* context = Playwright.newContext(browser);
     let* sender = Playwright.newPageInContext(context);
     let* peer = Playwright.newPageInContext(context);
@@ -269,9 +269,9 @@ module PolicyTest = {
       );
     let* () = route(sender, true);
     let* () = route(peer, false);
-    let* () = mount(sender, "#sender");
+    let* () = mount(sender, "#sender" ++ suffix);
     let* _ = Playwright.waitForSelector(sender, "body[data-write-sent]");
-    let* () = mount(peer, "#peer");
+    let* () = mount(peer, "#peer" ++ suffix);
     let* _ = Playwright.waitForSelector(peer, "body[data-policy-result]");
     let* peerId = BrowserTestUtils.bodyText(peer);
     let* () = drop(Option.get(original^));
@@ -279,7 +279,7 @@ module PolicyTest = {
     let* senderId = BrowserTestUtils.bodyText(sender);
     let* () = Playwright.closeContext(context);
     BrowserTestUtils.assertTrue(
-      ~label="A peer tab resumes one write; the origin settles on reconnect without another send",
+      ~label="A peer tab resumes one write; the origin settles on reconnect without another send" ++ suffix,
       UUID.isValidKey(senderId) && peerId == senderId && writes^ == [|senderId, senderId|],
       ~details="The tabs disagreed on the UUID or reopened a completed action",
     );
@@ -350,7 +350,8 @@ module PolicyTest = {
          },
       ~details="Unexpected private send, replay count or action identity",
     );
-    handoff(browser);
+    let* () = handoff(browser, "");
+    handoff(browser, "-pruned");
   };
 };
 
@@ -1051,11 +1052,12 @@ module ProbeSchema = {
 };
 
 module AckProbe = StoreOffline.Synced.Make(ProbeSchema);
+let onPrivateConfirmation: ref(string => unit) = ref(_ => ());
 module PrivateProbe = StoreOffline.Synced.MakeWithPolicy({
   include ProbeSchema;
   let cache = `None;
   let policy = StoreOffline.Synced.PrivateOnline({
-    onConfirmed: _ => (),
+    onConfirmed: state => onPrivateConfirmation^(state),
     onDisconnect: _ => (),
   });
   let scopeKeyOfState = state => state == "other-seat" ? "other" : "seat";
@@ -1069,6 +1071,37 @@ module PrivateProbe = StoreOffline.Synced.MakeWithPolicy({
    dispatcher, frame writer, acknowledgement handling and close path. */
 [@mel.obj]
 external testWire: (~readyState: int, ~send: (string => unit), ~close: (unit => unit), unit) => WebSocket.t = "";
+
+[@mel.get] external aborted: Socket.signal => bool = "aborted";
+
+let testReopenedBatch = () => {
+  let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
+  mux.owner.isConnecting = true;
+  let subscribe = onSnapshot => Mux.subscribe(
+    ~channel="table", ~onSnapshot, ~onAck=(_, _, _) => (),
+    ~onPatch=(~payload as _, ~timestamp as _) => (), mux,
+  );
+  let release = ref(() => ());
+  let seen = ref(0);
+  let first = subscribe(_ => {
+    release^();
+    subscribe(_ => incr(seen))->ignore;
+  });
+  release := () => Mux.unsubscribe(mux, first);
+  mux.owner.probe.delay = 8000;
+  let frame = {|{"type":"snapshot","channel":"table","payload":{}}|};
+  Socket.receiveFrame(mux.owner, {|{"type":"batch","messages":[|} ++ frame ++ "," ++ frame ++ "]}");
+  Socket.receiveFrame(mux.owner, frame);
+  let probe = mux.owner.probe;
+  let signal = Socket.signal(probe.controller);
+  let reopening = !aborted(signal) && probe.delay == 8000;
+  Mux.dispose(mux);
+  BrowserTestUtils.assertTrue(
+    ~label="Reopening discards the old batch and disposal aborts the replacement probe",
+    seen^ == 1 && reopening && aborted(signal),
+    ~details="Stale delivery, reset backoff or a leaked readiness request",
+  );
+};
 
 let testAckRouting = () => {
   let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
@@ -1096,6 +1129,7 @@ let testAckRouting = () => {
     ++ {|","status":"|} ++ status ++ {|"}|};
   let receive = Socket.receiveFrame(mux.owner);
   receive(reply(id, "history", "error"));
+  receive(reply(id, "TABLE", "error"));
   receive(reply(UUID.make(), "table", "ok"));
   receive(reply(id, "table", "later"));
   let ignored = Array.length(received^) == 0;
@@ -1105,12 +1139,17 @@ let testAckRouting = () => {
   let _ = Mux.sendMutation(~subscription=first, ~actionId=next, ~action, mux);
   Mux.unsubscribe(mux, first);
   receive(reply(next, "table", "ok"));
+  let uuidChannel = "store:" ++ String.uppercase_ascii(id);
+  let uuidOrigin = subscribe(uuidChannel);
+  let key = UUID.make();
+  let _ = Mux.sendMutation(~subscription=uuidOrigin, ~actionId=key, ~action, mux);
+  receive(reply(key, id, "ok"));
   let channel = StoreJson.field(StoreJson.parse((writes^)[0]), "channel");
   Mux.dispose(mux);
   BrowserTestUtils.assertTrue(
     ~label="Acks match the sending subscription and UUID exactly once",
     sent && ignored && channel == Some(ProbeSchema.action_to_json("table"))
-    && received^ == [|("store:table", id, "ok")|],
+    && received^ == [|("store:table", id, "ok"), (uuidChannel, key, "ok")|],
     ~details="Unknown, duplicate, wrong-channel or released writes reached a sibling",
   );
 };
@@ -1162,6 +1201,7 @@ let testPrivateOnline = () => {
     ~onClose=P.stopCommands,
     ~onPatch=P.handlePatch,
     ~onSnapshot=P.handleSnapshot,
+    ~onSnapshotConfirmed=P.notifyConfirmed,
     ~onAck=(id, status, error) => P.handleAck(~shouldApplySideEffects=() => true, id, status, error),
     mux,
   );
@@ -1202,8 +1242,12 @@ let testPrivateOnline = () => {
   let blocked = rejected(dispatch());
   let protected = confirmed^ == "90" && writes^ == 0 && Mux.needsSnapshot(origin)
     && !mux.owner.isClosing;
+  let immediate = ref(None);
+  onPrivateConfirmation := state =>
+    if (state == "100" && confirmed^ == state) {immediate := Some(dispatch())};
   snapshot(4, "100");
-  let first = dispatch();
+  onPrivateConfirmation := _ => ();
+  let first = Option.get(immediate^);
   let id = P.lifecycle.pendingActionIdsRef.contents[0];
   Socket.receiveFrame(mux.owner, {|{"type":"ack","channel":"other","status":"ok","actionId":"|} ++ id ++ {|"}|});
   let stillPending = P.status().pendingActions == 1 && confirmed^ == "100" && writes^ == 1;
@@ -1227,11 +1271,57 @@ let testPrivateOnline = () => {
   |> then_(_ => Js.Promise.all([|premature, blocked, lost, offline|]))
   |> then_(results =>
        BrowserTestUtils.assertTrue(
-         ~label="Private commands require a snapshot and never replay after a lost ack",
+         ~label="Recovery permits synchronous onConfirmed commands without replaying lost acks",
          noEarlyWrite && protected && stillPending && safe && results == [|true, true, true, true|],
          ~details="Premature write, optimistic replay, cross-channel ack or an unsettled mutation",
        )
      );
+};
+
+let testSettlementDisposal = () => {
+  module P = PrivateProbe;
+  let id = UUID.make();
+  let generation = P.scopeGenerationRef^;
+  let events = ref(0);
+  let listener = P.Events.listen(_ => incr(events));
+  Hashtbl.replace(P.commands, id, "bet");
+  StoreRuntimeLifecycle.markActionPending(P.lifecycle, id);
+  let current = () => P.isCurrentScopeGeneration(generation);
+  let status = StoreRuntimeLifecycle.subscribeStatus(P.lifecycle, _ =>
+    if (current()) {P.dispose()}
+  );
+  P.handleAck(~shouldApplySideEffects=current, id, "ok", None);
+  StoreRuntimeLifecycle.unsubscribeStatus(P.lifecycle, status);
+  P.Events.unlisten(listener);
+  BrowserTestUtils.assertTrue(
+    ~label="Disposal from a settlement listener suppresses stale command events",
+    !current() && events^ == 0 && Hashtbl.length(P.commands) == 0,
+    ~details="A command effect escaped its session",
+  );
+};
+
+let testLateLedgerWrite = () => {
+  module P = StoreOffline.Synced.Make({
+    include ProbeSchema;
+    let cache = `None;
+  });
+  let mount = () => P.sourceRef := Some({
+    get: () => "initial", set: _ => (), update: _ => (), revision: () => 0,
+  });
+  mount();
+  let pending = P.dispatchForMutation("change");
+  P.dispose();
+  mount();
+  pending |> then_(() => resolve(false)) |> catch(_ => resolve(true))
+  |> then_(rejected => {
+       let empty = Hashtbl.length(P.pendingActions) == 0;
+       P.dispose();
+       BrowserTestUtils.assertTrue(
+         ~label="A late ledger write cannot recreate a pending action after remount",
+         rejected && empty,
+         ~details="The previous mount restored a detached mutation",
+       );
+     });
 };
 
 let testAckSettlement = () => {
@@ -1466,13 +1556,16 @@ let run = () => {
   |> then_(_ => testWhenIdleWaitsForPendingActionSettlement())
   |> then_(_ => testPersistenceOpsRunInOrder())
   |> then_(_ => testPersistenceFailure())
+  |> then_(_ => testLateLedgerWrite())
   |> then_(_ => testAckSettlement())
   |> then_(_ => testActionIds())
+  |> then_(_ => testReopenedBatch())
   |> then_(_ => testAckRouting())
   |> then_(_ => RealtimeEventTest.delivery())
   |> then_(_ => RealtimeEventTest.revisions(testWire))
   |> then_(_ => RealtimeEventTest.eviction())
   |> then_(_ => testPrivateOnline())
+  |> then_(_ => testSettlementDisposal())
   |> then_(_ => testBootFailure())
   |> then_(_ => testPrunableAckedActionIdsHandleMalformedUuid())
   |> then_(_ => testPrunableAckedActionIdsHandleCurrentUuidTimestamp())

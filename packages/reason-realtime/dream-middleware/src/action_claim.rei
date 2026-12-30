@@ -8,6 +8,7 @@ type t = pri {
   request_hash: string,
   sequence: option(int),
   replay_only: bool,
+  mutable replay_position: option(int),
 };
 
 let scope_hash: scope => string;
@@ -18,5 +19,7 @@ let make: (
   ~action: Yojson.Basic.t,
 ) => result(t, string);
 let replay_only: t => t;
+/* For a matching command receipt only, report the authoritative position. */
+let confirm_replay: (t, int) => unit;
 let conflict: Mutation_result.t;
 let unavailable: Mutation_result.t;

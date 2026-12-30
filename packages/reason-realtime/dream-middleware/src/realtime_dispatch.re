@@ -23,7 +23,7 @@ let mutation = (~execute: Realtime_actions.t, ~channel, ~send, ~close, request, 
   | Frame.Mutation(_, action) =>
     let* result = execute(request, ~channel, action);
     send_result(~channel, ~action_id=action.action_id, ~send, result);
-  | InvalidMutation(action_id, error) =>
+  | InvalidMutation(_, action_id, error) =>
     let* () = send(Frame.ack(~channel, ~action_id, ~status="error", ~error, ()));
     close();
   | _ => Lwt.return_unit
@@ -65,9 +65,9 @@ let handle = (
       ~channel, ~action_id=action.action_id, ~status="error", ~error="Not subscribed", (),
     ));
     unchanged();
-  | Mutation(_, _) | InvalidMutation(_, _) =>
+  | Mutation(_, _) | InvalidMutation(_, _, _) =>
     let channel = switch (frame) {
-    | Mutation(Some(id), _) => id
+    | Mutation(Some(id), _) | InvalidMutation(Some(id), _, _) => id
     | _ => current
     };
     let* () = mutation(~execute, ~channel, ~send, ~close, request, frame);

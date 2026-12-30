@@ -389,6 +389,12 @@ let make = () => {
     && game.players[PokerEngine.humanIndex].chips > 0
     && PokerEngine.fundedCount(game) >= 2;
   let felted = !shared && game.handOver && game.players[PokerEngine.humanIndex].chips <= 0;
+  let showingBust = isConnected && felted && !reviewingBust;
+  let wasShowingBust = React.useRef(false);
+  React.useEffect1(() => {
+    wasShowingBust.current = showingBust;
+    None;
+  }, [|showingBust|]);
   let roomLabel = string_of_int(room.players) ++ (room.players == 1 ? " player" : " players") ++ " at the table";
   let privateTurn =
     game.handNumber == 0
@@ -522,7 +528,7 @@ let make = () => {
                ? <div className="hand-flow-actions">
                    <span className="next-hand-status" role="status"> {React.string(status)} </span>
                    {connectionState == Connecting ? React.null :
-                      <button className="primary-action" type_="button" onClick={_ => reloadTable()}>
+                      <button className="primary-action" type_="button" autoFocus={wasShowingBust.current} onClick={_ => reloadTable()}>
                         {React.string("Reconnect")}
                       </button>}
                  </div>
@@ -811,7 +817,7 @@ let make = () => {
       <span> {React.string("UNIVERSAL REASON REACT")} </span>
       <span> {React.string("SSR lobby | server-streamed hands | standard 52-card deck")} </span>
     </footer>
-    {isConnected && felted && !reviewingBust
+    {showingBust
        ? <div className="felted-overlay" role="dialog" ariaModal={true} ariaLabelledby="felted-title" ariaDescribedby="felted-description">
            <div className="felted-dialog">
              <span className="eyebrow"> {React.string("HAND COMPLETE")} </span>

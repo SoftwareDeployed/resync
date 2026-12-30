@@ -2,6 +2,18 @@
 
 This is a one-time, offline cutover, not startup DDL. The guard uses PostgreSQL transaction status functions (`txid_current`, `txid_status`); verify runtime access to both on the writer. Tested with PostgreSQL 16. Use a backup and rehearse on a copy. Do not mix old and new writers or dual-write.
 
+## Staying on the unscoped ledger
+
+No migration is required for UUID case changes. Upgrade all writers together:
+new writers insert lowercase UUIDs and recognize existing mixed-case keys in
+both generic and per-mutation tables. Native `uuid` uses the primary key.
+For large `text` ledgers, have the owner add an expression index to avoid a
+scan on each claim, e.g. `CREATE INDEX CONCURRENTLY ON _resync_actions
+(lower(action_id));` (repeat for each active per-mutation table instead if
+there is no generic table). The runtime does not create this index. Check
+for previously duplicated case variants and reconcile ambiguous outcomes
+before deployment; don't delete receipts that still have outstanding retries.
+
 ## Cutover
 
 1. Stop accepting new work. **Drain or permanently retire every retry with an opaque, noncanonical or transformed legacy ID before switching**, including offline clients and queues. Never assign a new UUID to an old retry. Preserving arbitrary text does not associate it with a reformatted ID. If you cannot establish that these retries are gone, do not migrate.

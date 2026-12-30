@@ -170,7 +170,7 @@ let action_id_expr (module Db : Caqti_lwt.CONNECTION) table =
   let query =
     Caqti_request.Infix.(
       T.string ->! T.string
-    ) "SELECT COALESCE((SELECT udt_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = 'action_id'), 'text')"
+    ) "SELECT atttypid::regtype::text FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass($1) AND attname = 'action_id' AND NOT attisdropped"
   in
   let* result = Db.find query table in
   match result with
@@ -214,23 +214,38 @@ let resolve_storage db ~mutation_name =
                  mutation_name
                  (match per_mutation_table with Some table -> table | None -> "<invalid mutation table name>"))))
 
+(* UUID columns already normalize case and have a usable PK. On text,
+   check for pre-upgrade spellings before inserting the canonical key;
+   concurrent new writers still serialize on ON CONFLICT. *)
+let canonical id = if UUID.isValidKey id then String.lowercase_ascii id else id
+
+let predicate expr id =
+  if expr = "$1" && UUID.isValidKey id then "lower(action_id) = lower($1)"
+  else "action_id = " ^ expr
+
+let unless_present table expr id =
+  if expr = "$1" && UUID.isValidKey id then
+    Printf.sprintf "WHERE NOT EXISTS (SELECT FROM %s WHERE %s)" table (predicate expr id)
+  else ""
+
 let check (module Db : Caqti_lwt.CONNECTION) storage ~mutation_name ~action_id =
   log "check.begin %s storage=%s"
     (mutation_label ~mutation_name ~action_id) (storage_label storage);
   let* result =
     match storage with
-    | Per_mutation_table { table; _ } ->
+    | Per_mutation_table { table; action_id_expr } ->
       let query =
         Caqti_request.Infix.(
           T.string ->? T.(t2 string (option string))
-        ) (Printf.sprintf "SELECT status, error_message FROM %s WHERE action_id::text = $1" table)
+        ) (Printf.sprintf "SELECT status, error_message FROM %s WHERE %s" table (predicate action_id_expr action_id))
       in
       Db.find_opt query action_id
-    | Generic_table _ ->
+    | Generic_table { action_id_expr } ->
       let query =
         Caqti_request.Infix.(
           T.(t2 string string) ->? T.(t2 string (option string))
-        ) "SELECT status, error_message FROM _resync_actions WHERE action_id::text = $1 AND mutation_name = $2"
+        ) (Printf.sprintf "SELECT status, error_message FROM _resync_actions WHERE %s AND mutation_name = $2"
+             (predicate action_id_expr action_id))
       in
       Db.find_opt query (action_id, mutation_name)
   in
@@ -260,54 +275,58 @@ let check (module Db : Caqti_lwt.CONNECTION) storage ~mutation_name ~action_id =
     Lwt.return (Ok `New)
 
 let claim_action (module Db : Caqti_lwt.CONNECTION) storage ~mutation_name ~action_id =
+  let action_id = canonical action_id in
   match storage with
   | Per_mutation_table { table; action_id_expr } ->
       Caqti_request.Infix.(T.string ->? T.int64)
         (Printf.sprintf
-           "INSERT INTO %s (action_id, status, error_message) VALUES (%s, 'ok', NULL) ON CONFLICT (action_id) DO NOTHING RETURNING txid_current()"
-           table action_id_expr)
+           "INSERT INTO %s (action_id, status, error_message) SELECT %s, 'ok', NULL %s ON CONFLICT (action_id) DO NOTHING RETURNING txid_current()"
+           table action_id_expr (unless_present table action_id_expr action_id))
       |> fun query -> Db.find_opt query action_id
   | Generic_table { action_id_expr } ->
       Caqti_request.Infix.(T.(t2 string string) ->? T.int64)
         (Printf.sprintf
-           "INSERT INTO _resync_actions (action_id, mutation_name, status, error_message) VALUES (%s, $2, 'ok', NULL) ON CONFLICT (action_id) DO NOTHING RETURNING txid_current()"
-           action_id_expr)
+           "INSERT INTO _resync_actions (action_id, mutation_name, status, error_message) SELECT %s, $2, 'ok', NULL %s ON CONFLICT (action_id) DO NOTHING RETURNING txid_current()"
+           action_id_expr (unless_present "_resync_actions" action_id_expr action_id))
       |> fun query -> Db.find_opt query (action_id, mutation_name)
 
 let update_status (module Db : Caqti_lwt.CONNECTION) storage ~mutation_name ~action_id ~status ~error_message =
+  let action_id = canonical action_id in
   match storage with
-  | Per_mutation_table { table; _ } ->
+  | Per_mutation_table { table; action_id_expr } ->
       Caqti_request.Infix.(
         T.(t3 string string (option string)) ->. T.unit
       )
         (Printf.sprintf
-           "UPDATE %s SET status = $2, error_message = $3, processed_at = NOW() WHERE action_id::text = $1"
-           table)
+           "UPDATE %s SET status = $2, error_message = $3, processed_at = NOW() WHERE action_id = %s"
+           table action_id_expr)
       |> fun query -> Db.exec query (action_id, status, error_message)
-  | Generic_table _ ->
+  | Generic_table { action_id_expr } ->
       Caqti_request.Infix.(
         T.(t4 string string string (option string)) ->. T.unit
       )
-        "UPDATE _resync_actions SET status = $3, error_message = $4, processed_at = NOW() WHERE action_id::text = $1 AND mutation_name = $2"
+        (Printf.sprintf "UPDATE _resync_actions SET status = $3, error_message = $4, processed_at = NOW() WHERE action_id = %s AND mutation_name = $2"
+           action_id_expr)
       |> fun query -> Db.exec query (action_id, mutation_name, status, error_message)
 
 let record_failure_status (module Db : Caqti_lwt.CONNECTION) storage ~mutation_name ~action_id ~error_message =
+  let action_id = canonical action_id in
   match storage with
   | Per_mutation_table { table; action_id_expr } ->
       Caqti_request.Infix.(
         T.(t2 string (option string)) ->. T.unit
       )
         (Printf.sprintf
-           "INSERT INTO %s (action_id, status, error_message) VALUES (%s, 'failed', $2) ON CONFLICT (action_id) DO NOTHING"
-           table action_id_expr)
+           "INSERT INTO %s (action_id, status, error_message) SELECT %s, 'failed', $2 %s ON CONFLICT (action_id) DO NOTHING"
+           table action_id_expr (unless_present table action_id_expr action_id))
       |> fun query -> Db.exec query (action_id, error_message)
   | Generic_table { action_id_expr } ->
       Caqti_request.Infix.(
         T.(t3 string string (option string)) ->. T.unit
       )
         (Printf.sprintf
-           "INSERT INTO _resync_actions (action_id, mutation_name, status, error_message) VALUES (%s, $2, 'failed', $3) ON CONFLICT (action_id) DO NOTHING"
-           action_id_expr)
+           "INSERT INTO _resync_actions (action_id, mutation_name, status, error_message) SELECT %s, $2, 'failed', $3 %s ON CONFLICT (action_id) DO NOTHING"
+           action_id_expr (unless_present "_resync_actions" action_id_expr action_id))
       |> fun query -> Db.exec query (action_id, mutation_name, error_message)
 
 let record_failed (module Db : Caqti_lwt.CONNECTION) ~mutation_name ~action_id ~msg =

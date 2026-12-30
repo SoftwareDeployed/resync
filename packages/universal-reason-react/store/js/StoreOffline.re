@@ -864,6 +864,8 @@ module Synced = {
 
     let pendingActions: Hashtbl.t(string, StoreCache.action_record(action)) =
       Hashtbl.create(8);
+    /* Only rows known to have reached IndexedDB can later be pruned. */
+    let durableActions: Hashtbl.t(string, unit) = Hashtbl.create(8);
     let settledActionIdsRef: ref(array(string)) = ref([||]);
 
     let hasSettledActionId = actionId =>
@@ -887,6 +889,7 @@ module Synced = {
 
     let markActionSettledInMemory = actionId => {
       Hashtbl.remove(pendingActions, actionId);
+      Hashtbl.remove(durableActions, actionId);
       rememberSettledActionId(actionId);
     };
 
@@ -1062,6 +1065,17 @@ module Synced = {
            Js.Promise.resolve();
          });
 
+    let persistPending = (record: StoreCache.action_record(action)) =>
+      tryLedgerWrite(() =>
+        cachePutAction(record)
+        |> Js.Promise.then_(() => {
+             if (Schema.cache == `IndexedDB && Hashtbl.mem(pendingActions, record.id)) {
+               Hashtbl.replace(durableActions, record.id, ());
+             };
+             Js.Promise.resolve();
+           })
+      );
+
     let replayCachedActions = (~actions: StoreSource.actions(state), ~confirmed, records) => {
       let idsToDelete =
         StoreRuntimeHelpers.getPrunableAckedActionIds(
@@ -1206,7 +1220,7 @@ module Synced = {
           if (sent) {
             Controller.scheduleAckTimeout(record.id, () => handleAckTimeout(record.id));
           };
-          tryLedgerWrite(() => cachePutAction(nextRecord));
+          persistPending(nextRecord);
         };
       };
     }
@@ -1304,10 +1318,17 @@ module Synced = {
           putPendingActionRecord(ledgerRecord);
           actions.set(nextState);
           let _ =
-            tryLedgerWrite(() => cachePutAction(ledgerRecord))
-            |> Js.Promise.then_(() => sendQueuedRecord(ledgerRecord))
+            persistPending(ledgerRecord)
+            /* A new mount may already have a source for this same scope.
+               Only its own ledger scan may resume a detached dispatch. */
+            |> Js.Promise.then_(() =>
+                 Hashtbl.mem(pendingActions, actionId)
+                   ? sendQueuedRecord(ledgerRecord) : Js.Promise.resolve()
+               )
             |> Js.Promise.then_(() => {
-                 broadcastOptimisticAction(ledgerRecord);
+                 if (Hashtbl.mem(pendingActions, actionId)) {
+                   broadcastOptimisticAction(ledgerRecord);
+                 };
                  Js.Promise.resolve();
                });
           Ok(actionId);
@@ -1345,30 +1366,44 @@ module Synced = {
         let scopeKey = Schema.scopeKeyOfState(confirmedStateRef^);
         /* Merge one durable scan with live dispatches. Storage can be
            disabled or unavailable; never depend on a second socket queue. */
+        let durableAtStart = Hashtbl.copy(durableActions);
         let _ =
           cacheGetActionsByScope(~scopeKey, ())
-          |> Js.Promise.catch(_ => Js.Promise.resolve([||]))
+          |> Js.Promise.catch(_ => {
+               Hashtbl.clear(durableAtStart);
+               Js.Promise.resolve([||]);
+             })
           |> Js.Promise.then_(records => {
                if (isCurrentScopeGeneration(scopeGeneration)) {
                  let missing = Hashtbl.copy(pendingActions);
+                 let complete = (row: StoreCache.action_record(action), outcome) => {
+                   Controller.clearAckTimeout(row.id);
+                   markActionSettledInMemory(row.id);
+                   finishAction(
+                     ~shouldApplySideEffects=() => isCurrentScopeGeneration(scopeGeneration),
+                     ~actionId=row.id, ~action=Some(row.action), outcome,
+                   );
+                 };
                  records->Js.Array.forEach(~f=(row: StoreCache.action_record(action)) => {
                    Hashtbl.remove(missing, row.id);
                    let status = StoreActionLedger.statusOfString(row.status);
                    if (StoreActionLedger.isTerminalStatus(status) && Hashtbl.mem(pendingActions, row.id)) {
                      /* A different tab already settled this row while this
                         connection was offline. Do not reopen it. */
-                     Controller.clearAckTimeout(row.id);
-                     markActionSettledInMemory(row.id);
-                     let outcome = status == Acked ? Ok(()) :
-                       Error(Option.value(row.error, ~default="Mutation failed"));
-                     finishAction(
-                       ~shouldApplySideEffects=() => isCurrentScopeGeneration(scopeGeneration),
-                       ~actionId=row.id, ~action=Some(row.action), outcome,
-                     );
+                     complete(row, status == Acked ? Ok(()) :
+                       Error(Option.value(row.error, ~default="Mutation failed")));
                    };
                  });
-                 let all = Hashtbl.fold((_, row, acc) =>
-                   acc->Js.Array.concat(~other=[|row|]), missing, records);
+                 /* Only covered acknowledgements are pruned. A failed scan
+                    or a write racing this scan is not evidence of success. */
+                 let all = Hashtbl.fold((id, row: StoreCache.action_record(action), acc) =>
+                   if (Hashtbl.mem(durableAtStart, id) && row.scopeKey == scopeKey
+                       && Hashtbl.mem(pendingActions, id) && isCurrentScopeGeneration(scopeGeneration)) {
+                     complete(row, Ok(()));
+                     acc;
+                   } else {
+                     acc->Js.Array.concat(~other=[|row|]);
+                   }, missing, records);
                  StoreActionLedger.sortByEnqueuedAt(all)
                  ->Js.Array.forEach(~f=(row: StoreCache.action_record(action)) =>
                      if (isCurrentScopeGeneration(scopeGeneration)
@@ -1395,8 +1430,7 @@ module Synced = {
       | Some(outcome) when privateOnline =>
         if (shouldApplySideEffects()) {
           switch (settleCommand(actionId, outcome)) {
-          | None => ()
-          | Some(action) =>
+          | Some(action) when shouldApplySideEffects() =>
             switch (outcome) {
             | Ok(()) =>
               emitEvent(StoreEvents.ActionAcked({actionId, action: Some(action)}));
@@ -1405,6 +1439,7 @@ module Synced = {
               emitEvent(StoreEvents.ActionFailed({actionId, action: Some(action), message}));
               Schema.onActionError(message);
             };
+          | _ => ()
           };
         }
       | Some(outcome) =>
@@ -1423,9 +1458,17 @@ module Synced = {
       | OfflineFirst =>
         persistConfirmedState(~broadcast=true, state);
         refreshOptimisticState();
-      | PrivateOnline({onConfirmed, _}) =>
+      | PrivateOnline(_) =>
         Option.iter((source: StoreSource.actions(state)) => source.set(state), sourceRef^);
-        onConfirmed(state);
+      };
+    };
+
+    /* A snapshot observer may immediately send a command. Notify only
+       after the router has committed the accepted recovery baseline. */
+    let notifyConfirmed = () => {
+      switch (Schema.policy) {
+      | OfflineFirst => ()
+      | PrivateOnline({onConfirmed, _}) => onConfirmed(confirmedStateRef^)
       };
     };
 
@@ -1468,6 +1511,7 @@ module Synced = {
            replay complete before any patch-adjacent events fire. Raw patch
            frames stay internal to the synced runtime. */
         applyConfirmed(nextConfirmedState);
+        notifyConfirmed();
         /* Reconcile streaming state after confirmed patch */
         switch (Schema.streams) {
         | Some({reconcilePatch, _}) =>
@@ -1576,6 +1620,8 @@ module Synced = {
                 && handlePatch(~payload, ~timestamp),
               ~onSnapshot=snapshotJson =>
                 isCurrentScopeGeneration(scopeGeneration) && handleSnapshot(snapshotJson),
+              ~onSnapshotConfirmed=() =>
+                if (isCurrentScopeGeneration(scopeGeneration)) {notifyConfirmed()},
               ~onAck=(actionId, status, error) =>
                 handleAck(
                   ~shouldApplySideEffects=() =>
@@ -1618,6 +1664,7 @@ module Synced = {
           if (record.scopeKey != scopeKey) {
             Controller.clearAckTimeout(id);
             Hashtbl.remove(pendingActions, id);
+            Hashtbl.remove(durableActions, id);
             finishMutation(id, Error("Store scope changed; mutation outcome unknown"));
             StoreRuntimeLifecycle.markActionSettled(lifecycle, id);
           },
@@ -1793,6 +1840,7 @@ module Synced = {
         StoreRuntimeLifecycle.markActionSettled(lifecycle, id);
       }, Hashtbl.copy(pendingActions));
       Hashtbl.clear(pendingActions);
+      Hashtbl.clear(durableActions);
       Option.iter(BroadcastChannel.close, Controller.getBroadcastChannel());
       Controller.setBroadcastChannel(None);
       Option.iter(id => QueryCache.unlistenLoadedResults(~t=UseQuery.getQueryCache(), id), queryResultListenerIdRef^);

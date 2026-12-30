@@ -7,7 +7,7 @@ type t =
   | Select(string)
   | Unsubscribe(string)
   | Mutation(option(string), mutation)
-  | InvalidMutation(string, string)
+  | InvalidMutation(option(string), string, string)
   | Media(string)
   | Malformed
   | Ignore;
@@ -30,7 +30,12 @@ let action_id = json =>
   | _ => None
   };
 
-let decode_mutation = json =>
+let decode_mutation = json => {
+  let channel = switch (text("channel", json)) {
+  | Some("") => None
+  | other => other
+  };
+  let invalid = (id, error) => InvalidMutation(channel, id, error);
   switch (action_id(json), field("action", json)) {
   | (Some(action_id), Some(action)) =>
     switch (text("kind", action)) {
@@ -39,14 +44,15 @@ let decode_mutation = json =>
       switch (field("channel", json)) {
       | None => Mutation(None, write)
       | Some(`String(channel)) when channel != "" => Mutation(Some(channel), write)
-      | _ => InvalidMutation(action_id, "Invalid mutation frame: invalid channel")
+      | _ => invalid(action_id, "Invalid mutation frame: invalid channel")
       }
-    | None => InvalidMutation(action_id, "Invalid mutation frame: missing kind")
+    | None => invalid(action_id, "Invalid mutation frame: missing kind")
     }
   | (None, _) when Option.is_some(field("actionId", json)) =>
-    InvalidMutation("", "Invalid mutation frame: actionId must be a valid UUID")
-  | (id, _) => InvalidMutation(Option.value(id, ~default=""), "Invalid mutation frame")
+    invalid("", "Invalid mutation frame: actionId must be a valid UUID")
+  | (id, _) => invalid(Option.value(id, ~default=""), "Invalid mutation frame")
   };
+};
 
 let decode = json =>
   switch (text("type", json)) {

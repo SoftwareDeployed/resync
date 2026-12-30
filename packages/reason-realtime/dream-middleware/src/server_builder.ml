@@ -80,6 +80,8 @@ let with_middleware
     ?dispatch_mutation
     ?authorize_action
     ?scoped_action_store
+    ?memory_receipt_capacity
+    ?memory_receipt_ttl
     ?validate_mutation
     ?handle_media
     ?handle_disconnect
@@ -91,6 +93,7 @@ let with_middleware
         Middleware.create ~adapter ~resolve_subscription ~load_snapshot ?snapshot_revision
           ?handle_mutation ?handle_mutation_without_db ?dispatch_mutation
           ?authorize_action ?scoped_action_store ?validate_mutation
+          ?memory_receipt_capacity ?memory_receipt_ttl
           ?handle_media ?handle_disconnect ()
       in
       let extra_routes =

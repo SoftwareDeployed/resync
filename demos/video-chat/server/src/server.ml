@@ -259,6 +259,8 @@ let () =
   builder
   |> Server_builder.with_packed_adapter adapter
   |> Server_builder.with_pre_start (fun () -> Lwt.async media_polling_loop)
+  (* Serve the shell only for declared pages: /room/:roomId takes one
+     segment; deeper room URLs get a server 404. *)
   |> Server_builder.with_providers ~router:Routes.router
        ~page:html_shell
        (Server_builder.health_binding :: Server_builder.realtime_binding realtime ::

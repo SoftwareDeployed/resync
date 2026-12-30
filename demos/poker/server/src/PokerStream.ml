@@ -46,13 +46,21 @@ let handler ?store ?(heartbeat_timeout_ms = 15_000) ~configured_model ~configure
          close frame must not hold a saved seat until the ten-minute idle alarm.
          Keep it out of the player clock and the persisted checkpoint. *)
       let heartbeat_deadline = ref None in
-      let due () =
-        match PokerClock.due clock, !heartbeat_deadline with
-        | `Disconnect, _ -> `Idle
-        | _, Some deadline when clock.now () >= deadline -> `Lost
-        | `Fold, _ -> `Fold
-        | `Wait ms, None -> `Wait ms
-        | `Wait ms, Some deadline -> `Wait (min ms (max 0 (deadline - clock.now ())))
+      let first_ping = Lwt_condition.create () in
+      let expired () = Option.fold ~none:false
+          ~some:(fun deadline -> clock.now () >= deadline) !heartbeat_deadline in
+      (* Never wait for the journal here. A renewal only moves the deadline
+         later, so the previous alarm can wake and recheck it. *)
+      let rec watch_transport () =
+        match !heartbeat_deadline with
+        | None ->
+            let* () = Lwt_condition.wait first_ping in
+            watch_transport ()
+        | Some deadline ->
+            let remaining = deadline - clock.now () in
+            if remaining <= 0 then Lwt.return `Closed else
+            let* () = Lwt_unix.sleep (float remaining /. 1000.) in
+            watch_transport ()
       in
       let decision_in_flight = ref false in
       let next_hand_in_flight = ref false in
@@ -359,19 +367,13 @@ let handler ?store ?(heartbeat_timeout_ms = 15_000) ~configured_model ~configure
       in
       (* Replay is a read, not a turn or lease extension. Ignore credentials
          submitted after joining or dealing; a socket cannot switch owners. *)
-      let receive body =
-        match PokerProtocol.parse_frame body with
-        (* Transport heartbeats never count as player activity. *)
-        | Ok `Ping ->
-            heartbeat_deadline := Some (clock.now () + heartbeat_timeout_ms);
-            Lwt_condition.signal changed ();
-            send_text (Yojson.Safe.to_string (`Assoc ["type", `String "pong"]))
+      let receive (frame : (PokerProtocol.intent, string) result) = match frame with
         | Error message -> send_error message; Lwt.return_unit
-        | Ok (`Intent (Restore token)) when !membership = None && (!game).handNumber = 0 ->
+        | Ok (Restore token) when !membership = None && (!game).handNumber = 0 ->
             (match store with
              | None -> send_error "Sessions are not enabled."; Lwt.return_unit
              | Some db -> restore ~retry:[0.25; 0.5; 1.; 1.5] db token)
-        | Ok (`Intent (Replay (number, request_id))) ->
+        | Ok (Replay (number, request_id)) ->
             (match journal () with
              | None -> send_error "No saved hands."; Lwt.return_unit
              | Some log ->
@@ -379,12 +381,22 @@ let handler ?store ?(heartbeat_timeout_ms = 15_000) ~configured_model ~configure
                  pending := Some (log, seat, number, request_id);
                  if not !reading then begin reading := true; Lwt.async read_replay end;
                  Lwt.return_unit)
-        | Ok (`Intent Leave) when Option.is_some !membership -> leave (Option.get !membership)
-        | Ok (`Intent intent) ->
+        | Ok Leave when Option.is_some !membership -> leave (Option.get !membership)
+        | Ok intent ->
             (match handle_intent intent with
              | Error message -> send_error message
              | Ok () -> (match intent with Set_mode _ -> () | _ -> PokerClock.activity clock));
             Lwt.return_unit
+      in
+      let receive_game frame =
+        let* ok = ready () in
+        if !closed || not ok || expired () then Lwt.return `Closed else
+        match PokerClock.due clock with
+        | `Disconnect -> Lwt.return `Idle
+        | `Fold ->
+            (* Don't allow a late action to win a race with a due alarm. *)
+            (match expire_turn () with Ok () -> Lwt.return `Continue | Error _ -> Lwt.return `Closed)
+        | `Wait _ -> let+ () = receive frame in `Continue
       in
       let rec receive_loop () =
         let* incoming =
@@ -392,28 +404,36 @@ let handler ?store ?(heartbeat_timeout_ms = 15_000) ~configured_model ~configure
             (fun () -> Dream.receive socket)
             (fun _exn -> Lwt.return_none)
         in
-        let* ok = ready () in
-        if !closed || not ok then Lwt.return `Closed else
-        (* Check before processing buffered frames: a late ping cannot revive
-           an expired writer when the event loop or network resumes. *)
-        match incoming, due () with
-        | None, _ | _, `Lost -> Lwt.return `Closed
-        | _, `Idle -> Lwt.return `Idle
-        | Some _, `Fold ->
-            (* Don't allow a late packet to win a race with a due alarm. *)
-            (match expire_turn () with Ok () -> receive_loop () | Error _ -> Lwt.return `Closed)
-        | Some body, `Wait _ ->
-            let* () = receive body in
-            receive_loop ()
+        (* Receipt means Dream returned the frame, not when bytes reached
+           the network. Buffered pings cannot revive an expired lease. *)
+        if !closed || expired () then Lwt.return `Closed else
+        match incoming with
+        | None -> Lwt.return `Closed
+        | Some body ->
+            let* result = match PokerProtocol.parse_frame body with
+            | Ok `Ping ->
+                (* Even a due fold belongs to the game watchdog. Wake it
+                   without making this pong wait for a pending save. *)
+                let first = !heartbeat_deadline = None in
+                heartbeat_deadline := Some (clock.now () + heartbeat_timeout_ms);
+                if first then Lwt_condition.signal first_ping ();
+                Lwt_condition.signal changed ();
+                let+ () = send_text (Yojson.Safe.to_string (`Assoc ["type", `String "pong"])) in
+                `Continue
+            | Ok (`Intent intent) -> receive_game (Ok intent)
+            | Error message -> receive_game (Error message)
+            in
+            match result with
+            | `Continue -> receive_loop ()
+            | (`Idle | `Closed) as reason -> Lwt.return reason
       in
-      (* One cancellable wait per connection. An asynchronous table broadcast
+      (* An asynchronous table broadcast
          can start our turn while receive_loop is blocked in Dream.receive. *)
       let rec watch () =
         let* ok = ready () in
-        if !closed || not ok then Lwt.return `Closed else
-        match due () with
-        | `Lost -> Lwt.return `Closed
-        | `Idle -> Lwt.return `Idle
+        if !closed || not ok || expired () then Lwt.return `Closed else
+        match PokerClock.due clock with
+        | `Disconnect -> Lwt.return `Idle
         | `Fold ->
             (match expire_turn () with Ok () -> watch () | Error _ -> Lwt.return `Closed)
         | `Wait ms ->
@@ -424,7 +444,7 @@ let handler ?store ?(heartbeat_timeout_ms = 15_000) ~configured_model ~configure
       let* () = send_text (solo_state ()) in
       let* reason =
         Lwt.finalize
-          (fun () -> Lwt.catch (fun () -> Lwt.pick [ receive_loop (); watch () ])
+          (fun () -> Lwt.catch (fun () -> Lwt.pick [ watch_transport (); receive_loop (); watch () ])
               (function Lwt.Canceled -> Lwt.fail Lwt.Canceled
                       | _ -> Lwt.return `Closed))
           (fun () ->

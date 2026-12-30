@@ -32,6 +32,9 @@ val with_middleware :
   ?dispatch_mutation:Middleware.dispatch_mutation ->
   ?authorize_action:Realtime_actions.authorize_action ->
   ?scoped_action_store:(module Action_store.Scoped) ->
+  (* Per no-DB runtime, including pending actions. TTL in seconds from settlement. *)
+  ?memory_receipt_capacity:int ->
+  ?memory_receipt_ttl:float ->
   ?validate_mutation:(Dream.request -> Yojson.Basic.t -> (unit, string) result Lwt.t) ->
   ?handle_media:(Middleware.broadcast_fn -> Dream.request -> string -> string -> (unit, string) result Lwt.t) ->
   ?handle_disconnect:(Middleware.broadcast_fn -> string -> unit Lwt.t) ->

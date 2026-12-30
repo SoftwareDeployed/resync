@@ -67,11 +67,32 @@ let heartbeat_restore store =
   let* lobby = read host "state" in
   let room = member "room" lobby in
   let code = member "code" room in
-  let* () = M.send host {|{ "type" : "ping" }|} in
-  let* _ = read host "pong" in
+  let live = Hashtbl.find PokerSavedRoom.active (to_string code) in
+  let clock = (Option.get live.room.seats.(live.room.host)).clock in
+  let idle = clock.idle_at in
+  let ping () =
+    let* () = M.send host {|{ "type" : "ping" }|} in
+    Lwt_unix.with_timeout 1. (fun () -> read host "pong") in
+  let* _ = ping () in
+  (* Hold a real save behind a controlled predecessor. Neither the ping nor
+     lease expiry should wait for it; a new reader must still wait. *)
+  let gate, release = Lwt.wait () in
+  live.log.pending <- gate;
+  PokerSavedRoom.save live ignore;
+  let* _ = ping () in
+  check "ping does not extend idle clock" (clock.idle_at = idle);
+  let* () = send host "deal" in
   let* eof = Lwt_unix.with_timeout 2. (fun () -> M.receive host) in
   check "missed heartbeat closes old socket" (eof = None);
   check "lost host released before reconnect" (not (Hashtbl.mem PokerRoom.tables (to_string code)));
+  let loading = PokerJournal.load store ~token in
+  check "pending write survives expiry" (Lwt.is_sleeping live.log.pending);
+  check "restore waits for pending write" (Lwt.is_sleeping loading &&
+    Hashtbl.mem PokerJournal.writing (PokerJournal.digest token));
+  Lwt.wakeup release ();
+  let* loaded = loading in
+  check "restore reads latest revision"
+    ((Option.get loaded).journal.revision = live.log.revision);
   let* replacement = restore store token in
   let* renewed = credential replacement in
   let* _ = archive replacement in
@@ -81,6 +102,36 @@ let heartbeat_restore store =
     (renewed = token && member "code" seat = code && member "host" seat = `Bool true);
   let* () = close replacement in
   print_endline "Heartbeat: stale socket released and same lobby host restored OK";
+  Lwt.return_unit
+
+let heartbeat_fold store =
+  let* host = connect store in
+  let* guest = connect store in
+  let* () = send host "host" in
+  let* _ = credential host in
+  let* lobby = read host "state" in
+  let code = member "code" (member "room" lobby) in
+  let* () = send ~fields:["code", code] guest "join" in
+  let* _ = credential guest in
+  let* _ = game host in
+  let* _ = game guest in
+  let* () = send host "deal" in
+  let* _ = game host in
+  let* _ = game guest in
+  (* Expire the actor without waking the sleeping game alarm. The next
+     frame must both wake the fold and get a transport reply. *)
+  let live = Hashtbl.find PokerSavedRoom.active (to_string code) in
+  let actor = (Option.get live.room.seats.(live.room.host)).clock in
+  let turn = Option.get actor.turn in
+  actor.turn <- Some { turn with regular_end = actor.now () - 1 };
+  let* () = M.send host {|{"type":"ping"}|} in
+  let* _ = read host "pong" in
+  let* _ = game host in
+  let* _ = game guest in
+  check "expired turn still folds" actor.sitting_out;
+  let* () = close host in
+  let* () = close guest in
+  print_endline "Heartbeat: expired turn folds without swallowing ping OK";
   Lwt.return_unit
 
 let private_game store =
@@ -320,5 +371,5 @@ let () =
   let store = PokerStore.create url in
   Lwt_main.run (Lwt_unix.with_timeout 12. (fun () ->
       let* () = PokerStore.check store in
-      Lwt.join [heartbeat_restore store; private_game store; reopen_lobby store;
+      Lwt.join [heartbeat_restore store; heartbeat_fold store; private_game store; reopen_lobby store;
                 solo store "local"; solo store "jev"; solo store "fallback"]))

@@ -52,8 +52,8 @@ let command = (cursor, ~authorize, ~action_id, ~sequence, ~action, run: run, cal
         } else if (sequence != cursor.last + 1) {
           Lwt.return(Action_claim.unavailable);
         } else {
-          /* Only a fresh, settled handler may advance this cursor. A conflict,
-             replay or unconfirmed commit must not consume another position. */
+          /* An overlapping attachment may already have settled this position.
+             Never infer a matching replay from the acknowledgement text. */
           let started = ref(false);
           cursor.uncertain = true;
           let* result = run(claim, () => {
@@ -63,9 +63,8 @@ let command = (cursor, ~authorize, ~action_id, ~sequence, ~action, run: run, cal
           switch (result) {
           | NoAck => ()
           | Ack(_) | Ack_after_commit(_) =>
-            if (started^) {
-              cursor.last = sequence;
-            };
+            cursor.last = started^ ? sequence :
+              Option.value(claim.replay_position, ~default=cursor.last);
             cursor.uncertain = false;
           };
           Lwt.return(result);

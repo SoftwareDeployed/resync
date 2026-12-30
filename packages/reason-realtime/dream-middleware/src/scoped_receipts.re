@@ -44,7 +44,7 @@ let last_processed = (module Db: Caqti_lwt.CONNECTION, scope_hash) => {
 };
 
 let claim = (module Db: Caqti_lwt.CONNECTION, claim: Action_claim.t) => {
-  let {Action_claim.scope_hash, action_id, mutation_name, request_hash, sequence, replay_only} = claim;
+  let {Action_claim.scope_hash, action_id, mutation_name, request_hash, sequence, replay_only, _} = claim;
   let* legacy = Lwt.bind(Db.find(tombstone, action_id), Caqti_lwt.or_fail);
   if (legacy) {
     Lwt.return(`Replay(Action_claim.unavailable));
@@ -66,11 +66,21 @@ let claim = (module Db: Caqti_lwt.CONNECTION, claim: Action_claim.t) => {
       /* A competing insert blocks on the PK. Read in a separate statement
          so READ COMMITTED sees the winner even after a long wait. */
       let* receipt = Lwt.bind(Db.find_opt(lookup, (scope_hash, action_id)), Caqti_lwt.or_fail);
-      let replay = switch (receipt) {
-      | Some((hash, _, _)) when hash != request_hash => Action_claim.conflict
-      | Some((_, "ok", _)) => Ack(Ok(()))
-      | Some((_, "failed", Some(message))) => Ack(Error(message))
-      | _ => Action_claim.unavailable
+      let matching = result => {
+        let* () = switch (sequence) {
+        | Some(_) when !replay_only =>
+          let* position = last_processed((module Db), scope_hash);
+          Action_claim.confirm_replay(claim, position);
+          Lwt.return_unit;
+        | _ => Lwt.return_unit
+        };
+        Lwt.return(result);
+      };
+      let* replay = switch (receipt) {
+      | Some((hash, _, _)) when hash != request_hash => Lwt.return(Action_claim.conflict)
+      | Some((_, "ok", _)) => matching(Ack(Ok(())))
+      | Some((_, "failed", Some(message))) => matching(Ack(Error(message)))
+      | _ => Lwt.return(Action_claim.unavailable)
       };
       Lwt.return(`Replay(replay));
     };

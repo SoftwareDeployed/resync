@@ -126,7 +126,7 @@ let replay = () => {
 
 /* One tab loses its reply. Its peer picks up the syncing row from the
    shared ledger; when the first tab reconnects it observes the result. */
-let handoff = (~sender) => {
+let handoff = (~sender, ~prune=false, ()) => {
   module Store = (val make(~name="test.handoff", ~channel="list:todos", ()));
   let count = ref(0);
   let acked = Js.Promise.make((~resolve, ~reject as _) => {
@@ -145,8 +145,14 @@ let handoff = (~sender) => {
   let* id = acked;
   let* row = StoreActionLedger.get(~storeName="test.handoff", ~id, ());
   let settled = switch (row) {
-  | Some(row: StoreActionLedger.t) => row.status == "acked" && count^ == 1
-  | None => false
+  | Some(row: StoreActionLedger.t) => row.status == "acked" && count^ == 1 && !(sender && prune)
+  | None => sender && prune && count^ == 1
+  };
+  /* Simulate a covering confirmation pruning the peer's ack before reconnect. */
+  let* () = if (!sender && prune && settled) {
+    StoreActionLedger.deleteByIds(~storeName="test.handoff", ~ids=[|id|], ());
+  } else {
+    resolve();
   };
   Store.dispose();
   report(body, settled ? id : "Unsettled handoff");
@@ -177,8 +183,10 @@ let run = () => {
 };
 
 switch (mode) {
-| "#sender" => handoff(~sender=true)
-| "#peer" => handoff(~sender=false)
+| "#sender" => handoff(~sender=true, ())
+| "#peer" => handoff(~sender=false, ())
+| "#sender-pruned" => handoff(~sender=true, ~prune=true, ())
+| "#peer-pruned" => handoff(~sender=false, ~prune=true, ())
 | _ => run()
 }
 |> catch(_ => {report(body, "Policy fixture failed"); resolve()})

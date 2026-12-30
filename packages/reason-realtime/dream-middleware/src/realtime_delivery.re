@@ -20,6 +20,7 @@ type t = {
   write: string => Lwt.t(outcome),
   schedule: (unit => Lwt.t(unit)) => unit,
   on_failure: unit => Lwt.t(unit),
+  mutable finishing: option((Lwt.t(unit), Lwt.u(unit))),
   mutable draining: bool,
   mutable closed: bool,
 };
@@ -35,6 +36,7 @@ let create = (~schedule=schedule_drain, ~write, ~on_failure, ()) => {
   write,
   schedule,
   on_failure,
+  finishing: None,
   draining: false,
   closed: false,
 };
@@ -45,7 +47,23 @@ let close = queue => {
   queue.closed = true;
   queue.draining = false;
   Queue.clear(queue.pending);
+  Option.iter(((_, release)) => Lwt.wakeup_later(release, ()), queue.finishing);
+  queue.finishing = None;
 };
+
+/* Stop accepting broadcasts so they cannot evict a terminal error or
+   keep the socket open. The existing writer still owns the last batch. */
+let finish = queue =>
+  switch (queue.finishing) {
+  | Some((done_, _)) => done_
+  | None when !queue.draining =>
+    close(queue);
+    Lwt.return_unit;
+  | None =>
+    let waiter = Lwt.wait();
+    queue.finishing = Some(waiter);
+    fst(waiter);
+  };
 
 let next = queue => {
   let count = min(batch_size, Queue.length(queue.pending));
@@ -56,6 +74,7 @@ let rec drain = queue =>
   switch (next(queue)) {
   | None =>
     queue.draining = false;
+    if (Option.is_some(queue.finishing)) {close(queue)};
     Lwt.return_unit;
   | Some(payload) =>
     let* result = queue.write(payload);
@@ -73,7 +92,7 @@ let rec drain = queue =>
   };
 
 let enqueue = (queue, payload) => {
-  if (!queue.closed) {
+  if (!queue.closed && Option.is_none(queue.finishing)) {
     if (Queue.length(queue.pending) >= max_pending) {
       ignore(Queue.take(queue.pending));
     };

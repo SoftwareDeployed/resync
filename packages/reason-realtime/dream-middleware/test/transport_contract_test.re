@@ -59,6 +59,33 @@ let frames = () => {
   )]);
 };
 
+let private_frame = () => {
+  let runtime = F.make_runtime(F.Fake_adapter.create());
+  let body = {|{"type":"attach","credential":"private-test-secret"}|};
+  let (input, output) = Unix.pipe();
+  flush(stderr);
+  let saved = Unix.dup(Unix.stderr);
+  Unix.dup2(output, Unix.stderr);
+  Unix.close(output);
+  let logs = Unix.in_channel_of_descr(input);
+  let captured = Fun.protect(
+    ~finally=() => close_in(logs),
+    () => {
+      Fun.protect(
+        ~finally=() => {
+          flush(stderr);
+          Unix.dup2(saved, Unix.stderr);
+          Unix.close(saved);
+        },
+        () => ignore(Lwt_main.run(socket(runtime, body, ()))),
+      );
+      In_channel.input_all(logs);
+    },
+  );
+  Alcotest.(check(bool, "no attach credential in receive logs", false,
+    String.includes(~affix="private-test-secret", captured)));
+};
+
 let mutation_routing = () => {
   let calls = ref(0);
   let runtime = F.make_runtime(
@@ -90,6 +117,14 @@ let mutation_routing = () => {
     let (closed, _) = write(63, target);
     Alcotest.(check(bool, "invalid channel is not a legacy write", true, closed));
   }, ["null", "42", {|""|}]);
+  let malformed = Printf.sprintf(
+    {|{"type":"mutation","channel":"other","actionId":"%s","action":{}}|}, F.action_id(63),
+  );
+  let error = Middleware.ack_message(
+    ~channel="other", ~action_id=F.action_id(63), ~status="error",
+    ~error="Invalid mutation frame: missing kind", (),
+  );
+  check("missing kind rejects on origin", (true, [error]), Lwt_main.run(socket(runtime, malformed, ())));
   let forwarded = channel => F.edge_request(runtime, Printf.sprintf(
     {|{"type":"mutation","actionId":"%s","subscription":"other","channel":"%s","action":{"kind":"save"}}|},
     F.action_id(64), channel,
@@ -148,7 +183,7 @@ let concurrent = () => {
   Alcotest.(check(int, "one execution", 1, calls^));
 };
 
-let concurrent_commit = () => {
+let concurrent_commit = cancel_original => {
   let calls = ref(0);
   let effects = ref(0);
   let order = ref([]);
@@ -172,11 +207,16 @@ let concurrent_commit = () => {
     let retry = edge(runtime, request);
     let abandoned = socket(runtime, request, ());
     Lwt.cancel(abandoned);
+    if (cancel_original) {Lwt.cancel(first)};
+    Alcotest.(check(bool, "commit gate survives cancellation", true, Lwt.is_sleeping(gate)));
     Alcotest.(check(bool, "original is still running", true, Lwt.is_sleeping(first)));
     Alcotest.(check(bool, "edge awaits original", true, Lwt.is_sleeping(retry)));
     Lwt.wakeup_later(release, ());
-    let* (_, replies) = first;
-    Alcotest.(check(list(string), "original ack", [ack], replies));
+    let* () = cancel_original ? Lwt.return_unit : {
+      let* (_, replies) = first;
+      Alcotest.(check(list(string), "original ack", [ack], replies));
+      Lwt.return_unit;
+    };
     let* response = retry;
     let* () = check_edge(response, ack, ~snapshot=true);
     let* (_, replay) = socket(runtime, request, ());
@@ -185,7 +225,32 @@ let concurrent_commit = () => {
   });
   Alcotest.(check(int, "one execution", 1, calls^));
   Alcotest.(check(int, "only the original gets the effect", 1, effects^));
-  Alcotest.(check(list(string), "original acknowledgement before effect", ["ack", "effect"], List.rev(order^)));
+  if (!cancel_original) {
+    Alcotest.(check(list(string), "original acknowledgement before effect", ["ack", "effect"], List.rev(order^)));
+  };
+};
+
+let bounded_replay = () => {
+  let calls = ref(0);
+  let runtime = Middleware.create(
+    ~adapter=Adapter.pack((module F.Fake_adapter), F.Fake_adapter.create()),
+    ~resolve_subscription=(_, selection) => Lwt.return_some(selection),
+    ~load_snapshot=(_, _) => Lwt.return("{}"),
+    ~memory_receipt_capacity=1,
+    ~memory_receipt_ttl=3600.,
+    ~handle_mutation_without_db=(_, _, ~action_id as _, ~mutation_name as _, _) => {
+      incr(calls);
+      Lwt.return(Mutation_result.Ack(Ok(())));
+    },
+    (),
+  );
+  let send = n => ignore(Lwt_main.run(socket(runtime, frame(n), ())));
+  send(56);
+  send(56);
+  Alcotest.(check(int, "retained unscoped key replays", 1, calls^));
+  send(57);
+  send(56);
+  Alcotest.(check(int, "evicted unscoped key executes again", 3, calls^));
 };
 
 let runtime_receipts = () => {
@@ -281,11 +346,14 @@ let membership = () => {
 let suite = (
   "transport contracts",
   [
+    Alcotest.test_case("private attach frames stay out of logs", `Quick, private_frame),
     Alcotest.test_case("legacy and JSON frames", `Quick, frames),
     Alcotest.test_case("route mutation replies to a selected channel", `Quick, mutation_routing),
     Alcotest.test_case("both transports validate before execution", `Quick, validation),
     Alcotest.test_case("concurrent edge and socket rejection replay", `Quick, concurrent),
-    Alcotest.test_case("concurrent retries do not repeat commit effects", `Quick, concurrent_commit),
+    Alcotest.test_case("concurrent retries do not repeat commit effects", `Quick, () => concurrent_commit(false)),
+    Alcotest.test_case("cancelling the original preserves commit", `Quick, () => concurrent_commit(true)),
+    Alcotest.test_case("unscoped replay ends at configured capacity", `Quick, bounded_replay),
     Alcotest.test_case("runtime-local retries and exception replay", `Quick, runtime_receipts),
     Alcotest.test_case("NoAck, retry and one post-ack effect", `Quick, no_ack),
     Alcotest.test_case("first and last listener transitions", `Quick, membership),

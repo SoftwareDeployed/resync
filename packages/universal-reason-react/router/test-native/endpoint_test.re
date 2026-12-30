@@ -109,6 +109,31 @@ let () = {
     ~middleware, [(hidden, _ => Dream.respond("frame"))]);
   assert(body(run(privateRoutes, `POST, "/shop/frame")) == "frame");
   assert(log^ == "A");
+  /* Storefront roots are known only when loading the premise. */
+  let storefront: t(unit) = create([
+    resource(files),
+    index(~page=(module Example), ()),
+    route(~path="item/:id", ~page=(module Example), [], ()),
+  ]);
+  let shop = UniversalRouterDream.app(
+    ~router=storefront,
+    ~getServerState=context => Lwt.return(
+      context.basePath == "/shop"
+        ? UniversalRouterDream.Redirect({location: "/ok", permanent: false})
+        : UniversalRouterDream.NotFound
+    ),
+    ~render=(~context as _, ~serverState as _, ()) => React.null,
+    (),
+  );
+  let page = UniversalRouterDream.handler(~app=shop);
+  let mounted = UniversalRouterDream.mount(~router=storefront, ~page,
+    [(files, _ => Dream.respond("asset"))]);
+  let shops = mounted @ [Dream.get("/**", page)];
+  assert(status(run(mounted, `GET, "/shop")) == 404);
+  assert(status(run(shops, `GET, "/shop")) == 303);
+  assert(status(run(shops, `GET, "/shop/item/42")) == 303);
+  assert(status(run(shops, `GET, "/unknown/item/42")) == 404);
+  assert(body(run(shops, `GET, "/assets/app.js")) == "asset");
   let methods = [put("/x"), delete("/x"), head("/x")];
   let byMethod: t(unit) = create(List.map(e => resource(e), methods));
   let dispatch = UniversalRouterDream.endpointRoutes(~router=byMethod,
