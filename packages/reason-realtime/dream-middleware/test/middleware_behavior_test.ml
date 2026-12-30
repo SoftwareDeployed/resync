@@ -47,6 +47,12 @@ end
 
 let request = Dream.request ""
 
+let action_id n = Printf.sprintf "019ebb8d-9185-74d6-a7b7-%012x" n
+
+let mutation n =
+  Printf.sprintf {|{"type":"mutation","actionId":"%s","action":{"kind":"noop"}}|}
+    (action_id n)
+
 let make_runtime
   ?(resolve_subscription = fun _request selection -> Lwt.return_some selection)
   ?(load_snapshot = fun _request channel ->
@@ -103,7 +109,7 @@ let suite =
         Lwt.return (if selection = "list:abc" then Some "abc" else None))
       adapter in
     let read body = edge_request runtime body in
-    let denied = read {|{"type":"mutation","subscription":"invalid"}|} in
+    let denied = read {|{"type":"mutation","subscription":"invalid","actionId":"019ebb8d-9185-74d6-a7b7-ed347907b650","action":{"kind":"noop"}}|} in
     Alcotest.(check bool) "unknown" true (Dream.status denied = `Not_Found);
     let response = read {|{"type":"select","subscription":"list:abc"}|} in
     let body = Lwt_main.run (Dream.body response) |> Yojson.Basic.from_string in
@@ -125,8 +131,8 @@ let suite =
       Alcotest.(check string) "actionId" id (body |> member "ack" |> member "actionId" |> to_string);
       (body |> member "ack" |> member "status" |> to_string, member "snapshot" body <> `Null)
     in
-    Alcotest.(check (pair string bool)) "rejected" ("error", false) (send "one" "reject");
-    Alcotest.(check (pair string bool)) "committed" ("ok", true) (send "two" "add");
+    Alcotest.(check (pair string bool)) "rejected" ("error", false) (send (action_id 13) "reject");
+    Alcotest.(check (pair string bool)) "committed" ("ok", true) (send (action_id 14) "add");
     Alcotest.(check int) "only one snapshot" 1 !count);
   Alcotest.test_case "ping replies with pong" `Quick (fun () ->
     let adapter = Fake_adapter.create () in
@@ -198,7 +204,7 @@ let suite =
     let _ =
     Lwt_main.run
     (Middleware.handle_message_with_io runtime request []
-    "{\"type\":\"mutation\",\"actionId\":\"a-1\",\"action\":{\"kind\":\"noop\"}}"
+    (mutation 1)
     ~send:(fun message ->
       sent := message :: !sent;
       Lwt.return_unit)
@@ -206,7 +212,7 @@ let suite =
     ~subscribe:(fun channel -> Lwt.return_some channel)
     ~unsubscribe:(fun _channel -> Lwt.return_unit))
     in
-    let payload = Middleware.ack_message ~channel:"" ~action_id:"a-1" ~status:"ok" () in
+    let payload = Middleware.ack_message ~channel:"" ~action_id:(action_id 1) ~status:"ok" () in
     if !sent = [ payload ] then ()
     else Alcotest.fail "Expected ok ack payload");
   Alcotest.test_case "mutation after_commit runs after ack" `Quick (fun () ->
@@ -223,7 +229,7 @@ let suite =
     let _ =
       Lwt_main.run
         (Middleware.handle_message_with_io runtime request []
-           "{\"type\":\"mutation\",\"actionId\":\"after-1\",\"action\":{\"kind\":\"noop\"}}"
+           (mutation 2)
            ~send:(fun _message ->
              events := "ack" :: !events;
              Lwt.return_unit)
@@ -245,24 +251,15 @@ let suite =
     Lwt.return (Mutation_result.Ack (Ok ()))
     in
     let runtime = make_runtime ~handle_mutation ~use_db:Test_db.use_unused adapter in
-    let _ =
-    Lwt_main.run
-    (Middleware.handle_message_with_io runtime request []
-    "{\"type\":\"mutation\",\"actionId\":\"dup-1\",\"action\":{\"kind\":\"noop\"}}"
-    ~send:(fun _ -> Lwt.return_unit)
-    ~close:(fun () -> Lwt.return_unit)
-    ~subscribe:(fun _ -> Lwt.return_some "c")
-    ~unsubscribe:(fun _channel -> Lwt.return_unit))
+    let run_once () =
+      Middleware.handle_message_with_io runtime request [] (mutation 3)
+        ~send:(fun _ -> Lwt.return_unit)
+        ~close:(fun () -> Lwt.return_unit)
+        ~subscribe:(fun _ -> Lwt.return_some "c")
+        ~unsubscribe:(fun _channel -> Lwt.return_unit)
     in
-    let _ =
-    Lwt_main.run
-    (Middleware.handle_message_with_io runtime request []
-    "{\"type\":\"mutation\",\"actionId\":\"dup-1\",\"action\":{\"kind\":\"noop\"}}"
-    ~send:(fun _ -> Lwt.return_unit)
-    ~close:(fun () -> Lwt.return_unit)
-    ~subscribe:(fun _ -> Lwt.return_some "c")
-    ~unsubscribe:(fun _channel -> Lwt.return_unit))
-    in
+    let _ = Lwt_main.run (run_once ()) in
+    let _ = Lwt_main.run (run_once ()) in
     if !call_count = 1 then ()
     else Alcotest.fail (Printf.sprintf "Expected handler called once, got %d" !call_count));
   Alcotest.test_case "mutation failure records and replays" `Quick (fun () ->
@@ -274,29 +271,18 @@ let suite =
     in
     let runtime = make_runtime ~handle_mutation ~use_db:Test_db.use_unused adapter in
     let sent = ref [] in
-    let _ =
-    Lwt_main.run
-    (Middleware.handle_message_with_io runtime request []
-    "{\"type\":\"mutation\",\"actionId\":\"fail-1\",\"action\":{\"kind\":\"noop\"}}"
-    ~send:(fun message ->
-      sent := message :: !sent;
-      Lwt.return_unit)
-    ~close:(fun () -> Lwt.return_unit)
-    ~subscribe:(fun _ -> Lwt.return_some "c")
-    ~unsubscribe:(fun _channel -> Lwt.return_unit))
+    let run_once () =
+      Middleware.handle_message_with_io runtime request [] (mutation 4)
+        ~send:(fun message ->
+          sent := message :: !sent;
+          Lwt.return_unit)
+        ~close:(fun () -> Lwt.return_unit)
+        ~subscribe:(fun _ -> Lwt.return_some "c")
+        ~unsubscribe:(fun _channel -> Lwt.return_unit)
     in
-    let _ =
-    Lwt_main.run
-    (Middleware.handle_message_with_io runtime request []
-    "{\"type\":\"mutation\",\"actionId\":\"fail-1\",\"action\":{\"kind\":\"noop\"}}"
-    ~send:(fun message ->
-      sent := message :: !sent;
-      Lwt.return_unit)
-    ~close:(fun () -> Lwt.return_unit)
-    ~subscribe:(fun _ -> Lwt.return_some "c")
-    ~unsubscribe:(fun _channel -> Lwt.return_unit))
-    in
-    let payload = Middleware.ack_message ~channel:"" ~action_id:"fail-1" ~status:"error" ~error:"bad" () in
+    let _ = Lwt_main.run (run_once ()) in
+    let _ = Lwt_main.run (run_once ()) in
+    let payload = Middleware.ack_message ~channel:"" ~action_id:(action_id 4) ~status:"error" ~error:"bad" () in
     if !call_count = 1 && !sent = [ payload; payload ] then ()
     else Alcotest.fail "Expected handler called once and two error acks");
   Alcotest.test_case "mutation db exception still acks when failure recording fails" `Quick (fun () ->
@@ -314,7 +300,7 @@ let suite =
     let _ =
       Lwt_main.run
         (Middleware.handle_message_with_io runtime request []
-           "{\"type\":\"mutation\",\"actionId\":\"db-error-1\",\"action\":{\"kind\":\"noop\"}}"
+           (mutation 5)
            ~send:(fun message ->
              sent := message :: !sent;
              Lwt.return_unit)
@@ -325,7 +311,7 @@ let suite =
     let payload =
       Middleware.ack_message
         ~channel:""
-        ~action_id:"db-error-1"
+        ~action_id:(action_id 5)
         ~status:"error"
         ~error:"Failure(\"primary db unavailable\")"
         ()
@@ -346,24 +332,15 @@ let suite =
     Lwt.return Mutation_result.NoAck
     in
     let runtime = make_runtime ~handle_mutation ~use_db:Test_db.use_unused adapter in
-    let _ =
-    Lwt_main.run
-    (Middleware.handle_message_with_io runtime request []
-    "{\"type\":\"mutation\",\"actionId\":\"noack-1\",\"action\":{\"kind\":\"noop\"}}"
-    ~send:(fun _ -> Lwt.return_unit)
-    ~close:(fun () -> Lwt.return_unit)
-    ~subscribe:(fun _ -> Lwt.return_some "c")
-    ~unsubscribe:(fun _channel -> Lwt.return_unit))
+    let run_once () =
+      Middleware.handle_message_with_io runtime request [] (mutation 6)
+        ~send:(fun _ -> Lwt.return_unit)
+        ~close:(fun () -> Lwt.return_unit)
+        ~subscribe:(fun _ -> Lwt.return_some "c")
+        ~unsubscribe:(fun _channel -> Lwt.return_unit)
     in
-    let _ =
-    Lwt_main.run
-    (Middleware.handle_message_with_io runtime request []
-    "{\"type\":\"mutation\",\"actionId\":\"noack-1\",\"action\":{\"kind\":\"noop\"}}"
-    ~send:(fun _ -> Lwt.return_unit)
-    ~close:(fun () -> Lwt.return_unit)
-    ~subscribe:(fun _ -> Lwt.return_some "c")
-    ~unsubscribe:(fun _channel -> Lwt.return_unit))
-    in
+    let _ = Lwt_main.run (run_once ()) in
+    let _ = Lwt_main.run (run_once ()) in
     if !call_count = 2 then ()
     else Alcotest.fail (Printf.sprintf "Expected handler called twice, got %d" !call_count));
   Alcotest.test_case "handler receives db module" `Quick (fun () ->
@@ -378,7 +355,7 @@ let suite =
     let _ =
     Lwt_main.run
     (Middleware.handle_message_with_io runtime request []
-    "{\"type\":\"mutation\",\"actionId\":\"db-1\",\"action\":{\"kind\":\"noop\"}}"
+    (mutation 7)
     ~send:(fun _ -> Lwt.return_unit)
     ~close:(fun () -> Lwt.return_unit)
     ~subscribe:(fun _ -> Lwt.return_some "c")
@@ -405,7 +382,7 @@ let suite =
       let sent = ref [] in
       let run_once () =
         Middleware.handle_message_with_io runtime request []
-          "{\"type\":\"mutation\",\"actionId\":\"nodbless-1\",\"action\":{\"kind\":\"noop\"}}"
+          (mutation 8)
           ~send:(fun message ->
             sent := message :: !sent;
             Lwt.return_unit)
@@ -418,7 +395,7 @@ let suite =
       let payload =
         Middleware.ack_message
           ~channel:""
-          ~action_id:"nodbless-1"
+          ~action_id:(action_id 8)
           ~status:"ok"
           ()
       in
@@ -452,7 +429,7 @@ let suite =
       let sent = ref [] in
       let run_once () =
         Middleware.handle_message_with_io runtime request []
-          "{\"type\":\"mutation\",\"actionId\":\"nodbless-concurrent-1\",\"action\":{\"kind\":\"noop\"}}"
+          (mutation 9)
           ~send:(fun message ->
             sent := message :: !sent;
             Lwt.return_unit)
@@ -478,7 +455,7 @@ let suite =
       let payload =
         Middleware.ack_message
           ~channel:""
-          ~action_id:"nodbless-concurrent-1"
+          ~action_id:(action_id 9)
           ~status:"ok"
           ()
       in
@@ -518,7 +495,7 @@ let suite =
     let _ =
     Lwt_main.run
     (Middleware.handle_message_with_io runtime request []
-    "{\"type\":\"mutation\",\"actionId\":\"bad-kind-1\",\"action\":{}}"
+    (Printf.sprintf {|{"type":"mutation","actionId":"%s","action":{}}|} (action_id 10))
     ~send:(fun message ->
       sent := message :: !sent;
       Lwt.return_unit)
@@ -529,7 +506,7 @@ let suite =
     ~unsubscribe:(fun _channel -> Lwt.return_unit))
     in
     let payload =
-    Middleware.ack_message ~channel:"" ~action_id:"bad-kind-1" ~status:"error"
+    Middleware.ack_message ~channel:"" ~action_id:(action_id 10) ~status:"error"
     ~error:"Invalid mutation frame: missing kind" ()
     in
     if !sent = [ payload ] && !closed then ()
@@ -542,7 +519,7 @@ let suite =
     let _ =
     Lwt_main.run
     (Middleware.handle_message_with_io runtime request []
-    "{\"type\":\"mutation\",\"actionId\":\"missing-action-1\"}"
+    (Printf.sprintf {|{"type":"mutation","actionId":"%s"}|} (action_id 11))
     ~send:(fun message ->
       sent := message :: !sent;
       Lwt.return_unit)
@@ -553,7 +530,7 @@ let suite =
     ~unsubscribe:(fun _channel -> Lwt.return_unit))
     in
     let payload =
-    Middleware.ack_message ~channel:"" ~action_id:"missing-action-1" ~status:"error"
+    Middleware.ack_message ~channel:"" ~action_id:(action_id 11) ~status:"error"
     ~error:"Invalid mutation frame" ()
     in
     if !sent = [ payload ] && !closed then ()
@@ -815,7 +792,7 @@ let suite =
     let _ =
     Lwt_main.run
     (Middleware.handle_message_with_io runtime request ["c"]
-    "{\"type\":\"mutation\",\"actionId\":\"ack-1\",\"action\":{\"kind\":\"noop\"}}"
+    (mutation 12)
     ~send:(fun message -> sent := message :: !sent; Lwt.return_unit)
     ~close:(fun () -> Lwt.return_unit)
     ~subscribe:(fun channel -> Lwt.return_some channel)

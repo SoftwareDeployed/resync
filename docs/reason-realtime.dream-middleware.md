@@ -230,6 +230,54 @@ Supported messages:
 
 Responses are JSON payloads sent by the server, including `snapshot`, `patch`, `ack`, and `pong`.
 
+**Mutation keys.** `actionId` must be a hyphenated UUID (8-4-4-4-12 hexadecimal
+digits, version 1–8, RFC 9562 variant). Dream validates it before calling
+application code or accessing the action ledger. A malformed key produces
+an error ack with an empty ID and closes the WebSocket; the HTTP frame
+endpoint returns 400. The execution key is lowercase, but an ack echoes
+the caller's original valid UUID so it can be matched to the pending write.
+
+### Private subscriptions (planned)
+
+The [Resync migration plan](poker-realtime-plan.md) adds privacy and
+participant lifecycle to ordinary subscriptions on the shared WebSocket.
+It does not require a separate session runtime or a second action ledger.
+The following describes the target behavior for R1–R3 and G, not a released API.
+
+**Authorization and delivery.** A `select` identifies a subscription; it
+does not grant access. Authenticate the participant before sending a
+viewer-specific snapshot. Keep credentials out of URLs, selection strings
+and channel names. Route commands, acknowledgements and private events to
+the authorized subscription, never to whichever channel subscribed last.
+
+**Duplicate handling.** Resync handles three distinct concerns:
+
+| Field | Purpose |
+| --- | --- |
+| `actionId` | The store generates one opaque UUID per dispatch. Mutations and commands use it as the idempotency key. A retry keeps it; a new dispatch gets a new UUID. |
+| `eventId` | The producer assigns one ID per patch or custom event. Each subscriber filters repeat deliveries within a bounded window. One action can emit several distinct events. |
+| `sequence` or revision | Detect gaps and stale commands independently of either ID. The application still checks whether a move is legal on the current turn. |
+
+Commands use the same UUID validation as mutations. Send `sequence` as its
+own field, never as a suffix on `actionId`.
+
+After authorization, the shared `Action_store` guard scopes each key to the
+authenticated participant and resource. Matching duplicates share one
+execution and return the original success or rejection without repeating
+broadcasts. Reusing the key for a different operation or payload is an error.
+For durable writes, commit the outcome and effect in the same transaction.
+Protection lasts only while the record is retained; in-memory records do not
+survive a restart.
+
+**Disconnects and recovery.** Unsubscribing releases only that participant.
+A late disconnect must not evict a replacement or interrupt sibling
+subscriptions. The existing `handle_disconnect` callback still applies when
+the last subscriber leaves a channel.
+
+If a bet's acknowledgement is lost, the bet may already have committed.
+`PrivateOnline` must not resend it automatically. Reconnect, reauthorize
+and load a fresh snapshot before enabling play.
+
 ### Mutation Example
 
 For mutations annotated with `@handler sql` in the SQL file, the PPX generates a `dispatch_mutation` router that auto-dispatches them. You only need a custom `handle_mutation` for `@handler ocaml` mutations or action kinds that do not map 1:1 to SQL mutation names.
@@ -307,7 +355,7 @@ let middleware =
 
 ### Unexpected Subscriptions
 
-All authorization and tenancy checks should happen in `resolve_subscription`/`load_snapshot`; this package does not currently provide policy helpers.
+Check authorization in `resolve_subscription` and `load_snapshot` before returning data. Recheck permissions on every write; a subscription or idempotency key is not proof of access.
 
 ## Integration Notes
 

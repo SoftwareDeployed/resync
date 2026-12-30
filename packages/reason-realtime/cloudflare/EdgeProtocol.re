@@ -19,11 +19,8 @@ type reply =
   | Committed(string, string)
   | Rejected(string);
 
-let uuid =
-  Js.Re.fromStringWithFlags("^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$", ~flags="i");
-
 let channel = id =>
-  uuid->Js.Re.test(~str=id) ? Some(id->Js.String.toLowerCase) : None;
+  UUID.hasValidFormat(id) ? Some(id->Js.String.toLowerCase) : None;
 
 let field = (data, name) =>
   data->Json.decodeObject->Option.bind(obj => Js.Dict.get(obj, name));
@@ -46,7 +43,7 @@ let decode = data =>
   | Some("mutation") =>
     switch (text(data, "actionId"), field(data, "action")) {
     | (Some(actionId), Some(action))
-        when actionId != "" && String.length(actionId) <= 128
+        when UUID.isValidKey(actionId)
           && Option.is_some(text(action, "kind")) =>
       Write({actionId, action})
     | _ => Invalid(1008, "Unsupported command")

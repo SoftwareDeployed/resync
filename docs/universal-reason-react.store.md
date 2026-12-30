@@ -575,6 +575,12 @@ This means SSR stays server-first and there is no promise-gated boot path.
 - snapshots and patches advance confirmed state from server-delivered data
 - optimistic state is rebuilt from confirmed state plus remaining pending actions
 
+The store generates one UUIDv7 `actionId` per dispatch. Retries keep that
+UUID, even for identical payloads sent after a reconnect. A new dispatch
+gets a new ID. Low-level callers must supply a valid hyphenated UUID
+(version 1–8, RFC 9562 variant). A malformed key fails locally instead of
+being queued or replaced. Private commands send `sequence` separately.
+
 A server acknowledgment settles the mutation even if recording its status locally fails.
 Storage is best effort: a failed write is logged and a queued action may not survive
 reload. When switching scopes, pending callers from the previous scope reject with

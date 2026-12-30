@@ -1,10 +1,17 @@
+let setActionId = (dict, actionId) => {
+  if (!UUID.isValidKey(actionId)) {
+    invalid_arg("actionId must be a valid UUID");
+  };
+  StoreJson.Object.setString(dict, "actionId", actionId);
+};
+
 [@melange_only]
 let mutationFrameString = (actionId: string, action: StoreJson.json) =>
   StoreJson.stringify(
     json => json,
     StoreJson.Object.make(dict => {
       StoreJson.Object.setString(dict, "type", "mutation");
-      StoreJson.Object.setString(dict, "actionId", actionId);
+      setActionId(dict, actionId);
       StoreJson.Object.setJson(dict, "action", action);
     }),
   );
@@ -17,7 +24,7 @@ let commandFrameString = (~channel, ~actionId, ~sequence, ~action) =>
     StoreJson.Object.make(dict => {
       StoreJson.Object.setString(dict, "type", "command");
       StoreJson.Object.setString(dict, "channel", channel);
-      StoreJson.Object.setString(dict, "actionId", actionId);
+      setActionId(dict, actionId);
       StoreJson.Object.setInt(dict, "sequence", sequence);
       StoreJson.Object.setJson(dict, "action", action);
     }),

@@ -1167,6 +1167,8 @@ module Synced = {
 
     let sendToTransport = (record: StoreCache.action_record(action)) =>
       switch (Controller.getConnectionHandle()) {
+      /* A malformed persisted key cannot be repaired by reconnecting. */
+      | _ when !UUID.isValidKey(record.id) => Error("actionId must be a valid UUID")
       | None => Ok(false)
       | Some(handle) =>
         switch (try(Ok(Schema.action_to_json(record.action))) {
@@ -1293,6 +1295,7 @@ module Synced = {
 
     and executeDispatchWithId = (actionId: string, action: action) =>
       switch (sourceRef.contents) {
+      | _ when !UUID.isValidKey(actionId) => Error("actionId must be a valid UUID")
       | Some(actions) =>
         let currentState = actions.get();
         let validationResult =

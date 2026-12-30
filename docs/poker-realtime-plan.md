@@ -2,7 +2,7 @@
 
 Goal: a lost connection must stop play and offer recovery. The longer-term target is one authenticated, server-authoritative poker subscription on the same Resync transport as other subscriptions in the app. No automatic resubmission of bets, no private table state in shared browser storage, and no changes to existing offline-first defaults.
 
-**How to review:** read A → D bottom-up. These are the current change set, not a claim that the store migration is complete. Checkboxes mark implemented tasks, not merged releases. E → J are proposed follow-up PRs. Each builds on the previous one unless noted. Do not remove the working endpoint until the replacement passes the cutover checks.
+**How to review:** A–D fix recovery on the bridge. E–F provide the shared lifecycle and private store policy. Next, stack three framework PRs on [#22](https://github.com/SoftwareDeployed/resync/pull/22): **R1 (action identity) → R2 (execution guards) → R3 (event delivery) → G (Dream sessions) → H (poker server) → I (poker UI) → J (cutover)**. Checkboxes mark implemented tasks, not merged releases. Keep the working endpoint until the cutover checks pass.
 
 ## Review of the recommendation
 
@@ -10,11 +10,12 @@ Goal: a lost connection must stop play and offer recovery. The longer-term targe
 - **A heartbeat is not room presence.** A browser can detect lost pongs before its WebSocket closes. That does not release a server seat. Dream's `handle_disconnect` runs on last-channel unsubscribe, not every departing socket. The video-chat demo uses per-peer channels. Reuse that pattern where appropriate, but guard replacement sockets and verify every cleanup path. The ten-minute player idle deadline, turn deadline, lobby grace period and connection lease are different clocks.
 - **No persistence is not the same as no replay.** `StoreBuilder.buildSynced` selects IndexedDB; `StoreOffline` also tracks pending actions in memory and broadcasts across tabs. `RealtimeClientMultiplexed.sendAction` independently queues during disconnection and drains on open. `sendFrame` can already fail without queueing. A private online-only policy must cover all paths, not just the cache adapter. An absent ack means the outcome is unknown, not that the bet failed.
 - **Reuse application hooks, not blind broadcasts.** Dream already has `resolve_subscription`, `load_snapshot`, mutation validation, `handle_mutation_without_db` and targeted broadcasts. Today the middleware uses the most recent channel for some replies, and the multiplexed client fans out acks. Explicitly bind session commands and replies to their authorized subscription. Do not put credentials into selection strings, channel names or request URLs. Only send viewer-projected data, including on initial load, reattach and replay.
+- **Resync owns duplicate handling.** `StoreOffline` already generates UUIDs and retries ledger entries with the same `actionId`. Dream has SQL and in-memory mutation guards, but private commands and incoming events need the same framework guarantees. One bet may emit several different events. Retrying the bet must not apply it twice, and receiving a duplicate event must not hide the other events.
 - **Keep game logic in poker.** `PokerRoom`, `PokerClock`, `PokerJournal`, `PokerSavedRoom`, `PokerSolo` and `PokerProtocol` own legal play, host transfer, idle policy, visibility, persistence and hand history. Do not generalize poker timers, implement a second game reducer or replace the journal with generic CRUD. Prefer a small opt-in `buildSynced` policy over another store runtime.
 
 ## Current stack
 
-Merge in dependency order: [#13](https://github.com/SoftwareDeployed/resync/pull/13) → [#14](https://github.com/SoftwareDeployed/resync/pull/14) → [#16](https://github.com/SoftwareDeployed/resync/pull/16) → [#17](https://github.com/SoftwareDeployed/resync/pull/17) → [#18](https://github.com/SoftwareDeployed/resync/pull/18) → [#19](https://github.com/SoftwareDeployed/resync/pull/19). #13 supplies the generated `RouteHandles.Stream.href()` and Dream binding for poker as part of the six-demo router stack. #14 adds the corresponding edge transport inventory. Review A–D against #14, not against `main`, to exclude the earlier stack from the poker diff.
+Merge in dependency order: [#13](https://github.com/SoftwareDeployed/resync/pull/13) → [#14](https://github.com/SoftwareDeployed/resync/pull/14) → [#16](https://github.com/SoftwareDeployed/resync/pull/16) → [#17](https://github.com/SoftwareDeployed/resync/pull/17) → [#18](https://github.com/SoftwareDeployed/resync/pull/18) → [#19](https://github.com/SoftwareDeployed/resync/pull/19) → [#20](https://github.com/SoftwareDeployed/resync/pull/20) → [#22](https://github.com/SoftwareDeployed/resync/pull/22). #13 supplies the generated `RouteHandles.Stream.href()` and Dream binding for poker as part of the six-demo router stack. #14 adds the corresponding edge transport inventory. Review A–D against #14, not against `main`, to exclude the earlier stack from the poker diff.
 
 Do not replay [#7](https://github.com/SoftwareDeployed/resync/pull/7): its equity commit `82f8a2c` has the same stable patch ID as `800fcfb`, already merged through [#15](https://github.com/SoftwareDeployed/resync/pull/15). The older PR branch also carries unrelated pre-rebase history. No branch needs to be deleted or rewritten.
 
@@ -47,34 +48,73 @@ Do not replay [#7](https://github.com/SoftwareDeployed/resync/pull/7): its equit
 
 ### E — Unify socket lifecycle without changing the wire protocol · after D
 
-- [ ] Inventory `RealtimeClient.Socket`, `RealtimeClientMultiplexed`, `QueryCache` and `StoreOffline` callers. Extract one lifecycle owner used by both APIs; keep current public handles as adapters. Preserve `batch`, select deduplication, `custom`, `media`, ack/patch/snapshot routing and scoped `/readyz` behavior.
+- [x] Inventory `RealtimeClient.Socket`, `RealtimeClientMultiplexed`, `QueryCache` and `StoreOffline` callers. Extract one lifecycle owner used by both APIs; keep current public handles as adapters. Preserve `batch`, select deduplication, `custom`, `media`, ack/patch/snapshot routing and scoped `/readyz` behavior.
 - [ ] Expose one shared handle per app/session scope. Define who disposes it and when. Cancel readiness retries, listeners and timers on final release. Notify subscribers on timeout without waiting for close; ignore late events from replaced sockets. Distinguish manual recovery from automatic resubscription.
 - [ ] Test two channels on one physical socket, one unsubscribe leaving its peer usable, last release, two isolated scopes, malformed input, stalled opening, background wake and reconnect without duplicate callbacks. Run store, query and video-chat regressions.
 
 ### F — Add a private, online-only store policy · after E
 
-- [ ] Add an opt-in policy to `StoreBuilder.buildSynced` and its native interface. Keep existing defaults for `buildLocal`, `buildCrud` and offline-first `buildSynced`. Document valid combinations of authority, replay, storage and cross-tab behavior.
-- [ ] In `StoreOffline.Synced`, skip optimistic state changes, durable ledger, persisted snapshots, boot replay and BroadcastChannel for private sessions. Retain the last confirmed projection in memory. Never include private state in SSR hydration.
-- [ ] Reject sends until the session is attached. Use a non-queueing send, correlate acks by scope and action ID, and resolve pending callers once on ack, rejection, disconnect, timeout or disposal. Treat uncertain results as requiring a fresh snapshot, never a resend.
-- [ ] Test disconnect before send and after commit but before ack. Verify zero resends, zero IndexedDB writes, no tab broadcasts and no premature chip changes. Assert a normal todo store still persists and replays offline actions.
+- [x] Add an opt-in policy to `StoreBuilder.buildSynced` and its native interface. Keep existing defaults for `buildLocal`, `buildCrud` and offline-first `buildSynced`. Document valid combinations of authority, replay, storage and cross-tab behavior.
+- [x] In `StoreOffline.Synced`, skip optimistic state changes, durable ledger, persisted snapshots, boot replay and BroadcastChannel for private sessions. Retain the last confirmed projection in memory. Never include private state in SSR hydration.
+- [x] Reject sends until the session is attached. Use a non-queueing send, correlate acks by scope and action ID, and resolve pending callers once on ack, rejection, disconnect, timeout or disposal. Treat uncertain results as requiring a fresh snapshot, never a resend.
+- [x] Test disconnect before send and after commit but before ack. Verify zero resends, zero IndexedDB writes, no tab broadcasts and no premature chip changes. Assert a normal todo store still persists and replays offline actions.
 
-### G — Bind Dream subscriptions to participants · after E, before H
+## Framework idempotency — before the poker migration
+
+| Field | Created by | Purpose |
+| --- | --- | --- |
+| `actionId` | Resync store, once per logical dispatch | Idempotency key for a mutation or command. Retries keep it; a second deliberate dispatch gets a new key. |
+| `eventId` | Event producer, once per emitted change | Identify a patch or custom event across fan-out, batching and redelivery. One action can produce many event IDs. |
+| `sequence` / revision | Ordered session / authoritative state owner | Detect gaps and stale actions. Do not encode order into either ID or use arrival time as identity. |
+
+The target is **one committed effect per authenticated key within the ledger's retention period**, not exactly-once WebSocket delivery. A missing acknowledgement is still an unknown outcome. An idempotency key is not authorization and does not make a stale bet safe to retry.
+
+### R1 — Give all synced writes one identity contract · after F
+
+- [ ] In `StoreOffline.re` and `RealtimeClient.re`, reuse the existing opaque UUID `actionId` for both `mutation` and `command`. No new required builder option, second key, `UUID:sequence` suffix or application-generated IDs. Local-only stores stay local.
+- [ ] Validate supplied `actionId` values with one shared UUID parser on the client, at the edge and again in Dream. Require the exact 8-4-4-4-12 hex form, an assigned version (1–8) and the RFC 9562 variant. Reject malformed or missing keys before dispatch or ledger access. Never generate a replacement on retry. Compare UUIDs case-insensitively and echo the original spelling in acks.
+- [ ] Cover UUIDv4 and UUIDv7, case-only retries, non-strings, bad separators, version/variant errors, nil, whitespace and `UUID:sequence`. Assert rejected writes do not invoke handlers, enqueue retries or touch the database.
+- [ ] Preserve the ID through the offline-first ledger, retry, tab handoff and reconnect. Keep `PrivateOnline` memory-only and non-retrying, including the socket queue. Correlate acks with the originating subscription and pending ID; settle each caller once.
+- [ ] Document the wire contract in the store and Dream guides. Test two identical intentional dispatches, redelivery of one dispatch, duplicate and wrong-channel acks, and an uncertain private command followed by reconnect. Verify existing mutation frames and persisted UUIDs still work.
+
+### R2 — Share the server execution guard · after R1
+
+- [ ] Extend `Action_store` rather than adding a second ledger in `Private_session.re`. Route Dream mutations, edge-forwarded mutations and authorized session commands through one claim/result contract. Consolidate `middleware.ml`'s no-DB guard with `In_memory_action_store`; retain the `Sql_action_store` transaction path and support existing custom stores.
+- [ ] Authenticate and authorize before looking up a result. Scope the key by server-resolved principal and resource, not socket ID or channel alone. Bind the operation kind and canonical payload fingerprint to that key. Reject a different request under the same key without exposing a prior result or retaining private payloads.
+- [ ] Concurrent duplicates share one execution. Return the original success or business rejection without repeating after-commit hooks or broadcasts. Define when a rolled-back claim may retry; never report an ambiguous commit as a known failure or success.
+- [ ] For PostgreSQL, atomically claim the key, apply the write and save its outcome in one transaction. Provide a migration and rollback path for generic and per-mutation ledgers, legacy rows and restricted runtime roles. Test with two connections, a dropped ack and a process restart on disposable local PostgreSQL.
+- [ ] Bound in-memory receipts and document retention for both backends. Keep the ordered session's last processed sequence independent of reply eviction. Reject stale positions after eviction; resync if the outcome is unavailable. Do not promise restart protection for memory-only stores.
+- [ ] Run the same duplicate, conflict, concurrent delivery, failure, scope-isolation and expiry cases against both backends. Verify `NoAck`, cancellation and late failures cannot repeat a committed effect or overwrite a successful receipt.
+
+### R3 — Deduplicate inbound events per subscriber · after R2
+
+- [ ] Assign `eventId` at the source of a change, including generated PostgreSQL notifications and Dream custom events. Preserve the ID through adapters, edge forwarding, batches and retransmission. Do not derive it from a row ID, payload, timestamp or `actionId`.
+- [ ] In `RealtimeClient.Socket.routeMessage`, deliver each identified patch/custom event once per active subscription within a bounded window. Isolate viewers and channels; preserve every legitimate listener on a shared socket. Keep snapshots, acks, heartbeats and legacy frames without IDs on their existing paths.
+- [ ] Retain deduplication state across transport reconnects for a live subscription, release it on disposal or identity change, and use an authoritative snapshot when a revision gap cannot be repaired. Document the limits for unversioned sources. Deploy compatible readers before requiring IDs from producers.
+- [ ] Test duplicate events within and across batches, two different events from one action, identical payloads with distinct IDs, two listeners on one channel, reconnect, disposal, scope replacement and legacy frames. Run schema codegen, store, query and video-chat regressions.
+
+## Poker integration
+
+### G — Bind Dream subscriptions to participants · after R3
 
 - [ ] Add opt-in attach/detach lifecycle in `packages/reason-realtime/dream-middleware/src/middleware.ml`. Bind a server-assigned session generation to connection and subscription. Keep `handle_disconnect` last-channel semantics for existing callers.
-- [ ] Route authorized commands and replies by explicit subscription, not list order. Preserve old single-channel clients. Scope deduplication and ack delivery to the caller; support targeted initial snapshots and custom events. Use private attach frames rather than logging credentials in `select`.
+- [ ] Route authorized commands and replies by explicit subscription, not list order. Preserve old single-channel clients. Use private attach frames rather than logging credentials in `select`. Deliver targeted snapshots and use R3 for private events.
+- [ ] Apply R1 UUID validation to incoming commands before invoking the shared R2 guard. Keep attachment generation and sequence checks separate. Test lost acks, duplicate success and rejection, conflicting payloads and more than 4,096 commands without disconnecting sibling subscriptions.
 - [ ] Expire dead connections with a server-side lease independent of player actions. Handle unsubscribe, receive EOF, failed send and expiry idempotently. A late disconnect must not evict a newer attachment. Do not silently drop session-control messages under backpressure; require resync on loss.
 - [ ] Test two participants in one room, two channels on one socket, one leaving, a delayed old close, a failed attach, lease expiry and a surviving sibling subscription. Verify last-channel callbacks still fire once.
 
-### H — Adapt the poker server to `/_events` · after F and G
+### H — Adapt the poker server to `/_events` · after G
 
 - [ ] Extract transport-independent session operations from `PokerStream.handler`. Mount Dream realtime and readiness routes alongside the existing endpoint with the same origin and mount-path rules. Use a single game owner and journal across both entry points; no dual application of commands.
 - [ ] Authenticate restore/join before returning a playable snapshot. Bind commands to the server-resolved seat, hand and turn/revision; reject stale, duplicate and out-of-order actions. Validate legal moves even if controls are disabled. Acknowledge durable effects only after the journal confirms them.
+- [ ] Supply R2 with the game and authenticated seat occupancy (not just the seat number). Integrate the receipt into the same transaction as `river_room.save`; do not commit a separate middleware receipt before the journal write. Keep the journal operation ID for retries of one database write. Test a lost ack, reattach, restart and replacement occupant: one bet, one debit, no prior occupant's result.
 - [ ] Reuse `PokerRoom.broadcast` and `PokerProtocol` projections per viewer. Deliver clock, AI, archive and replay events only to eligible attachments. Never send the native checkpoint, hidden cards, deck, RNG or another participant's credentials. Keep solo mode and memory-only tables working.
 - [ ] Test two private seats, reconnect/host handoff, action races, timeout vs. bet, guest grace, failed commit, restart, explicit leave and seat replacement. Compare projected frames across both transports. Run persistence tests against disposable **local** PostgreSQL only.
 
 ### I — Move the UI to the shared store · after H
 
 - [ ] Define `PokerStore` with `buildSynced` and the private policy. Map authoritative snapshots to visible state, typed commands to mutations, and clocks/AI/replay to scoped events. Drive `HomePage` connectivity from the store. Keep presentation state local.
+- [ ] Use normal store dispatch and subscriptions. No poker-owned ID generator, retry loop or seen-event cache. Verify a duplicated frame cannot apply chips twice, two legitimate events from one hand both render, and a second click on an expired turn is rejected even with a fresh ID.
 - [ ] Distinguish connecting, restoring, playable, disconnected and expired. Suppress placeholder lobby data and controls until authenticated. Keep the resume secret tab-local, clear it on revocation, and do not retry rejected restores indefinitely. Never replay a bet.
 - [ ] Switch one client at a time behind a rollout flag. Test independent browsers and same-origin tabs, SSR hydration, loss while acting, temporary network loss, return from sleep, manual reconnect, archive ownership and an unrelated query sharing the connection. Assert one socket and no private state leakage.
 
@@ -89,11 +129,16 @@ Do not replay [#7](https://github.com/SoftwareDeployed/resync/pull/7): its equit
 Run from the repository root with the project toolchain. Building a browser target is **not** executing it.
 
 ```sh
-dune build @poker-app @poker-server @store-browser-tests
-dune runtest demos/poker/tests/native
+# R1–R3 and G: framework regressions
+dune exec packages/universal-reason-react/store/test/store_runtime_test.exe
 dune exec packages/reason-realtime/dream-middleware/test/dream_middleware_test.exe
+dune exec packages/realtime-schema/test/realtime_schema_codegen_test.exe
 pnpm run store:test:browser
 pnpm run video-chat:test:browser
+
+# H–J: poker parity and cutover
+dune build @poker-app @poker-server
+dune runtest demos/poker/tests/native
 # Only with POKER_TEST_DB_URL pointing to an initialized disposable local DB:
 dune exec demos/poker/tests/native/persistence/session_test.exe
 ```
