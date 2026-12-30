@@ -1453,7 +1453,12 @@ module Synced = {
         | Allow when privateOnline => sendCommand(actionId, action)
         | Allow =>
           switch (encodeAction(action)) {
-          | Error(reason) => Error(reason)
+          | Error(reason) =>
+            /* Nothing was applied. Report it as a failed action: a plain
+               dispatch has no promise to carry the error. */
+            emitEvent(StoreEvents.ActionFailed({actionId, action: Some(action), message: reason}));
+            Schema.onActionError(reason);
+            Error(reason);
           | Ok(_) => enqueue()
           }
         };

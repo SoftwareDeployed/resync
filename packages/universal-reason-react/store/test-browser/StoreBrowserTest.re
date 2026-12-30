@@ -1387,12 +1387,14 @@ let testSettlementDisposal = () => {
 };
 
 let testOfflineActionCodec = () => {
+  let failures = ref([||]);
   module P = StoreOffline.Synced.Make({
     include ProbeSchema;
     let cache = `None;
     let reduce = (~state as _, ~action) => action;
     let action_to_json = action =>
       action == "invalid" ? failwith("cannot encode") : ProbeSchema.action_to_json(action);
+    let onActionError = message => failures := (failures^)->Js.Array.concat(~other=[|message|]);
   });
   let state = ref("initial");
   P.sourceRef := Some({
@@ -1411,13 +1413,19 @@ let testOfflineActionCodec = () => {
     let pending = P.status().pendingActions;
     let unchanged = state^ == "initial" && pending == 0 && Hashtbl.length(P.pendingActions) == 0
       && Hashtbl.length(P.mutationWaiters) == 0;
-    let details = "state=" ++ state^ ++ ", pending=" ++ string_of_int(pending);
+    /* A plain dispatch has no promise, so the error callback is its only signal. */
+    P.dispatch("invalid");
+    let codecError = Printexc.to_string(Failure("cannot encode"));
+    let notified = failures^ == [|codecError, codecError|] && state^ == "initial"
+      && P.status().pendingActions == 0;
+    let details = "state=" ++ state^ ++ ", pending=" ++ string_of_int(pending)
+      ++ ", error callbacks=" ++ string_of_int(Array.length(failures^));
     P.dispatch("valid");
     let queued = state^ == "valid" && P.status().pendingActions == 1;
     P.dispose();
     BrowserTestUtils.assertTrue(
       ~label="Offline dispatch rejects codec errors before optimistic updates and queues valid actions",
-      rejected^ && unchanged && queued,
+      rejected^ && unchanged && notified && queued,
       ~details,
     );
   });
