@@ -3,8 +3,12 @@
 > ⚠️ **API Stability**: APIs are **not stable** and are **subject to change**.
 
 Sign-in state for universal apps. `Auth` is one value that server and client
-code can both read. `AuthSession` keeps a signed-in user in a cookie session on a
-Dream server, and `AuthClient` signs in and out from the browser.
+code can both read. `AuthSession` keeps sign-in sessions on a Dream server, and
+`AuthClient` signs in and out from the browser.
+
+It covers what happens once you know who somebody is: the session, its cookie,
+the guards, and the realtime sockets that go with it. Checking a password or an
+OAuth callback is [yours](#what-it-leaves-to-you).
 
 | Library | Use it from | Modules |
 | --- | --- | --- |
@@ -14,33 +18,60 @@ Dream server, and `AuthClient` signs in and out from the browser.
 
 ## Add sign-in to a server
 
-Three additions to `server.ml`: turn sessions on, mount the routes, and say who
-a sign-in request is.
+Make the session middleware once, name it in the route tree, and give the
+sign-in routes the same value:
+
+```reason
+/* Routes.re */
+let router =
+  UniversalRouter.(
+    create([
+      mount(Health.routes()),
+      mount(Assets.routes()),
+      group(~middleware=["session"], [
+        mount(Realtime.routes()),
+        index(~id="home", ~page=(module HomePage), ()),
+        route(~id="account", ~path="account", ~page=(module AccountPage), [], ()),
+      ], ()),
+    ])
+  );
+```
 
 ```ocaml
+(* server.ml *)
 open Lwt.Syntax
 
 (* Your own check: a password, a token, an OAuth callback. *)
 let sign_in request =
   let* body = Dream.body request in
-  match Accounts.find body with
+  let* account = Accounts.check request body in
+  match account with
   | Some account -> Lwt.return (Ok { Auth.id = account.id; role = account.role })
   | None -> Lwt.return (Error "Wrong email or password")
 
 let () =
-  Server_builder.make ~doc_root_var:"APP_DOC_ROOT" ()
-  |> AuthSession.with_sessions ~secret:(Sys.getenv "APP_SESSION_SECRET")
+  let session = AuthSession.middleware ~store:AuthSession.Sql ~secure:true () in
+  Server_builder.make ~doc_root ~db_url_var:"DB_URL" ()
+  |> Server_builder.with_providers ~router:Routes.router
+       ~page:(UniversalRouterDream.handler ~app:EntryServer.app)
+       ~middleware:[ "session", session ]
+       (Server_builder.health_binding
+        :: Server_builder.realtime_binding realtime
+        :: Server_builder.asset_bindings ~doc_root)
   |> Server_builder.with_routes
-       (AuthSession.routes ~sign_in ()
-        @ [ Dream.get "/**" (UniversalRouterDream.handler ~app:EntryServer.app) ])
+       [ Dream.scope "/" [ session ] (AuthSession.routes ~sign_in ()) ]
   |> Server_builder.run
 ```
 
-`AuthSession.with_sessions` can come before or after `with_routes`. Either way
-it covers the realtime endpoint and every route you add.
+`realtime` is the value of your `Middleware.create`.
 
-This keeps sessions in the server's memory, which suits development. Read
-[Where sessions are kept](#where-sessions-are-kept) before you deploy.
+Everything that asks who is signed in has to be inside the middleware. That
+includes the realtime endpoint, because `resolve_subscription` and your
+mutation handlers read the user from the request that opened the socket. So
+bind it in the route tree as above: the endpoint that
+`Server_builder.with_middleware` adds is outside. There `AuthSession.user`
+raises `Failure`, and the subscription or the write is refused. Health and
+assets do not need the session and stay out.
 
 ## The routes
 
@@ -56,14 +87,13 @@ them.
 A state is the JSON of `Auth.auth_state_to_json`: `["Anonymous"]` or
 `["Authenticated",{"id":"u1","role":"admin"}]`.
 
-Both POST routes answer 400 to a request from another site. They take the
+A refused sign-in leaves the current session alone. Both POST routes answer 400 to a request from another site. They take the
 browser's word where it sends `Sec-Fetch-Site`, and otherwise compare the
 `Origin` or `Referer` header with `Host`. A port left out counts as the
 default one. That works behind a proxy that ends TLS, as long as the proxy
-passes `Host` through. Once the proxy says the browser used https, with
-`X-Forwarded-Proto: https`, a request from an http page of the same host is
-refused as well. A client that is not a browser, such as `curl`, has to send
-an `Origin` header.
+passes `Host` through. Where browsers reach the server over https, a request
+from an http page of the same host is [refused as well](#the-cookie). A client
+that is not a browser, such as `curl`, has to send an `Origin` header.
 
 Every answer carries `Cache-Control: no-store`, so no cache between the server
 and the browser keeps who is signed in.
@@ -91,8 +121,35 @@ Without `~redirect_to` an anonymous request gets 401 with an empty body, which
 suits JSON endpoints.
 
 To sign somebody in from your own handler, for example after an OAuth
-callback, call `AuthSession.sign_in request user`. `AuthSession.sign_out request` ends
-the session. What that means depends on [where sessions are kept](#where-sessions-are-kept).
+callback, call `AuthSession.sign_in request check`. The check is a function like
+the one for the route: it reads the account and answers `Ok user` or `Error`.
+
+`AuthSession.sign_out request` ends the session.
+`AuthSession.sign_out_everywhere request ~user_id` ends every session of a user,
+on every device. A session keeps the role it was signed in with, so call it when
+a role or a password has changed and when an account is closed:
+
+```ocaml
+let* () = Accounts.save_password request user.id new_password in
+let* () = AuthSession.sign_out_everywhere request ~user_id:user.id in
+(* Keep this browser signed in, if the new password is still the right one. *)
+let* _ =
+  AuthSession.sign_in request (fun request ->
+      Accounts.verify request user.id new_password)
+in
+```
+
+Save the change first. If a check is still running at that moment, it may have
+read the old password or the old role, so it runs again before anybody is signed
+in. Three rules follow for a check:
+
+- Read the account inside it, not before.
+- Verify a credential, as the example does. Finding the account is not enough:
+  somebody may have reset its password a moment ago.
+- Expect it to run more than once.
+
+If the database fails during `sign_out_everywhere`, the call raises and the
+sessions may still be there. Let the request fail and end them again.
 
 Put `AuthSession.same_origin` on your own routes that change something for the
 signed-in user. It answers 400 to a POST, PUT, PATCH or DELETE that another
@@ -188,116 +245,138 @@ let make = (~auth) => {
 Shared code can name `AuthClient` on the server as well; there it only
 answers with an error.
 
+## Realtime sockets
+
+A socket keeps the user it was opened with, so it ends with the session:
+
+- **Sign-out and `sign_out_everywhere`** close the session's sockets with code
+  4401. On the server that handled the request this happens at once. Other
+  servers ask the database about each socket every `~recheck` seconds, 30 by
+  default. The end of a session's lifetime closes them on time.
+- **A database that does not answer** that question within another `~recheck`
+  seconds ends the socket too, because nobody can say whether the session still
+  exists. The page connects again when the server is back.
+- **Signing in as somebody else** closes the sockets of the earlier session.
+- **After a sign-in from the browser** `AuthClient` connects the page's shared
+  sockets again. Until then they are still anonymous, and a subscription
+  refused before the sign-in would not be asked for again. If you sign in some
+  other way, for example with a form or an OAuth redirect, the page loads
+  anew, which does the same.
+- **A page of another site or of a sibling subdomain** gets 403 when it opens a
+  socket that carries the session cookie. So does a client that sends the cookie
+  without an `Origin` header, as one that is not a browser may do.
+
+This covers the realtime endpoint of the framework. A `Dream.websocket` handler
+of your own keeps its user until it closes. A store with a connection owner of
+its own is not reconnected by `AuthClient` either.
+
 ## Where sessions are kept
 
-| Store | Kept in | Notes |
+| Store | Kept in | Use it for |
 | --- | --- | --- |
-| `AuthSession.Memory` (default) | the server process | lost on restart; one server only; for development and small servers |
-| `AuthSession.Cookie` | the browser, encrypted | give `~secret`; works across servers; cannot take a cookie back |
-| `AuthSession.Sql` | the `dream_session` table | needs the database pool from `Server_builder.make ~db_url_var`; delete expired rows yourself |
+| `AuthSession.Memory` (default) | the server process | development, and one server whose restart may sign everybody out |
+| `AuthSession.Sql` | the `resync_session` tables | everything else |
 
-```ocaml
-AuthSession.with_sessions ~store:AuthSession.Cookie ~secret ~lifetime:(60. *. 60. *. 24.) builder
-```
+For `Sql`, apply
+[`sessions.sql`](../packages/universal-reason-react/auth/sql/sessions.sql) and
+give the server a database with `Server_builder.make ~db_url_var`. If the
+server's role does not own the tables, it needs `SELECT`, `INSERT`, `UPDATE` and
+`DELETE` on both and `USAGE` on the sequence. A request with a cookie costs one
+lookup by primary key, a request without one costs none. When the lookup fails
+the request fails: nobody becomes anonymous or signed in because the database is
+away. Set a `statement_timeout` for the role, so that a query that hangs gives
+its connection back.
 
-If you place `AuthSession.middleware ()` yourself and do not use
-`with_sessions`, make it once and use that one value everywhere. With the
-memory store each call keeps its own sessions, so a sign-in under one would be
-invisible under another.
+Give each application tables of its own, in a schema of its own if they share a
+database. The tables know users by the id you pass, so
+`sign_out_everywhere` reaches every application that uses them.
 
-`~lifetime` is in seconds and defaults to two weeks. Without `~secret` Dream
-picks a random key when the server starts, so cookie sessions end at a
-restart.
+Both stores add a session only when somebody signs in, and drop expired ones
+when somebody else does. A visitor who never signs in leaves nothing behind. One
+number stays for each user who has signed in or whose sessions were ended. It
+says when all their sessions were last ended.
 
-The stores are Dream's, and each has a limit to plan for:
+`~lifetime` is in seconds and defaults to two weeks. It counts from the
+sign-in and is not extended by use, so a stolen cookie has an end too.
 
-- **Memory keeps an entry for every visitor**, signed in or not, and drops an
-  expired one only when its cookie comes back. A visitor who never returns
-  leaves an entry until the restart. Use it for development and for a small
-  server, not for a site that anyone can send requests to.
-- **Cookie keeps nothing on the server, so it cannot take a cookie back.**
-  Signing out replaces the cookie in the browser, but a copy of the old one
-  still signs in until it expires. Keep `~lifetime` short with this store, or
-  use `Memory` or `Sql` where signing out has to hold for every copy.
-- **Sql removes a session at sign-out, and an expired one when its cookie
-  comes back.** Rows of visitors who never return stay, so delete them now
-  and then:
+Make one middleware value and use it everywhere. With `Memory` each value
+keeps its own sessions, so a sign-in under one is invisible under another.
 
-  ```sql
-  DELETE FROM dream_session WHERE expires_at < extract(epoch from now());
-  ```
+There is no store that keeps the session in the cookie itself. Such a session
+cannot be ended: a copy of the cookie would outlive the sign-out.
 
-`AuthSession.Sql` uses Dream's table:
+## The cookie
 
-```sql
-CREATE TABLE dream_session (
-  id TEXT PRIMARY KEY,
-  label TEXT NOT NULL,
-  expires_at DOUBLE PRECISION NOT NULL,
-  payload TEXT NOT NULL
-);
-```
+The cookie holds 32 random bytes and nothing about the user. The server keeps
+only their SHA-256, so a leaked table or backup signs nobody in.
 
-Dream's documentation shows `REAL` for `expires_at`. In PostgreSQL that is a
-4-byte number, which keeps today's dates in steps of 128 seconds, so a session
-would end up to a minute early or late.
+It is `HttpOnly`, `SameSite=Lax` and valid for the whole site. **In production
+pass `~secure:true`.** The cookie is then also `Secure` and named
+`__Host-resync.session`, which keeps sibling subdomains from planting one, and a
+request from an http page counts as another site.
 
-## What it does for you
+Without `~secure` each request decides. It gets the same treatment when Dream
+serves TLS itself or when a proxy sends `X-Forwarded-Proto: https`. That suits
+one setup that runs on http during development, but it relies on the proxy: one
+that leaves the header out on some requests makes them look for another cookie.
 
-- Signing in replaces the session, so a session id handed out before sign-in
-  is useless afterwards.
-- Signing out removes the session from the memory and SQL stores. The cookie
-  store [cannot](#where-sessions-are-kept).
-- The sign-in and sign-out routes only accept requests from your own site,
-  and `AuthSession.same_origin` does the same for your routes.
-- No cache keeps the answers of the three routes.
-- A failed sign-in leaves the current session alone.
-- A session whose stored state cannot be read counts as anonymous.
+Only a sign-in or a sign-out writes the cookie. An answer that was already on
+its way when somebody signed in cannot undo it.
 
-It does not check passwords, store accounts or talk to an identity provider.
-That is the `sign_in` function you pass in.
+Applications that share one origin, such as several mounted under paths of one
+host, need different names: `AuthSession.middleware ~cookie:"shop.session" ()`.
 
-The session cookie is `HttpOnly` and `SameSite=Lax`. It is also `Secure` when
-Dream serves TLS itself, and behind a proxy that ends TLS when the proxy sends
-`X-Forwarded-Proto: https`. If yours does not, add that header at the proxy.
+## What it leaves to you
+
+- **Who somebody is.** Passwords, their hashing, accounts and identity
+  providers belong to the `sign_in` function you pass in.
+- **Attempts.** Nothing here counts failed sign-ins or limits the size of a
+  request body. Do both in `sign_in` or at the proxy.
+- **Caches.** The three routes answer `Cache-Control: no-store`. Set it on
+  your own pages and endpoints that show something private.
+- **Your other routes.** `SameSite=Lax` keeps other sites from sending the
+  cookie with a POST, but not a sibling subdomain. Use
+  `AuthSession.same_origin` as shown above.
+- **Other tabs.** Their sockets connect again as whoever the cookie now names,
+  but their `Auth.t` hears nothing. If a page shows who is signed in, call
+  `AuthClient.refresh` when it becomes visible.
+- **Data in the browser.** Stores keep snapshots and unsent actions in
+  IndexedDB by scope key. Put the user's id in the scope key of a store that
+  holds private data. Otherwise the next user of the browser sees the last
+  one's data, and unsent actions run as them.
+- **The Cloudflare edge transport** (`RESYNC_CLOUDFLARE`). There the Worker
+  owns the sockets, so a sign-out on the server cannot close them. Sessions
+  are not tested with it.
 
 ## Test a server in process
 
-`Server_builder.handler` gives the whole server as one function, without a
-socket or a database pool:
+A Dream router is one function, so a test needs neither a socket nor a
+database:
 
 ```reason
-let app =
-  Server_builder.make(~doc_root=".", ())
-  |> AuthSession.with_sessions
-  |> Server_builder.with_routes(AuthSession.routes(~sign_in, ()))
-  |> Server_builder.handler;
+let session = AuthSession.middleware();
+let app = Dream.router([Dream.scope("/", [session], AuthSession.routes(~sign_in, ()))]);
 
 let response = Lwt_main.run(app(Dream.request(~target="/auth/session", "")));
 ```
 
 `packages/universal-reason-react/auth/test/session_test.re` drives a server
 this way, like a browser that keeps its cookies: sign-in, guards, cross-site
-requests and the cookie store. The tests in `test-node` run the browser build
-in Node: `AuthCodecTest.re` checks that it reads and writes the same JSON as
-the server, and `AuthClientTest.re` starts a real server and signs in and out
-over HTTP. Run them all with `dune test packages/universal-reason-react/auth`;
-the Node tests need the packages from `pnpm install`.
+requests, the cookie and realtime sockets. The tests in `test-node` run the
+browser build in Node: `AuthCodecTest.re` checks that it reads and writes the
+same JSON as the server, and `AuthClientTest.re` starts a real server and signs
+in and out over HTTP. Run them all with
+`dune test packages/universal-reason-react/auth`; the Node tests need the
+packages from `pnpm install`.
 
-The SQL store has a test of its own that no alias runs, because it needs a
-database. It creates `dream_session` if it is missing, checks the type of its
-expiry column and removes the rows it made:
+Two more run on request. The first drives Chromium against a real server and
+looks at cookies, sockets, tabs and origins. The second needs a PostgreSQL on
+your machine and works in a schema of its own:
 
 ```sh
+dune build --build-dir _build_browser_tests @auth-browser-tests
+node ./packages/universal-reason-react/auth/test-browser/generated/AuthBrowserTest.mjs
+
 AUTH_TEST_DB_URL=postgresql://user:password@localhost:5432/db \
   dune exec packages/universal-reason-react/auth/test-sql/sql_session_test.exe
 ```
-
-## Other Dream middleware
-
-`Server_builder.with_dream_middleware` wraps the realtime endpoint and your
-routes in any Dream middleware. The first one added is the outermost. The
-readiness probe `/readyz` stays outside, so a middleware that refuses requests
-cannot fail a health check. `AuthSession.with_sessions` is built on it, so a
-middleware of your own that reads the session has to be added after
-`with_sessions`.
