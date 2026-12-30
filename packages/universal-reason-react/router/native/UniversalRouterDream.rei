@@ -43,4 +43,10 @@ let app:
 
 let resolvedState: resolvedServerState('state) => 'state;
 
+/* Resolve all bindings before serving. The resulting list can be scoped
+   with Dream.scope, including middleware shared with SSR pages. */
+let endpointRoutes:
+  (~router: UniversalRouter.t('state), list((UniversalRouter.Endpoint.t, Dream.handler))) =>
+  list(Dream.route);
+
 let handler: (~app: app('state), Dream.request) => Lwt.t(Dream.response);

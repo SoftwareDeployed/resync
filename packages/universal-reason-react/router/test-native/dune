@@ -1,0 +1,5 @@
+(test
+ (name endpoint_test)
+ (modes native)
+ (libraries universal_reason_react_router_native dream lwt.unix)
+ (preprocess (pps ppx_platform server-reason-react.melange_ppx)))

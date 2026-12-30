@@ -1,1 +1,1 @@
-(dirs shared js native test-browser)
+(dirs shared js native test-browser test-native)

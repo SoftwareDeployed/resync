@@ -178,6 +178,22 @@ let rec respondCandidateRoots = (~app, ~request, candidateRoots) =>
     }
   };
 
+let endpointRoutes = (~router: UniversalRouter.t('state), bindings) => {
+  if (List.length(bindings) != List.length(router.endpoints)) {
+    invalid_arg("UniversalRouterDream: expected one binding per endpoint");
+  };
+  router.endpoints |> List.map(endpoint => {
+    let handler = switch (List.assoc_opt(endpoint, bindings)) {
+    | Some(handler) => handler
+    | None => invalid_arg("Missing handler for " ++ UniversalRouter.Endpoint.methodName(endpoint) ++ " " ++ endpoint.path)
+    };
+    switch (endpoint.verb) {
+    | UniversalRouter.Endpoint.Get => Dream.get(endpoint.path, handler)
+    | UniversalRouter.Endpoint.Post => Dream.post(endpoint.path, handler)
+    };
+  });
+};
+
 let handler = (~app, request) => {
   let requestPath = requestPath(request);
   let candidateRoots = UniversalRouter.candidateBasePaths(requestPath);
