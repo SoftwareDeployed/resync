@@ -15,12 +15,15 @@
   cloudflare_compat_test
   action_store_test
   scoped_guard_test
+  websocket_frames_test
   test_db)
  (libraries
   alcotest
+  bigstringaf
   guard_contract
   dream
   dream-pure
+  httpun-ws
   lwt.unix
   reason_realtime_dream_middleware
   yojson)

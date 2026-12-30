@@ -28,7 +28,9 @@ This documentation covers the complete stack for building universal Reason React
 git clone https://github.com/SoftwareDeployed/resync
 cd resync
 
-# Install dependencies
+# Install dependencies. The script applies the pins from dune-project,
+# which opam does not read by itself.
+bash scripts/opam-pin-from-dune-project.sh
 opam install . --deps-only
 
 # Set up environment
