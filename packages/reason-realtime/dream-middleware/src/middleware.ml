@@ -153,7 +153,7 @@ let setup t config request socket id delivery stop =
 
 let websocket t =
   match t.participants with
-  | Some config -> Connection.managed ~setup:(setup t config)
+  | Some config -> Connection.managed ~heartbeat:Frame.is_ping ~setup:(setup t config)
   | None -> Connection.websocket ~handle:(handle_message t)
     ~detach:(fun ws connection_id -> detach_websocket ~connection_id t ws)
 

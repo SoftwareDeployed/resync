@@ -124,6 +124,16 @@ CodeRabbit reviewed each PR from #13 to #31 against its own base. The answers la
 
 The application opts in with `~participants` on `Middleware.create` or `Server_builder.with_middleware`; the API and its guarantees are in the [Dream guide](reason-realtime.dream-middleware.md#private-subscriptions). The PostgreSQL cases exercise the shared guard; participant delivery over a socket backed by PostgreSQL is covered with the poker server in H.
 
+### G follow-up — Read heartbeats while a command runs · stacked on [#41](https://github.com/SoftwareDeployed/resync/pull/41)
+
+Found by the review of [#35](https://github.com/SoftwareDeployed/resync/pull/35): a participant socket did not read the next frame until the current handler had finished. A command that outlasted the lease left the client's pings unread, and the server closed a live client with 4000.
+
+- [x] Read without waiting for the running handler. Answer a ping at once while other work is unfinished. Keep every other input, and the end of input, in arrival order.
+- [x] Bound the waiting inputs: stop reading at 32 inputs or 1 MiB, and end the reader as soon as the socket stops.
+- [x] Test through the real handler: every accepted spelling of a ping during a command longer than three lease periods, input order, both marks, and lease expiry with a full buffer.
+
+Not changed: a socket without participants still reads one input at a time. It has no lease, but its client waits for a pong behind a slow mutation and gives up after 15 s.
+
 ### H — Adapt the poker server to `/_events` · stacked on [#35](https://github.com/SoftwareDeployed/resync/pull/35)
 
 - [x] Extract transport-independent session operations from `PokerStream.handler`. Mount Dream realtime and readiness routes alongside the existing endpoint with the same origin and mount-path rules. Use a single game owner and journal across both entry points; no dual application of commands.

@@ -129,17 +129,46 @@ let rec receive = (~handle, ~detach, websocket, id, channels) => {
   };
 };
 
+/* While a handler is running, later inputs wait in arrival order. Once this
+   many inputs or bytes are waiting the reader stops reading. The input that
+   reaches a mark is kept, so one more frame of any accepted size (16 MiB)
+   can wait on top of the byte mark. */
+let max_buffered_inputs = 32;
+let max_buffered_bytes = 1048576;
+type input = Frame(string) | Oversized | End;
+/* Sockets whose reader has not finished, by connection id. Diagnostic. */
+let reading: Hashtbl.t(int, unit) = Hashtbl.create(128);
+
 /* Private handlers never pass application exceptions to Dream's logger.
-   The close path fences synchronously, even during a noncancelable commit. */
-let managed = (~setup, request) =>
+   The close path fences synchronously, even during a noncancelable commit.
+
+   Reading does not wait for the running handler: a command that outlasts
+   the lease would leave the client's pings unread and expire a live session.
+   A ping ([heartbeat]) that arrives while other work is unfinished is handled
+   at once. Every other input, and the end of input, keeps its arrival order
+   and runs one at a time. Reading does pause, pings included, while the
+   inbox is at a mark, until the worker takes an input.
+
+   Stopping drops what is waiting and wakes both loops. A handler that is
+   already running is left to finish, and so is an eviction the worker is
+   waiting for; nothing starts after either. */
+let managed = (~heartbeat=_ => false, ~setup, request) =>
   Dream.websocket(~close=false, socket => {
     let id = opened();
     let stopped = ref(false);
     let cleanup = ref(() => Lwt.return_unit);
+    let inbox = Queue.create();
+    let buffered = ref(0);
+    let arrived = Lwt_condition.create();
+    let room = Lwt_condition.create();
     let stop = code =>
       if (!stopped^) {
         stopped := true;
         detached(id);
+        Queue.clear(inbox);
+        buffered := 0;
+        Lwt_condition.broadcast(arrived, ());
+        Lwt_condition.broadcast(room, ());
         Lwt.async(() => Lwt.catch(cleanup^, _ => Lwt.return_unit));
         Lwt.async(() => Lwt.catch(() => Dream.close_websocket(~code, socket), _ => Lwt.return_unit));
       };
@@ -165,28 +194,86 @@ let managed = (~setup, request) =>
         };
         handle;
       };
-      let rec loop = (handle, channels) =>
+      let current = ref((start(), []));
+      let running = ref(false);
+      let busy = () =>
+        (running^ || !Queue.is_empty(inbox)) && Option.is_none(eviction^);
+      let full = () =>
+        Queue.length(inbox) >= max_buffered_inputs || buffered^ >= max_buffered_bytes;
+      let queue = input => {
+        Queue.add(input, inbox);
+        Lwt_condition.signal(arrived, ());
+      };
+      let rec wait_for_room = () =>
+        if (full() && !stopped^) {
+          let* () = Lwt_condition.wait(room);
+          wait_for_room();
+        } else {Lwt.return_unit};
+      let rec read = () =>
         if (stopped^) {Lwt.return_unit} else {
           let* input = Dream.receive(socket);
           switch (input) {
-          | None | Some("") => stop(1000); Lwt.return_unit
-          | Some(_) when stopped^ => Lwt.return_unit
+          | _ when stopped^ => Lwt.return_unit
+          | None | Some("") => queue(End); Lwt.return_unit
           | Some(payload) when String.length(payload) > 16777216 =>
-            stop(1009); Lwt.return_unit
-          | Some(payload) =>
-            let* (handle, channels) = switch (eviction^) {
-            | None => Lwt.return((handle, channels))
-            | Some(pending) =>
-              let* () = pending;
-              eviction := None;
-              Lwt.return((start(), []));
-            };
-            let* channels = handle(channels, payload);
+            queue(Oversized); Lwt.return_unit
+          | Some(payload) when busy() && heartbeat(payload) =>
+            let (handle, channels) = current^;
+            let* _ = handle(channels, payload);
             let* () = Lwt.pause();
-            loop(handle, channels);
+            read();
+          | Some(payload) =>
+            buffered := buffered^ + String.length(payload);
+            queue(Frame(payload));
+            let* () = wait_for_room();
+            let* () = Lwt.pause();
+            read();
           };
         };
-      loop(start(), []);
+      let rec next = () =>
+        if (stopped^) {Lwt.return(End)} else if (Queue.is_empty(inbox)) {
+          let* () = Lwt_condition.wait(arrived);
+          next();
+        } else {Lwt.return(Queue.take(inbox))};
+      let rec work = () => {
+        let* input = next();
+        switch (input) {
+        | _ when stopped^ => Lwt.return_unit
+        | End => stop(1000); Lwt.return_unit
+        | Oversized => stop(1009); Lwt.return_unit
+        | Frame(payload) =>
+          buffered := buffered^ - String.length(payload);
+          Lwt_condition.signal(room, ());
+          let* () = switch (eviction^) {
+          | None => Lwt.return_unit
+          | Some(pending) =>
+            let* () = pending;
+            /* The reader can stop the socket during this wait. */
+            if (!stopped^) {
+              current := (start(), []);
+              eviction := None;
+            };
+            Lwt.return_unit;
+          };
+          if (stopped^) {Lwt.return_unit} else {
+            let (handle, channels) = current^;
+            running := true;
+            let* channels = Lwt.finalize(
+              () => handle(channels, payload),
+              () => {running := false; Lwt.return_unit},
+            );
+            current := (handle, channels);
+            let* () = Lwt.pause();
+            work();
+          };
+        };
+      };
+      Hashtbl.replace(reading, id, ());
+      Lwt.async(() => Lwt.finalize(
+        () => Lwt.catch(read, _ => {stop(1011); Lwt.return_unit}),
+        () => {Hashtbl.remove(reading, id); Lwt.return_unit},
+      ));
+      work();
     }, _ => {stop(1011); Lwt.return_unit});
   });
 

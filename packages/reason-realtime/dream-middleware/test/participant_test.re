@@ -730,6 +730,177 @@ let wire_close = () => {
   });
 };
 
+/* The connection lets a ping overtake waiting inputs, so its predicate has
+   to agree with the parser on every message. */
+let ping_spellings = () => {
+  let long = String.make(100000, 'x');
+  List.iter(((name, message, expected)) => {
+    let parsed = Frame.parse_managed(~private_channel=_ => false, message) == Frame.Ping;
+    check(name, Frame.is_ping(message) == expected && parsed == expected);
+  }, [
+    ("bare word", "ping", true),
+    ("object", {|{"type":"ping"}|}, true),
+    ("whitespace", "{" ++ String.make(5000, ' ') ++ "\"type\"\n:\t\"ping\"\r\n}" ++ String.make(5000, '\n'), true),
+    ("escapes", {|{"\u0074\u0079\u0070\u0065":"\u0070\u0069\u006e\u0067"}|}, true),
+    ("block comment", {|{"type":"ping"/* |} ++ long ++ {| */}|}, true),
+    ("line comment", {|{"type":"ping"}// |} ++ long, true),
+    ("bare key", {|{type:"ping"}|}, true),
+    ("extra field", {|{"type":"ping","extra":true}|}, false),
+    ("repeated field", {|{"type":"ping","type":"ping"}|}, false),
+    ("trailing value", {|{"type":"ping"} 1|}, false),
+    ("string", {|"ping"|}, false),
+    ("other type", {|{"type":"pong"}|}, false),
+    ("capital", "Ping", false),
+    ("large input", {|{"type":"select","subscription":"|} ++ long ++ {|"}|}, false),
+    ("comment marks in a string", {|{"a":"//|} ++ long ++ {|"}|}, false),
+    ("unfinished comment", {|{"type":"ping"}/* |} ++ long, false),
+    ("unfinished object", "{", false),
+    ("whitespace only", String.make(5000, ' '), false),
+  ]);
+};
+
+/* One viewer on the real handler whose commands stay pending until released. */
+let slow = (~lease_ms) => {
+  let (gate, wake) = Lwt.wait();
+  let (participants, _, detached, calls) = owner(~lease_ms, ~effect=() => gate, ());
+  let t = runtime(~participants, ~resolve=Lwt.return_some, ~load=_ => Lwt.return("null"),
+    ~disconnect=ref(0), F.Fake_adapter.create());
+  (t, () => Lwt.wakeup(wake, ()), detached, calls);
+};
+/* A harmless input of any size: leaving an ordinary channel nobody selected. */
+let filler = size =>
+  {|{"type":"unsubscribe","channel":"|} ++ String.make(size, 'x') ++ {|"}|};
+let rec eventually = (~attempts=200, condition) =>
+  if (condition()) {Lwt.return(true)} else if (attempts == 0) {Lwt.return(false)} else {
+    let* () = Lwt_unix.sleep(0.01);
+    eventually(~attempts=attempts - 1, condition);
+  };
+
+/* A command that outlasts the lease must not cost a pinging client its
+   socket: every spelling of a ping is read and answered while the command
+   is still running. */
+let heartbeat_during_command = () => {
+  let (t, release, _, calls) = slow(~lease_ms=300);
+  let padded = "{" ++ String.make(300, ' ') ++ {|"type" : "ping"|} ++ String.make(300, '\n') ++ "}";
+  let commented = {|{"type":"ping"/* |} ++ String.make(300, 'c') ++ {| */}|};
+  dream(() => {
+    let* ws = socket(t);
+    let* _ = join(ws, "p.a");
+    let* () = send(ws, wire("p.a", 1));
+    let beat = ping => {
+      let* () = send(ws, ping);
+      let* reply = W.receive(fst(ws));
+      check("pong while the command is pending", reply == Some(Frame.pong) && calls^ == 1);
+      Lwt_unix.sleep(0.1);
+    };
+    /* Three lease periods. */
+    let* () = Lwt_list.iter_s(beat,
+      List.concat(List.init(3, _ => ["ping", {|{"type":"ping"}|}, padded])) @ [commented]);
+    /* Anything else waits its turn and is not answered as a ping. */
+    let* () = send(ws, {|{"type":"ping","extra":true}|});
+    let* () = beat("ping");
+    release();
+    let* settled = read(ws);
+    check("ack next, no other pong", settled == ack(1));
+    W.close_websocket(ws);
+  });
+};
+
+/* Only pings overtake. Inputs read while a command is pending run after it
+   in arrival order, and the end of input keeps its place behind them. */
+let inputs_keep_order = () => {
+  let (t, release, detached, calls) = slow(~lease_ms=5000);
+  dream(() => {
+    let* ws = socket(t);
+    let* _ = join(ws, "p.a");
+    let* () = send(ws, wire("p.a", 1));
+    let* () = send(ws, wire("p.a", 2));
+    let* () = send(ws, "ping");
+    let* early = W.receive(fst(ws));
+    check("ping overtakes a waiting command", early == Some(Frame.pong) && calls^ == 1);
+    let* () = send(ws, wire("p.a", 3));
+    let* () = W.close_websocket(ws);
+    let* () = Lwt_unix.sleep(0.05);
+    check("nothing runs or detaches before the first command settles",
+      calls^ == 1 && detached^ == 0);
+    release();
+    /* A sequence gap would end the binding, so three applications prove the
+       order; the detach proves the close was handled after them. */
+    let* drained = eventually(() => calls^ == 3 && detached^ == 1);
+    check("waiting commands, then the close", drained);
+    Lwt.return_unit;
+  });
+};
+
+/* The reader stops at either mark, so one command cannot make the server
+   hold an unlimited number of inputs. */
+let backpressure = (~size, ~sent, ~kept) => {
+  let (t, release, _, _) = slow(~lease_ms=5000);
+  dream(() => {
+    let* ws = socket(t);
+    let* _ = join(ws, "p.a");
+    let* () = send(ws, wire("p.a", 1));
+    let accepted = ref(0);
+    let rec flood = remaining =>
+      if (remaining == 0) {Lwt.return_unit} else {
+        let* () = send(ws, filler(size));
+        incr(accepted);
+        flood(remaining - 1);
+      };
+    let flooding = flood(sent);
+    let* _ = eventually(() => accepted^ >= kept);
+    let* () = Lwt_unix.sleep(0.05);
+    check("reader stops at the mark", accepted^ == kept && Lwt.is_sleeping(flooding));
+    release();
+    let* () = flooding;
+    let* settled = read(ws);
+    check("command settles after the flood", settled == ack(1));
+    W.close_websocket(ws);
+  });
+};
+let inputs_are_bounded = () => {
+  let limit = Realtime_connection.max_buffered_inputs;
+  backpressure(~size=1, ~sent=4 * limit, ~kept=limit);
+  /* Far fewer inputs than the count mark: the fourth one reaches the byte mark and is kept. */
+  backpressure(~size=300000, ~sent=8, ~kept=4);
+};
+
+/* Stopping does not wait for the running command. With the buffer full and
+   the client silent, the lease closes the socket, the binding detaches and
+   the reader ends while the command is still pending; nothing that was
+   waiting runs afterwards. */
+let saturated_expiry = () => {
+  let (t, release, detached, calls) = slow(~lease_ms=400);
+  let reading = Realtime_connection.reading;
+  dream(() => {
+    let before = Hashtbl.copy(reading);
+    let* ws = socket(t);
+    let* _ = join(ws, "p.a");
+    let mine = Hashtbl.fold((id, (), found) =>
+      Hashtbl.mem(before, id) ? found : [id, ...found], reading, []);
+    let* () = send(ws, wire("p.a", 1));
+    let accepted = ref(0);
+    let rec flood = remaining =>
+      if (remaining == 0) {Lwt.return_unit} else {
+        let* () = send(ws, accepted^ == 0 ? wire("p.a", 2) : filler(1));
+        incr(accepted);
+        flood(remaining - 1);
+      };
+    Lwt.async(() => Lwt.catch(() => flood(2 * Realtime_connection.max_buffered_inputs), _ => Lwt.return_unit));
+    let* full = eventually(() => accepted^ == Realtime_connection.max_buffered_inputs);
+    let* code = close_code(ws);
+    check("lease closes a saturated socket", full && code == 4000);
+    let* released = eventually(() => detached^ == 1);
+    let* () = Lwt_unix.sleep(0.05);
+    check("detached and reader ended while the command is pending", released && calls^ == 1
+      && List.length(mine) == 1 && List.for_all(id => !Hashtbl.mem(reading, id), mine));
+    release();
+    let* () = Lwt_unix.sleep(0.05);
+    check("nothing that was waiting runs", calls^ == 1);
+    Lwt.return_unit;
+  });
+};
+
 let rotated = last_processed => J.from_string(Frame.private_snapshot(~channel="p.a",
   ~last_processed, ~credential=Replace(`String("new-token")), `String("p.a")));
 let replace = (target: M.target) => {
@@ -953,6 +1124,11 @@ let suite = ("participants", [
   Alcotest.test_case("conflict, gap and uncertain outcome", `Quick, failures),
   Alcotest.test_case("commit survives physical loss", `Quick, committed),
   Alcotest.test_case("Dream sockets, privacy and lease", `Quick, integration),
+  Alcotest.test_case("heartbeat spellings", `Quick, ping_spellings),
+  Alcotest.test_case("heartbeats during a slow command", `Quick, heartbeat_during_command),
+  Alcotest.test_case("waiting inputs keep their order", `Quick, inputs_keep_order),
+  Alcotest.test_case("waiting inputs are bounded", `Quick, inputs_are_bounded),
+  Alcotest.test_case("expiry with waiting inputs", `Quick, saturated_expiry),
   Alcotest.test_case("late attach and writer loss", `Quick, races),
   Alcotest.test_case("long session and eviction", `Quick, positions),
 ]);
