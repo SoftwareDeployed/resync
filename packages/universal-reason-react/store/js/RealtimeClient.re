@@ -216,6 +216,8 @@ module Socket = {
       ~subscription, ~updatedAt, ~onOpen?, ~onClose?, ~onCustom?, ~onMedia?, ~onError?,
       ~onPatch, ~onSnapshot, ~onAck, ~eventUrl, ~baseUrl, (),
     );
+
+  let reconnectAll = () => ();
 };
 
 [@melange_only]
@@ -1063,6 +1065,16 @@ module Socket = {
       ~onPatch=(~payload, ~timestamp) => {onPatch(~payload, ~timestamp); true;},
       ~onSnapshot=data => {onSnapshot(data); true;},
       ~onAck, ~eventUrl, ~baseUrl, ~owner?, (),
+    );
+
+  /* A socket stays whoever its cookies said when it opened. Open the shared
+     ones again after they changed. Private sessions carry their own
+     credential and are left alone. */
+  let reconnectAll = () =>
+    Js.Dict.values(globalStatesRef.contents)->Js.Array.forEach(~f=state =>
+      if (state.isConnecting || Option.is_some(state.websocket)) {
+        disconnected(state, 1000);
+      }
     );
 
   let sendAction = (~handle: connection_handle, ~actionId: string, ~action: StoreJson.json) =>

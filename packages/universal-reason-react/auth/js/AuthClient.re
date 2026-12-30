@@ -84,6 +84,11 @@ let call = (~verb, ~url, ~headers, ~body, auth): answer => {
          P.resolve(
            switch (status, StoreJson.tryDecodeString(Auth.auth_state_of_json, text)) {
            | (200, Some(state)) =>
+             /* The realtime sockets of this page are still whoever it was
+                when they opened. */
+             if (verb == "POST" || state != Auth.state(auth)) {
+               RealtimeClient.Socket.reconnectAll();
+             };
              Auth.set_state(auth, state);
              Ok(state);
            | (200, None) => Error("The server did not answer with a sign-in state")

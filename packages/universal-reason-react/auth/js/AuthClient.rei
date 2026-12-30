@@ -5,6 +5,11 @@
     Calls on one [Auth.t] run one after another, in the order they are made,
     so an answer that arrives late cannot undo a later call.
 
+    A realtime socket keeps the user it was opened with. After a sign-in or a
+    sign-out, and when [refresh] finds somebody else, the shared sockets of
+    this page connect again and their subscriptions start over. A store with a
+    connection of its own is left to the application.
+
     The browser sends the session cookie and the headers that show the request
     comes from this site. On the server these functions exist so shared code
     compiles, and answer with an error. */;
