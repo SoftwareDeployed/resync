@@ -735,6 +735,58 @@ let testSessionHeartbeat = () => {
   );
 };
 
+module Mux = RealtimeClientMultiplexed.Multiplexed;
+
+let testSharedOwner = () => {
+  let make = () => Mux.make(~eventUrl="/demo/_events", ~baseUrl="https://test.invalid");
+  let owner = make();
+  let independent = make();
+  /* Hold the probe open without starting network I/O. Exercise the public
+     subscriptions, real decoder, owner teardown and late-close guards. */
+  owner.owner.isConnecting = true;
+  independent.owner.isConnecting = true;
+  owner.owner.manual = true;
+  let updates = ref(0);
+  let snapshots = ref(0);
+  let acks = ref(0);
+  let closes = ref(0);
+  let subscribe = (mux, channel) => Mux.subscribe(
+    ~channel,
+    ~onClose=() => incr(closes),
+    ~onPatch=(~payload as _, ~timestamp as _) => incr(updates),
+    ~onSnapshot=_ => incr(snapshots),
+    ~onAck=(_, _, _) => incr(acks),
+    mux,
+  );
+  let table = subscribe(owner, "seat:table");
+  let query = subscribe(owner, "history");
+  let _ = subscribe(independent, "history");
+  Socket.receiveFrame(owner.owner, "malformed");
+  Socket.receiveFrame(owner.owner, {|{"type":"batch","messages":[
+    {"type":"snapshot","channel":"table","payload":{}},
+    {"type":"patch","channel":"history","payload":{}},
+    {"type":"ack","channel":"table","actionId":"1","status":"ok"}
+  ]}|});
+  Mux.unsubscribe(owner, table);
+  Mux.unsubscribe(owner, table);
+  let peerSurvived = !owner.owner.isClosing && Hashtbl.length(owner.handles) == 1;
+  Socket.receiveFrame(owner.owner, {|{"type":"snapshot","channel":"table","payload":{}}|});
+  Socket.receiveFrame(owner.owner, {|{"type":"patch","channel":"history","payload":{}}|});
+  Socket.disconnected(owner.owner, 4001);
+  Socket.disconnected(owner.owner, 1006);
+  let isolated = !independent.owner.isClosing && owner.owner.closeCode == 4001
+    && owner.owner.reconnectTimeoutId == None && owner.owner.probe.canceled;
+  Mux.unsubscribe(owner, query);
+  Mux.dispose(owner);
+  Mux.dispose(independent);
+  BrowserTestUtils.assertTrue(
+    ~label="Scoped subscriptions survive peer release and disconnect once",
+    snapshots^ == 1 && updates^ == 2 && acks^ == 1 && closes^ == 1
+    && peerSurvived && isolated && independent.owner.probe.canceled,
+    ~details="Channel fanout, isolation, or manual close policy regressed",
+  );
+};
+
 let testRealtimeClientKeepsStatesPerUrl = () => {
   RealtimeClient.Socket.InternalForTests.resetStates();
   RealtimeClient.Socket.InternalForTests.touchState(
@@ -1082,6 +1134,7 @@ let run = () => {
   |> then_(_ => testQueryCacheKeepsHydratedQueryWithoutTransport())
   |> then_(_ => testRealtimeClientKeepsStatesPerUrl())
   |> then_(_ => testSessionHeartbeat())
+  |> then_(_ => testSharedOwner())
   |> then_(_ => testHydratedProvidersPreserveOuterToInnerOrder())
   |> then_(_ => testWhenIdleWaitsForPendingActionSettlement())
   |> then_(_ => testPersistenceOpsRunInOrder())

@@ -181,31 +181,27 @@ module Socket = {
   external clearInterval: int => unit = "clearInterval";
   external setTimeout: (unit => unit, int) => int = "setTimeout";
   external clearTimeout: int => unit = "clearTimeout";
-  [@mel.scope "window"] external window: Webapi.Dom.Window.t = "window";
   type response;
   [@mel.get] external responseOk: response => bool = "ok";
   external fetch: string => Js.Promise.t(response) = "fetch";
 
-  type ready_probe = {mutable delay: int, mutable timer: option(int), mutable probing: bool};
-  let readyProbeState: ref(Js.Dict.t(ready_probe)) = ref(Js.Dict.empty());
+  type ready_probe = {mutable delay: int, mutable timer: option(int), mutable canceled: bool};
+  let newProbe = () => {delay: 250, timer: None, canceled: false};
+
+  [@mel.scope "window"] external listen: (string, unit => unit) => unit = "addEventListener";
+  [@mel.scope "window"] external unlisten: (string, unit => unit) => unit = "removeEventListener";
 
   let closeOnPageHide = (socket: websocket) => {
     let close = _event =>
       if (socket->WebSocket.readyState == 0 || socket->WebSocket.readyState == 1) {
         socket->WebSocket.close;
       };
-    Webapi.Dom.Window.addEventListenerWithOptions(
-      "pagehide",
-      close,
-      {"capture": false, "once": true, "passive": true},
-      window,
-    );
-    Webapi.Dom.Window.addEventListenerWithOptions(
-      "beforeunload",
-      close,
-      {"capture": false, "once": true, "passive": true},
-      window,
-    );
+    listen("pagehide", close);
+    listen("beforeunload", close);
+    () => {
+      unlisten("pagehide", close);
+      unlisten("beforeunload", close);
+    };
   };
 
   let readyUrlOfHref = href => {
@@ -219,62 +215,28 @@ module Socket = {
     Webapi.Url.href(url);
   };
 
-  let rec openWhenReady = (href, openSocket) => {
-    let probes = readyProbeState.contents;
-    let probe =
-      switch (Js.Dict.get(probes, href)) {
-      | Some(probe) => probe
-      | None =>
-        let probe = {delay: 250, timer: None, probing: false};
-        Js.Dict.set(probes, href, probe);
-        readyProbeState := probes;
-        probe;
-      };
-    if (!probe.probing) {
-      let retry = () => {
-        switch (probe.timer) {
-        | Some(timer) => clearTimeout(timer)
-        | None => ()
-        };
+  /* Probe ownership follows the connection, not the URL: two independent
+     stores with the same endpoint must both be allowed to open. */
+  let rec openWhenReady = (probe, href, openSocket) => {
+    let retry = () =>
+      if (!probe.canceled) {
         let delay = probe.delay;
-        probe.delay = min(max(probe.delay * 2, 500), 10000);
-        probe.timer =
-          Some(
-            setTimeout(
-              () => {
-                probe.timer = None;
-                openWhenReady(href, openSocket);
-              },
-              delay,
-            ),
-          );
+        probe.delay = min(delay * 2, 10000);
+        probe.timer = Some(setTimeout(() => {
+          probe.timer = None;
+          openWhenReady(probe, href, openSocket);
+        }, delay));
       };
-      probe.probing = true;
-      fetch(readyUrlOfHref(href))
-      |> Js.Promise.then_(response => {
-           probe.probing = false;
-           if (responseOk(response)) {
-             probe.delay = 250;
-             openSocket();
-           } else {
-             retry();
-           };
-           Js.Promise.resolve();
-         })
-      |> Js.Promise.catch(_error => {
-           probe.probing = false;
-           retry();
-           Js.Promise.resolve();
-         })
-      |> ignore;
-    };
+    fetch(readyUrlOfHref(href))
+    |> Js.Promise.then_(response => {
+         if (!probe.canceled) {
+           if (responseOk(response)) {openSocket()} else {retry()};
+         };
+         Js.Promise.resolve();
+       })
+    |> Js.Promise.catch(_ => {retry(); Js.Promise.resolve()})
+    |> ignore;
   };
-
-  let resetReadyBackoff = href =>
-    switch (Js.Dict.get(readyProbeState.contents, href)) {
-    | Some(probe) => probe.delay = 250
-    | None => ()
-    };
 
   let pingIntervalMs = 5000.0;
   let pingTimeoutMs = 15000.0;
@@ -313,6 +275,13 @@ module Socket = {
     key: string,
     mutable websocket: option(websocket),
     mutable stream: option(stream),
+    mutable probe: ready_probe,
+    mutable openingTimeoutId: option(int),
+    mutable unlisten: unit => unit,
+    mutable onConnected: unit => unit,
+    mutable onAck: option((string, string, option(string)) => unit),
+    mutable manual: bool,
+    mutable closeCode: int,
     mutable pingIntervalId: option(int),
     mutable reconnectTimeoutId: option(int),
     subscriptions: Js.Dict.t(array(subscription_callbacks)),
@@ -328,30 +297,35 @@ module Socket = {
   /* Global websocket state per URL combination */
   let globalStatesRef: ref(Js.Dict.t(multiplexed_state)) = ref(Js.Dict.empty());
 
-  let getOrCreateStateByKey = (~key: string, ~eventUrl: string, ~baseUrl: string) => {
+  /* Store owners are explicitly shared with queries, never pooled across
+     authenticated scopes. Only legacy standalone queries use the URL map. */
+  let createOwner = (~key, ~eventUrl, ~baseUrl) => {
+    key, eventUrl, baseUrl,
+    websocket: None,
+    stream: None,
+    probe: newProbe(),
+    openingTimeoutId: None,
+    unlisten: () => (),
+    manual: false,
+    closeCode: 1006,
+    onConnected: () => (),
+    onAck: None,
+    pingIntervalId: None,
+    reconnectTimeoutId: None,
+    subscriptions: Js.Dict.empty(),
+    connectionState: {last_ping: Js.Date.now(), last_pong: Js.Date.now()},
+    isConnecting: false,
+    isClosing: false,
+  };
+
+  let getOrCreateStateByKey = (~key: string, ~eventUrl: string, ~baseUrl: string) =>
     switch (globalStatesRef.contents->Js.Dict.get(key)) {
     | Some(state) => state
     | None =>
-      let state = {
-        key,
-        websocket: None,
-        stream: None,
-        pingIntervalId: None,
-        reconnectTimeoutId: None,
-        subscriptions: Js.Dict.empty(),
-        connectionState: {
-          last_ping: Js.Date.now(),
-          last_pong: Js.Date.now(),
-        },
-        eventUrl,
-        baseUrl,
-        isConnecting: false,
-        isClosing: false,
-      };
+      let state = createOwner(~key, ~eventUrl, ~baseUrl);
       globalStatesRef.contents->Js.Dict.set(key, state);
-      state
+      state;
     };
-  };
 
   let getOrCreateState = (~eventUrl: string, ~baseUrl: string) =>
     getOrCreateStateByKey(
@@ -379,12 +353,24 @@ module Socket = {
 
   let isCurrentWebSocket = (state, ws) =>
     switch (state.websocket) {
-    | Some(current) => current == ws
+    | Some(current) => current === ws
     | None => false
     };
 
+  let clearOpeningTimeout = state => {
+    Option.iter(clearTimeout, state.openingTimeoutId);
+    state.openingTimeoutId = None;
+  };
+
   let disposeState = state => {
     state.isClosing = true;
+    state.isConnecting = false;
+    state.probe.canceled = true;
+    Option.iter(clearTimeout, state.probe.timer);
+    state.probe.timer = None;
+    clearOpeningTimeout(state);
+    state.unlisten();
+    state.unlisten = () => ();
     clearPingInterval(state);
     clearReconnectTimeout(state);
     switch (state.websocket) {
@@ -400,8 +386,12 @@ module Socket = {
     switch (state.websocket) {
     | Some(ws) =>
       if (ws->WebSocket.readyState == 1) {
-        ws->WebSocket.send_string(frame);
-        true;
+        try {
+          ws->WebSocket.send_string(frame);
+          true;
+        } {
+        | _ => false
+        };
       } else {
         false;
       }
@@ -439,13 +429,22 @@ module Socket = {
       | Some(rawMessages) =>
         switch (StoreJson.tryDecode(Melange_json.Primitives.array_of_json(message => message), rawMessages)) {
         | Some(messages) =>
-          messages->Js.Array.forEach(~f=message => routeMessage(state, message))
+          messages->Js.Array.forEach(~f=message =>
+            if (!state.isClosing) {routeMessage(state, message)}
+          )
         | None => ()
         }
       | None => ()
       }
     | Some("pong") => updateLastPong(state)
     | _ when state.stream != None => Option.iter(stream => stream.onFrame(json), state.stream)
+    | Some("ack") when !state.manual && state.onAck != None =>
+      let field = fieldName =>
+        Option.bind(StoreJson.field(json, fieldName), StoreJson.tryDecode(Melange_json.Primitives.string_of_json));
+      switch (field("actionId"), field("status"), state.onAck) {
+      | (Some(id), Some(status), Some(handle)) => handle(id, status, field("error"))
+      | _ => ()
+      }
     | _ =>
       switch (StoreJson.field(json, "channel")) {
       | Some(rawChannel) =>
@@ -455,8 +454,8 @@ module Socket = {
           | Some(callbacks) =>
             let callbacks = activeCallbacks(callbacks);
             callbacks->Js.Array.forEach(~f=callbacks =>
+              if (!callbacks.disposed^) {
               switch (messageKind) {
-              | Some("pong") => updateLastPong(state)
               | Some("patch") =>
                 let payload =
                   switch (StoreJson.field(json, "payload")) {
@@ -497,6 +496,7 @@ module Socket = {
                 }
               | _ => ()
               }
+              }
             )
           | None => ()
           }
@@ -510,7 +510,10 @@ module Socket = {
   /* Close websocket if no active subscriptions */
   let release = state => {
     disposeState(state);
-    deleteState(globalStatesRef.contents, state.key)->ignore;
+    switch (Js.Dict.get(globalStatesRef.contents, state.key)) {
+    | Some(current) when current === state => deleteState(globalStatesRef.contents, state.key)->ignore
+    | _ => ()
+    };
   };
 
   let finishStream = (state, code) =>
@@ -522,160 +525,138 @@ module Socket = {
       stream.onDisconnect(code);
     };
 
-  let maybeClose = state => {
-    let hasActive = ref(false);
-    let subs = Js.Dict.entries(state.subscriptions);
-    for (i in 0 to Array.length(subs) - 1) {
-      let (_, callbacks) = subs[i];
-      if (Array.length(activeCallbacks(callbacks)) > 0) {
-        hasActive := true;
-      };
-    };
-    if (!hasActive.contents) {
-      release(state);
-    };
-  };
+  let hasSubscriptions = state =>
+    Js.Dict.entries(state.subscriptions)
+    ->Js.Array.some(~f=((_, callbacks)) => Array.length(activeCallbacks(callbacks)) > 0);
+
+  let maybeClose = state => if (!hasSubscriptions(state)) {release(state)};
 
   let heartbeatExpired = (lastPing, lastPong) => lastPing -. lastPong > pingTimeoutMs;
 
   let receiveFrame = (state, data) => {
-    if (state.stream == None) {updateLastPong(state)};
+    if (state.stream == None && !state.manual) {updateLastPong(state)};
     switch (StoreJson.tryParse(data)) {
-    | Some(json) => routeMessage(state, json)
+    | Some(json) =>
+      try {routeMessage(state, json)} {
+      | _ => Js.Console.warn("RealtimeClient: invalid response")
+      }
     | None => ()
     };
   };
 
-  let rec connect = state => {
-    if (!state.isConnecting && !state.isClosing) {
-      switch (state.websocket) {
-      | Some(ws) =>
-        switch (ws->WebSocket.readyState) {
-        | 0
-        | 1 => () /* Already connecting or connected */
-        | _ =>
-          state.websocket = None;
-          state.isConnecting = false;
-          state.isClosing = false;
-          connect(state);
-        }
+  /* Detach first: the native close event can arrive much later than a
+     timeout, after the application has already opened a replacement. */
+  let rec disconnected = (state, code) =>
+    if (!state.isClosing) {
+      state.closeCode = code;
+      switch (state.stream) {
+      | Some(_) => finishStream(state, code)
       | None =>
-        state.isConnecting = true;
-        let url =
-          if (state.baseUrl == "") {
-            let loc = Webapi.Dom.window->Webapi.Dom.Window.location;
-            let protocol = loc->Webapi.Dom.Location.protocol;
-            let host = loc->Webapi.Dom.Location.host;
-            let wsProtocol = protocol == "https:" ? "wss:" : "ws:";
-            Webapi.Url.make(wsProtocol ++ "//" ++ host ++ state.eventUrl);
-          } else {
-            Webapi.Url.makeWith(state.eventUrl, ~base=state.baseUrl);
-          };
-        let isSecure = Webapi.Url.protocol(url) == "https:" || Webapi.Url.protocol(url) == "wss:";
-        url->Webapi.Url.setProtocol(isSecure ? "wss" : "ws");
+        disposeState(state);
+        let subs = Js.Dict.entries(state.subscriptions);
+        subs->Js.Array.forEach(~f=((_, callbacks)) =>
+          callbacks->Js.Array.forEach(~f=callback =>
+            if (!callback.disposed^) {callback.onClose()}
+          )
+        );
+        if (!state.manual && state.isClosing && hasSubscriptions(state)) {
+          state.reconnectTimeoutId = Some(setTimeout(() => {
+            state.reconnectTimeoutId = None;
+            state.isClosing = false;
+            connect(state);
+          }, 1000));
+        };
+      };
+    }
 
-        let href = url->Webapi.Url.href;
-        let openSocket = () => {
-        switch (state.websocket) {
-        | Some(_) => ()
-        | None when state.isClosing => ()
-        | None =>
-        let ws: websocket = WebSocket.make(href);
-        state.websocket = Some(ws);
-        closeOnPageHide(ws);
+  and connect = state => {
+    if (!state.isConnecting && !state.isClosing && state.websocket == None) {
+      clearReconnectTimeout(state);
+      state.isConnecting = true;
+      let probe = newProbe();
+      state.probe = probe;
+      let url =
+        if (state.baseUrl == "") {
+          let loc = Webapi.Dom.window->Webapi.Dom.Window.location;
+          let protocol = loc->Webapi.Dom.Location.protocol;
+          let host = loc->Webapi.Dom.Location.host;
+          let wsProtocol = protocol == "https:" ? "wss:" : "ws:";
+          Webapi.Url.make(wsProtocol ++ "//" ++ host ++ state.eventUrl);
+        } else {
+          Webapi.Url.makeWith(state.eventUrl, ~base=state.baseUrl);
+        };
+      let isSecure = Webapi.Url.protocol(url) == "https:" || Webapi.Url.protocol(url) == "wss:";
+      url->Webapi.Url.setProtocol(isSecure ? "wss" : "ws");
+      let href = url->Webapi.Url.href;
+      /* Include readiness and the opening handshake in the recovery bound. */
+      state.openingTimeoutId = Some(setTimeout(() =>
+        if (!probe.canceled && state.isConnecting) {disconnected(state, 1006)},
+        15000,
+      ));
+      let openSocket = () =>
+        if (!probe.canceled && state.websocket == None) {
+          let ws: websocket = WebSocket.make(href);
+          state.websocket = Some(ws);
+          state.unlisten = closeOnPageHide(ws);
 
-        let sendPing = () => {
-          if (isCurrentWebSocket(state, ws) && ws->WebSocket.readyState == 1) {
-            let _ = sendFrame(state, pingFrameString());
-            updateLastPing(state);
-          };
-          let connState = state.connectionState;
-          if (isCurrentWebSocket(state, ws) && heartbeatExpired(connState.last_ping, connState.last_pong)) {
-            Js.Console.warn("RealtimeClient: Ping timeout, closing connection");
-            switch (state.stream) {
-            | Some(_) => finishStream(state, 1006)
-            | None => ws->WebSocket.close
+          let sendPing = () => {
+            if (isCurrentWebSocket(state, ws) && ws->WebSocket.readyState == 1) {
+              let _ = sendFrame(state, pingFrameString());
+              updateLastPing(state);
+            };
+            let connState = state.connectionState;
+            if (isCurrentWebSocket(state, ws) && heartbeatExpired(connState.last_ping, connState.last_pong)) {
+              Js.Console.warn("RealtimeClient: Ping timeout, closing connection");
+              disconnected(state, 1006);
             };
           };
-        };
 
-        WebSocket.onOpen(ws, () => {
-          if (isCurrentWebSocket(state, ws)) {
-            resetReadyBackoff(href);
-            state.connectionState = {last_ping: Js.Date.now(), last_pong: Js.Date.now()};
-            state.isConnecting = false;
-            clearPingInterval(state);
-            state.pingIntervalId = Some(setInterval(sendPing, Float.to_int(pingIntervalMs)));
-            /* Opt into the server's heartbeat lease before a session can
-               acquire a seat, even if the very first interval is missed. */
-            if (state.stream != None) {sendPing()};
-            /* Send select for all active subscriptions */
-            let subs = Js.Dict.entries(state.subscriptions);
-            for (i in 0 to Array.length(subs) - 1) {
-              let (_, callbacks) = subs[i];
-              let callbacks = activeCallbacks(callbacks);
-              if (Array.length(callbacks) > 0) {
-                callbacks
-                ->Js.Array.map(~f=callback => (callback.subscription, callback.updatedAt))
-                ->uniqueSelectRequests
-                ->Js.Array.forEach(~f=((subscription, updatedAt)) => {
-                    let _ = sendFrame(state, selectFrameString(subscription, updatedAt));
-                    ();
-                  });
-                callbacks->Js.Array.forEach(~f=callbacks => callbacks.onOpen());
-              };
-            };
-          };
-        });
-
-        if (state.stream != None) {
-          WebSocket.addEventListener(ws, "error", () => {
-            if (isCurrentWebSocket(state, ws)) {finishStream(state, 1006)};
-          });
-        };
-        WebSocket.onClose(ws, (event: closeEvent) => {
-          if (isCurrentWebSocket(state, ws) && state.stream != None) {
-            finishStream(state, closeCode(event));
-          } else if (isCurrentWebSocket(state, ws)) {
-            state.websocket = None;
-            state.isConnecting = false;
-            clearPingInterval(state);
-            if (!state.isClosing) {
-              /* Notify all subscriptions of close */
+          WebSocket.onOpen(ws, () => {
+            if (isCurrentWebSocket(state, ws)) {
+              clearOpeningTimeout(state);
+              state.connectionState = {last_ping: Js.Date.now(), last_pong: Js.Date.now()};
+              state.isConnecting = false;
+              clearPingInterval(state);
+              state.pingIntervalId = Some(setInterval(sendPing, Float.to_int(pingIntervalMs)));
+              /* Opt into the server's heartbeat lease before a session can
+                 acquire a seat, even if the very first interval is missed. */
+              if (state.stream != None || state.manual) {sendPing()};
+              /* Send select for all active subscriptions */
               let subs = Js.Dict.entries(state.subscriptions);
               for (i in 0 to Array.length(subs) - 1) {
                 let (_, callbacks) = subs[i];
-                activeCallbacks(callbacks)
-                ->Js.Array.forEach(~f=callbacks => callbacks.onClose());
+                let callbacks = activeCallbacks(callbacks);
+                if (Array.length(callbacks) > 0) {
+                  callbacks
+                  ->Js.Array.map(~f=callback => (callback.subscription, callback.updatedAt))
+                  ->uniqueSelectRequests
+                  ->Js.Array.forEach(~f=((subscription, updatedAt)) => {
+                      let _ = sendFrame(state, selectFrameString(subscription, updatedAt));
+                      ();
+                    });
+                  callbacks->Js.Array.forEach(~f=callback => if (!callback.disposed^) {callback.onOpen()});
+                };
               };
-              /* Reconnect after delay */
-              clearReconnectTimeout(state);
-              state.reconnectTimeoutId = Some(
-                setTimeout(
-                  () => {
-                    state.reconnectTimeoutId = None;
-                    connect(state);
-                  },
-                  1000,
-                ),
-              );
+              state.onConnected();
             };
-          };
-        });
+          });
 
-        WebSocket.onMessage(ws, event => {
-          if (isCurrentWebSocket(state, ws)) {
-            let data: string = event##data;
-            receiveFrame(state, data);
-          };
-        });
+          WebSocket.addEventListener(ws, "error", () => {
+            if (isCurrentWebSocket(state, ws)) {disconnected(state, 1006)};
+          });
+          WebSocket.onClose(ws, (event: closeEvent) => {
+            if (isCurrentWebSocket(state, ws)) {disconnected(state, closeCode(event))};
+          });
+          WebSocket.onMessage(ws, event => {
+            if (isCurrentWebSocket(state, ws)) {
+              let data: string = event##data;
+              receiveFrame(state, data);
+            };
+          });
         };
-        };
-        /* Session endpoints negotiate directly and need not expose /readyz. */
-        switch (state.stream) {
-        | Some(_) => openSocket()
-        | None => openWhenReady(href, openSocket)
-        };
+      switch (state.stream) {
+      | Some(_) => openSocket()
+      | None => openWhenReady(probe, href, openSocket)
       };
     };
   };
@@ -734,12 +715,19 @@ module Socket = {
        ~onAck,
        ~eventUrl: string,
        ~baseUrl: string,
+       ~owner=?,
        ()) => {
     let callbackId = UUID.make();
     let disposedRef = ref(false);
 
     let channelId = channelIdOfSubscription(subscription);
-    let state = getOrCreateState(~eventUrl, ~baseUrl);
+    let state = switch (owner) {
+    | Some(owner) => owner
+    | None => getOrCreateState(~eventUrl, ~baseUrl)
+    };
+    if (state.manual && state.isClosing) {
+      invalid_arg("RealtimeClient: closed manual owner must be replaced");
+    };
     if (state.stream != None) {
       invalid_arg("RealtimeClient: endpoint reserved for a session stream");
     };
@@ -767,7 +755,8 @@ module Socket = {
       | Some(callbacks) => callbacks
       | None => [||]
       };
-    let hadActiveSubscription = Array.length(activeCallbacks(existing)) > 0;
+    let hadActiveSubscription =
+      activeCallbacks(existing)->Js.Array.some(~f=callback => callback.subscription == subscription);
     Js.Dict.set(
       state.subscriptions,
       channelId,
@@ -800,7 +789,7 @@ module Socket = {
       channel: subscription,
       channelId,
       callbackId,
-      send: frame => sendFrame(state, frame),
+      send: frame => !disposedRef.contents && sendFrame(state, frame),
       dispose: () => {
         if (!disposedRef.contents) {
           disposedRef := true;
@@ -826,6 +815,7 @@ module Socket = {
   let sendAction = (~handle: connection_handle, ~actionId: string, ~action: StoreJson.json) =>
     handle.send(mutationFrameString(actionId, action));
 
+  let sendOwnedFrame = sendFrame;
   let sendFrame = (~handle: connection_handle, ~frame: string) =>
     handle.send(frame);
 
