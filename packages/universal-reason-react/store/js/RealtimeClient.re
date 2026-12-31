@@ -217,7 +217,8 @@ module Socket = {
       ~onPatch, ~onSnapshot, ~onAck, ~eventUrl, ~baseUrl, (),
     );
 
-  let sessionChecked = (~changed as _) => ();
+  let losses = () => 0;
+  let sessionChecked = (~changed as _, ~losses as _) => ();
 };
 
 [@melange_only]
@@ -374,11 +375,15 @@ module Socket = {
   /* Every connection that somebody is subscribed on, whoever owns it. */
   let subscribed: Js.Set.t(multiplexed_state) = Js.Set.make();
 
-  /* Whether this page has lost a connection since it last knew who is signed
-     in. A socket stays whoever its cookies said when it opened, and a page
-     cannot read them. But the server closes the sockets of a session that ends.
-     So after a loss, any socket of the page may belong to somebody else. */
-  let lostConnection = ref(false);
+  /* How many connections this page has lost. A socket stays whoever its
+     cookies said when it opened, and a page cannot read them. But the server
+     closes the sockets of a session that ends. So after a loss, any socket of
+     the page may belong to somebody else, until the page has asked again who
+     is signed in. */
+  let lossCount = ref(0);
+  let losses = () => lossCount^;
+  /* How many of them an answer has settled. */
+  let settledCount = ref(0);
 
   /* Store owners are explicitly shared with queries, never pooled across
      authenticated scopes. Only legacy standalone queries use the URL map. */
@@ -801,7 +806,7 @@ module Socket = {
       /* An owner that nobody has used yet has nothing to lose. */
       switch (state.phase) {
       | Connecting(_)
-      | Open(_) when lost => lostConnection := true
+      | Open(_) when lost => incr(lossCount)
       | _ => ()
       };
       disposeState(state);
@@ -1125,12 +1130,15 @@ module Socket = {
      somebody else now, or the same user in a new session. Then every
      connection opens again, and also after a loss: the session may have ended
      and begun anew in another tab, and a socket opened in between is nobody's.
-     A connection that carries a store which would not come back is left alone,
-     with everything on it. That is asked of each one in its turn, because
-     closing one can add such a store to the next. */
-  let sessionChecked = (~changed) => {
-    let doubtful = changed || lostConnection^;
-    lostConnection := false;
+     [losses] is how many losses the answer settles: those there had been when
+     the page asked, because a later one may be newer than the answer, or all
+     of them after a sign-in or a sign-out. A connection that carries a store
+     which would not come back stays as it is, with everything on it. That is
+     asked of each one in its turn, because closing one can add such a store to
+     the next. */
+  let sessionChecked = (~changed, ~losses as known) => {
+    let doubtful = changed || known > settledCount^;
+    settledCount := max(settledCount^, known);
     if (doubtful) {
       Js.Set.toArray(subscribed)
       ->Js.Array.forEach(~f=state =>

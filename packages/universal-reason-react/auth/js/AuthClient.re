@@ -73,7 +73,9 @@ let in_turn = (auth, send: unit => answer): answer => {
 /* [new_session]: the browser has another session now, even for the same user. */
 let call = (~verb, ~url, ~headers, ~timeout, ~body, ~new_session, auth): answer => {
   module P = Js.Promise;
-  in_turn(auth, () =>
+  module Socket = RealtimeClient.Socket;
+  in_turn(auth, () => {
+    let losses = Socket.losses();
     Browser.fetch(
       url,
       {
@@ -92,8 +94,13 @@ let call = (~verb, ~url, ~headers, ~timeout, ~body, ~new_session, auth): answer 
            switch (status, StoreJson.tryDecodeString(Auth.auth_state_of_json, text)) {
            | (200, Some(state)) =>
              /* The realtime sockets of this page are still whoever it was
-                when they opened. */
-             RealtimeClient.Socket.sessionChecked(~changed=new_session || state != Auth.state(auth));
+                when they opened. One that was lost after the question may be
+                newer than this answer. Not so with a new session: it ended the
+                old one, and that closed its sockets. */
+             Socket.sessionChecked(
+               ~changed=new_session || state != Auth.state(auth),
+               ~losses=new_session ? Socket.losses() : losses,
+             );
              Auth.set_state(auth, state);
              Ok(state);
            | (200, None) => Error("The server did not answer with a sign-in state")
@@ -107,7 +114,7 @@ let call = (~verb, ~url, ~headers, ~timeout, ~body, ~new_session, auth): answer 
          )
        )
     |> P.catch(error => P.resolve(Error(Browser.describe(error))))
-  );
+  });
 };
 
 [@melange_only]

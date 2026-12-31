@@ -138,6 +138,10 @@ let subscribe = (~channel, ~recovery=RealtimeClient.Automatic, ~onOpen=?, ~onClo
 let rejected = f =>
   try {f()->ignore; false} { | Invalid_argument(_) => true };
 
+/* The answer to a question that the page has only just asked. */
+let sessionChecked = (~changed) =>
+  Socket.sessionChecked(~changed, ~losses=Socket.losses());
+
 let transport = () => {
   Timers.watch();
   let first = owner();
@@ -253,17 +257,17 @@ let transport = () => {
   let _ = subscribe(~channel="beside", seat);
   let* before = wait("two connections", s => s.active == 2);
   let kept = Socket.websocket(seat.owner);
-  Socket.sessionChecked(~changed=true);
+  sessionChecked(~changed=true);
   let* again = wait("a new connection", s =>
     s.upgrades == before.upgrades + 1 && selects(s, before.upgrades + 1) == [|"list"|]
   );
   check(again.active == 2 && Socket.websocket(seat.owner) === kept, "the wrong connection opened again");
   let current = Socket.websocket(list.owner);
-  Socket.sessionChecked(~changed=false);
+  sessionChecked(~changed=false);
   check(Socket.websocket(list.owner) === current, "connected again without a reason");
   /* An owner that nobody has used yet has nothing to lose. */
   Mux.disconnect(Mux.make(~eventUrl="/_events", ~baseUrl=""));
-  Socket.sessionChecked(~changed=false);
+  sessionChecked(~changed=false);
   check(Socket.websocket(list.owner) === current, "an unused owner counts as a lost connection");
   /* Nor does one that opens for a store that comes later. */
   let added = owner();
@@ -271,21 +275,35 @@ let transport = () => {
   let _ = subscribe(~channel="later", later);
   let* _ = wait("a later store", s => s.active == 3);
   let other = Socket.websocket(later.owner);
-  Socket.sessionChecked(~changed=false);
+  sessionChecked(~changed=false);
   check(Socket.websocket(later.owner) === other, "closed one that opened as a known user");
   /* One is lost. The session may have ended, and nothing says which of the
      others opened after that. */
   let* () = send(before.upgrades + 1);
   let* _ = wait("a lost connection", s => s.upgrades == before.upgrades + 3 && s.active == 3);
   let current = Socket.websocket(list.owner);
-  Socket.sessionChecked(~changed=false);
+  sessionChecked(~changed=false);
   check(Socket.websocket(list.owner) !== current, "kept a connection that had been lost");
   check(Socket.websocket(later.owner) !== other, "kept one beside the lost one");
   check(Socket.websocket(seat.owner) === kept, "closed a private seat");
   let* _ = wait("both again", s => s.upgrades == before.upgrades + 5 && s.active == 3);
   let current = Socket.websocket(list.owner);
-  Socket.sessionChecked(~changed=false);
+  sessionChecked(~changed=false);
   check(Socket.websocket(list.owner) === current, "connected again twice for one loss");
+  /* One is lost after the page has asked. The answer may be older than that. */
+  let losses = Socket.losses();
+  let* () = send(before.upgrades + 5);
+  let* _ = wait("a loss meanwhile", s => s.upgrades == before.upgrades + 6 && s.active == 3);
+  let current = Socket.websocket(list.owner);
+  Socket.sessionChecked(~changed=false, ~losses);
+  check(Socket.websocket(list.owner) === current, "connected again for an answer that may be older");
+  sessionChecked(~changed=false);
+  check(Socket.websocket(list.owner) !== current, "an answer that may be older settled the loss");
+  let* _ = wait("both once more", s => s.upgrades == before.upgrades + 8 && s.active == 3);
+  let current = Socket.websocket(list.owner);
+  Socket.sessionChecked(~changed=false, ~losses);
+  sessionChecked(~changed=false);
+  check(Socket.websocket(list.owner) === current, "an older answer brought a settled loss back");
   Owner.retire(added);
   Owner.retire(listed);
   Owner.retire(seated);
@@ -310,7 +328,7 @@ let transport = () => {
   let _ = subscribe(~channel="second", staying);
   let* _ = wait("two connections again", s => s.active == 2);
   let kept = Socket.websocket(staying.owner);
-  Socket.sessionChecked(~changed=true);
+  sessionChecked(~changed=true);
   check(closed^ == 1, "the first connection was not closed");
   check(Socket.websocket(staying.owner) === kept && lost^ == 0, "closed a seat that was taken meanwhile");
   Owner.retire(first);
