@@ -14,6 +14,10 @@ let sign_in = request =>
 let () =
   Server_builder.make(~doc_root=".", ())
   |> Server_builder.with_routes([
-       Dream.scope("/", [AuthSession.middleware()], AuthSession.routes(~sign_in, ())),
+       Dream.scope(
+         "/",
+         [AuthSession.middleware(~guests=(_, _, _) => Lwt.return_unit, ())],
+         AuthSession.routes(~sign_in, ()),
+       ),
      ])
   |> Server_builder.run;

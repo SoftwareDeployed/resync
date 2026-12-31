@@ -1,6 +1,7 @@
 -- The tables of AuthSession.Sql, for one application. Apply them to the schema
--- your server's role uses. A role that does not own them needs SELECT, INSERT,
--- UPDATE and DELETE on both tables and USAGE on the sequence.
+-- your server's role uses, and again after an update: what is there stays. A
+-- role that does not own them needs SELECT, INSERT, UPDATE and DELETE on the
+-- tables and USAGE on the sequence.
 CREATE TABLE IF NOT EXISTS resync_session (
   -- A hash of the token in the cookie, never the token itself.
   token_hash text PRIMARY KEY,
@@ -22,3 +23,13 @@ CREATE TABLE IF NOT EXISTS resync_session_user (
   user_id text PRIMARY KEY,
   ended_at bigint NOT NULL
 );
+
+-- One row for each guest: a visitor without an account whom the application
+-- remembers. It goes when that browser signs in or out, and some time after it
+-- has expired. Tables of the application may refer to guest_id.
+CREATE TABLE IF NOT EXISTS resync_guest (
+  token_hash text PRIMARY KEY,
+  guest_id text NOT NULL UNIQUE,
+  expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resync_guest_expiry ON resync_guest (expires_at);

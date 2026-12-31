@@ -210,6 +210,18 @@ let () = {
     P.resolve();
   });
 
+  test("a guest is remembered, but not signed in", () => {
+    let auth = Auth.make();
+    let* answer = AuthClient.continue_as_guest(~path=path(), ~headers=own(), auth);
+    equal(Result.is_ok(answer), true);
+    equal(Auth.guest(auth) != None, true);
+    equal(Auth.is_authenticated(auth), false);
+    let* answer = AuthClient.sign_in(~path=path(), ~headers=own(), ~body="ada", auth);
+    equal(answer, Ok(Auth.Authenticated(ada)));
+    equal(Auth.guest(auth), None);
+    P.resolve();
+  });
+
   test("two holders do not wait for each other", () => {
     let waiting = Auth.make() and other = Auth.make();
     let slow = AuthClient.sign_in(~path=path(), ~headers=own(), ~body="slow ada", waiting);

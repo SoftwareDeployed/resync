@@ -1,6 +1,6 @@
 /* The server of AuthBrowserTest. A page, sign-in by name, a private inbox
    per user and a channel for everyone. POST /push/:name puts a message into
-   an inbox. */
+   an inbox. /page is AuthPage, rendered here for whoever asks. */
 open Lwt.Syntax;
 
 module Adapter_stub = {
@@ -11,6 +11,37 @@ module Adapter_stub = {
   let unsubscribe = (_, ~channel as _) => Lwt.return_unit;
 };
 
+let page_state = (~personal, request): AuthPage.state => {
+  let auth = AuthSession.state(request);
+  switch (Auth.id_of(auth)) {
+  | None => {auth, notes: "none", personal, updated_at: 0.}
+  | Some(id) => {
+      auth,
+      notes: "notes of " ++ id,
+      personal,
+      updated_at: Unix.gettimeofday() *. 1000.,
+    }
+  };
+};
+
+let rendered =
+  UniversalRouterDream.app(
+    ~router=AuthPage.router,
+    ~getServerState=
+      ({request, _}) => {
+        let personal = Dream.query(request, "personal") != None;
+        Lwt.return(
+          UniversalRouterDream.State(AuthPage.Store.createStore(page_state(~personal, request))),
+        );
+      },
+    ~render=
+      (~context, ~serverState as store, ()) => {
+        let {UniversalRouterDream.basePath, pathname, search, _} = context;
+        AuthPage.render(~store, ~basePath, ~pathname, ~search);
+      },
+    (),
+  );
+
 let endpoint =
   Middleware.create(
     ~adapter=Adapter.pack((module Adapter_stub), ()),
@@ -18,11 +49,24 @@ let endpoint =
       Lwt.return(
         switch (channel, AuthSession.user(request)) {
         | ("news", _) => Some(channel)
+        | ("notes" | "personal", _) =>
+          Option.map(_ => channel, Auth.id_of(AuthSession.state(request)))
         | (_, Some(user)) when channel == "inbox-" ++ user.Auth.id => Some(channel)
         | _ => None
         },
       ),
-    ~load_snapshot=(_, channel) => Lwt.return("\"" ++ channel ++ "\""),
+    ~load_snapshot=
+      (request, channel) =>
+        Lwt.return(
+          switch (channel) {
+          | "notes"
+          | "personal" =>
+            page_state(~personal=channel == "personal", request)
+            |> AuthPage.state_to_json
+            |> Melange_json.to_string
+          | _ => "\"" ++ channel ++ "\""
+          },
+        ),
     (),
   );
 
@@ -50,14 +94,16 @@ let sign_in = request =>
 let slowly = (inner, request) => Lwt.bind(Lwt_unix.sleep(0.6), () => inner(request));
 
 let () = {
-  let session = AuthSession.middleware();
+  let session = AuthSession.middleware(~guests=(_, _, _) => Lwt.return_unit, ());
+  let bundle = Dream.from_filesystem(Sys.getenv("AUTH_TEST_ASSETS"));
   Server_builder.make(~doc_root=".", ())
   |> Server_builder.with_routes([
        Dream.get("/", _ => Dream.html(page)),
-       Dream.get("/app.js",
-         Dream.from_filesystem(Sys.getenv("AUTH_TEST_ASSETS"), "AuthBrowserApp.bundle.js")),
+       Dream.get("/app.js", bundle("AuthBrowserApp.bundle.js")),
+       Dream.get("/page.js", bundle("AuthPageApp.bundle.js")),
        Dream.post("/push/:channel", push),
        Dream.scope("/", [session], AuthSession.routes(~sign_in, ()) @ [
+         Dream.get("/page", UniversalRouterDream.handler(~app=rendered)),
          Middleware.route("/_events", endpoint),
          Dream.scope("/late", [slowly], [Middleware.route("/_events", endpoint)]),
          /* Leaves before the sign-in and is answered after it. */

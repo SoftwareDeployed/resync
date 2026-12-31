@@ -6,16 +6,26 @@
 
 (library
  (name auth_browser_test)
- (modules AuthBrowserTest AuthBrowserApp)
+ (modules AuthBrowserTest AuthBrowserApp AuthPage AuthPageApp)
  (wrapped false)
  (libraries
+  melange-json
   melange.js
   playwright_js
+  reason-react
   universal_reason_react_auth_js
+  universal_reason_react_router_js
   universal_reason_react_store_js)
  (modes melange)
  (preprocess
-  (pps ppx_platform -js melange.ppx)))
+  (pps
+   server-reason-react.ppx
+   -melange
+   ppx_platform
+   -js
+   melange.ppx
+   melange-json.ppx
+   reason-react-ppx)))
 
 (melange.emit
  (target dist)
@@ -38,14 +48,33 @@
  (action
   (system "node -e \"require('esbuild').buildSync({entryPoints:['%{entrypoint}'],bundle:true,format:'iife',platform:'browser',outfile:'%{target}'})\"")))
 
+(rule
+ (target AuthPageApp.bundle.js)
+ (deps
+  (package resync)
+  ; The bundler reads this one too. Undeclared, a change to it left the old
+  ; bundle in place.
+  dist/packages/universal-reason-react/auth/test-browser/AuthPage.mjs
+  (:entrypoint dist/packages/universal-reason-react/auth/test-browser/AuthPageApp.mjs))
+ (mode
+  (promote
+   (until-clean)
+   (into generated)))
+ (alias auth-browser-tests)
+ (action
+  (system "node -e \"require('esbuild').buildSync({entryPoints:['%{entrypoint}'],bundle:true,format:'iife',platform:'browser',outfile:'%{target}'})\"")))
+
 (executable
  (name auth_browser_server)
  (modules auth_browser_server)
  (modes native)
  (libraries
+  auth_browser_page_native
   dream
   lwt.unix
+  melange-json-native
   reason_realtime_dream_middleware
   universal_reason_react_auth_dream
   universal_reason_react_auth_native
+  universal_reason_react_router_native
   yojson))

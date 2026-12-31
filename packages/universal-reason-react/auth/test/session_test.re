@@ -331,10 +331,9 @@ let answers_out_of_order = () => {
   Alcotest.(check(string))("the earlier one is over", "nobody", whoami(earlier, app));
 };
 
-/* Every request with a cookie is noted while it is served. */
-let requests_are_forgotten = () => {
-  let app = server() and tab = browser();
-  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+/* Every request with a cookie is noted while it is served. Answers for three
+   of them whether they are still there afterwards. */
+let requests_kept = (tab, app) => {
   let served = Weak.create(3);
   let serve = (at, target) => {
     let request = request(tab, `GET, target);
@@ -345,7 +344,12 @@ let requests_are_forgotten = () => {
   serve(1, "/missing");
   serve(2, "/broken");
   Gc.full_major();
-  let kept = List.init(3, Weak.check(served));
+  List.init(3, Weak.check(served));
+};
+let requests_are_forgotten = () => {
+  let app = server() and tab = browser();
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  let kept = requests_kept(tab, app);
   /* Used once more, so that it was there all along. */
   Alcotest.(check(string))("the server still knows ada", "ada", whoami(tab, app));
   Alcotest.(check(list(bool)))("but none of her requests", [false, false, false], kept);
@@ -642,6 +646,7 @@ let middleware_alone = () => {
       Dream.respond(
         switch (AuthSession.state(request)) {
         | Auth.Authenticated(user) => user.id
+        | Auth.Guest(_)
         | Auth.Anonymous => "nobody"
         },
       )
@@ -747,13 +752,10 @@ type realtime = {
   broadcast: (string, string) => Lwt.t(unit),
   writers: ref(list(string)),
 };
-let realtime = (~lifetime=?, ~recheck=?, ~between=inner => inner, ()) => {
+let realtime =
+    (~lifetime=?, ~recheck=?, ~guests=?, ~guest_lifetime=?, ~between=inner => inner, ()) => {
   let writers = ref([]);
-  let name = request =>
-    switch (AuthSession.user(request)) {
-    | Some(user) => user.Auth.id
-    | None => "nobody"
-    };
+  let name = request => Option.value(Auth.id_of(AuthSession.state(request)), ~default="nobody");
   let endpoint =
     Middleware.create(
       ~adapter=Adapter.pack((module Adapter_stub), ()),
@@ -766,7 +768,7 @@ let realtime = (~lifetime=?, ~recheck=?, ~between=inner => inner, ()) => {
       },
       (),
     );
-  let session = AuthSession.middleware(~lifetime?, ~recheck?, ());
+  let session = AuthSession.middleware(~lifetime?, ~recheck?, ~guests?, ~guest_lifetime?, ());
   let app =
     Dream.router([
       Dream.scope("/", [session], AuthSession.routes(~sign_in=identify, ()) @ pages
@@ -957,6 +959,256 @@ let sockets_of_other_sites = () => {
     Lwt_main.run(subscribe(ws, "inbox:nobody")));
 };
 
+/* Guests: visitors without an account whom the application remembers. Answers
+   with the app, whose things went to whom, and a switch that makes the move
+   fail. A request to /slow-keep waits for [gate]. */
+let with_guests = (~guest_lifetime=?, ~secure=?, ~gate=Lwt.return_unit, ()) => {
+  let moves = ref([]) and failing = ref(false);
+  let move = (_request, guest: Auth.guest, user: Auth.user) =>
+    if (failing^) {
+      Lwt.fail_with("the database is away");
+    } else {
+      moves := [(guest.id, user.id), ...moves^];
+      Lwt.return_unit;
+    };
+  let session = AuthSession.middleware(~guests=move, ~guest_lifetime?, ~secure?, ());
+  let sign_in_as = (id, request) =>
+    Lwt.bind(AuthSession.sign_in(request, _ => Lwt.return_ok({Auth.id: id, role: "member"})), _ =>
+      Dream.respond("in")
+    );
+  let app =
+    Dream.router([
+      Dream.scope("/", [session], AuthSession.routes(~sign_in=identify, ()) @ pages @ [
+        Dream.post("/keep", request =>
+          Lwt.bind(AuthSession.continue_as_guest(request), id => Dream.respond(id))
+        ),
+        Dream.post("/slow-keep", request =>
+          Lwt.bind(gate, () =>
+            Lwt.bind(AuthSession.continue_as_guest(request), id => Dream.respond(id))
+          )
+        ),
+        Dream.get("/things", AuthSession.require_guest_or_user((id, _) => Dream.respond(id))),
+        Dream.get(
+          "/shelf",
+          AuthSession.require_guest_or_user(~redirect_to="/welcome", (id, _) => Dream.respond(id)),
+        ),
+        Dream.post("/as/:id", request => sign_in_as(Dream.param(request, "id"), request)),
+      ]),
+    ]);
+  (app, moves, failing);
+};
+let guest_id = response =>
+  switch (Auth.auth_state_of_json(json(response))) {
+  | Auth.Guest({id}) => id
+  | _ => Alcotest.fail("not a guest")
+  };
+let keep = (browser, app) => body(send(browser, app, `POST, "/keep"));
+let things = (browser, app) => body(send(browser, app, `GET, "/things"));
+
+let guests_are_optional = () => {
+  let app = server() and tab = browser();
+  let refused = send(tab, app, `POST, "/auth/guest");
+  check_status("no route without them", 404, refused);
+  check_not_stored("which no cache keeps", refused);
+  tab.cookies = [("resync.session.guest", String.make(43, 'A'))];
+  check_state("and no such cookie", Auth.Anonymous, send(tab, app, `GET, "/auth/session"));
+  let direct = AuthSession.middleware((), request =>
+    Lwt.bind(AuthSession.continue_as_guest(request), id => Dream.respond(id))
+  );
+  switch (send(browser(), direct, `POST, "/")) {
+  | exception (Failure(_)) => ()
+  | _ => Alcotest.fail("a guest of an application without guests")
+  };
+};
+
+let becoming_a_guest = () => {
+  let (app, _, _) = with_guests() and tab = browser();
+  ignore(send(tab, app, `GET, "/auth/session"));
+  check_status("strangers stay out", 401, send(tab, app, `GET, "/things"));
+  Alcotest.(check(option(string)))(
+    "or are sent elsewhere",
+    Some("/welcome"),
+    Dream.header(send(tab, app, `GET, "/shelf"), "Location"),
+  );
+  Alcotest.(check(int))("looking around makes nobody a guest", 0, List.length(tab.cookies));
+  let response = send(tab, app, `POST, "/auth/guest");
+  check_status("continue as a guest", 200, response);
+  check_not_stored("no cache keeps the answer", response);
+  let (name, attributes) = written(response);
+  Alcotest.(check(string))("with a cookie of their own", "resync.session.guest", name);
+  Alcotest.(check(list(string)))(
+    "for 90 days",
+    ["httponly", "max-age=7776000", "path=/", "samesite=lax"],
+    attributes,
+  );
+  let id = guest_id(response);
+  same_json("the wire format", {|["Guest",{"id":"|} ++ id ++ {|"}]|}, json(response));
+  Alcotest.(check(string))("the same guest next time", id, guest_id(send(tab, app, `GET, "/auth/session")));
+  Alcotest.(check(string))("whom a page for both lets in", id, things(tab, app));
+  Alcotest.(check(string))("a guest is no user", "nobody", whoami(tab, app));
+  check_status("and stays out of the pages for users", 401, send(tab, app, `GET, "/me"));
+  check_status("whatever the role", 401, send(tab, app, `GET, "/admin"));
+  Alcotest.(check(string))("continuing again changes nothing", id, keep(tab, app));
+  let cookies = tab.cookies;
+  let (_, again) = written(send(tab, app, `POST, "/auth/guest"));
+  Alcotest.(check(bool))("not even the cookie", true, tab.cookies == cookies);
+  Alcotest.(check(list(string)))("which starts its 90 days again", attributes, again);
+  Alcotest.(check(bool))("another browser is another guest", true, keep(browser(), app) != id);
+  let (app, _, _) = with_guests(~secure=true, ());
+  let (name, attributes) =
+    written(send(~origin=Some("https://app.test"), browser(), app, `POST, "/auth/guest"));
+  Alcotest.(check(string))("over https", "__Host-resync.session.guest", name);
+  Alcotest.(check(bool))("it is Secure", true, List.mem("secure", attributes));
+};
+
+let guest_signs_in = () => {
+  let (app, moves, failing) = with_guests() and tab = browser();
+  let guest = keep(tab, app);
+  let copy = {cookies: tab.cookies};
+  check_status("a refused sign-in", 401, send(~body="mallory", tab, app, `POST, "/auth/sign-in"));
+  Alcotest.(check(string))("leaves the guest", guest, things(tab, app));
+  failing := true;
+  switch (send(~body="ada", tab, app, `POST, "/auth/sign-in")) {
+  | exception (Failure(message)) =>
+    Alcotest.(check(string))("so does one whose move fails", "the database is away", message)
+  | _ => Alcotest.fail("signed in without the guest's things")
+  };
+  Alcotest.(check(string))("with everything", guest, things(tab, app));
+  failing := false;
+  check_state("then it works", Auth.Authenticated(ada), send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  Alcotest.(check(list(pair(string, string))))("the things went to the user", [(guest, "ada")], moves^);
+  Alcotest.(check(list(string)))("one cookie is left", ["resync.session"], List.map(fst, tab.cookies));
+  Alcotest.(check(string))("who gets into both kinds of page", "ada", things(tab, app));
+  check_state("a copy of the guest's cookie is nobody", Auth.Anonymous, send(copy, app, `GET, "/auth/session"));
+};
+
+let guest_and_user = () => {
+  let (app, moves, _) = with_guests() and tab = browser();
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  let signed_in = tab.cookies;
+  Alcotest.(check(string))("a user keeps things under her own id", "ada", keep(tab, app));
+  Alcotest.(check(bool))("and gets no second cookie", true, tab.cookies == signed_in);
+  /* The start of a guest was answered after the sign-in. */
+  let late = browser();
+  ignore(keep(late, app));
+  tab.cookies = tab.cookies @ late.cookies;
+  check_state("she stays signed in", Auth.Authenticated(ada), send(tab, app, `GET, "/auth/session"));
+  ignore(send(tab, app, `POST, "/auth/sign-out"));
+  Alcotest.(check(int))("signing out leaves no cookie", 0, List.length(tab.cookies));
+  check_state("and ends that guest", Auth.Anonymous, send(late, app, `GET, "/auth/session"));
+  let id = keep(tab, app);
+  let copy = {cookies: tab.cookies};
+  check_state("a guest can leave too", Auth.Anonymous, send(tab, app, `POST, "/auth/sign-out"));
+  check_state("for good", Auth.Anonymous, send(copy, app, `GET, "/auth/session"));
+  Alcotest.(check(bool))("the next one is another guest", true, keep(tab, app) != id);
+  Alcotest.(check(int))("nothing was moved", 0, List.length(moves^));
+};
+
+let guests_end = () => {
+  let (app, _, _) = with_guests(~guest_lifetime=1.2, ()) and tab = browser();
+  let id = keep(tab, app);
+  let copy = {cookies: tab.cookies};
+  let wait = () => Lwt_main.run(Lwt_unix.sleep(0.8));
+  wait();
+  Alcotest.(check(string))("continuing again", id, keep(copy, app));
+  wait();
+  Alcotest.(check(string))("makes it last longer", id, things(copy, app));
+  wait();
+  check_state("being used does not", Auth.Anonymous, send(copy, app, `GET, "/auth/session"));
+  let refused = build =>
+    switch (build()) {
+    | exception (Invalid_argument(_)) => true
+    | _ => false
+    };
+  Alcotest.(check(bool))("a lifetime has to be positive", true,
+    refused(() => AuthSession.middleware(~guest_lifetime=0., ())));
+};
+
+let guest_requests_are_forgotten = () => {
+  let (app, _, _) = with_guests() and tab = browser();
+  let id = keep(tab, app);
+  let kept = requests_kept(tab, app);
+  Alcotest.(check(string))("the server still knows the guest", id, things(tab, app));
+  Alcotest.(check(list(bool)))("but none of the requests", [false, false, false], kept);
+};
+
+/* The guest signs out while another request is on its way. */
+let guest_left_meanwhile = () => {
+  let (gate, go_on) = Lwt.wait();
+  let (app, _, _) = with_guests(~gate, ()) and tab = browser();
+  let id = keep(tab, app);
+  let late = app(request(tab, `POST, "/slow-keep"));
+  ignore(send(tab, app, `POST, "/auth/sign-out"));
+  Lwt.wakeup_later(go_on, ());
+  let next = body(finish(tab, late));
+  Alcotest.(check(bool))("it starts another guest", true, next != id);
+  Alcotest.(check(string))("who is remembered", next, things(tab, app));
+};
+
+let guest_ids = () => {
+  let (app, _, _) = with_guests() and tab = browser();
+  let id = keep(browser(), app);
+  let digits = String.sub(id, 6, String.length(id) - 6);
+  Alcotest.(check(bool))(
+    "guest- and 128 random bits",
+    true,
+    String.starts_with(~prefix="guest-", id)
+    && String.length(digits) == 32
+    && String.for_all(
+         fun
+         | '0' .. '9'
+         | 'a' .. 'f' => true
+         | _ => false,
+         digits,
+       ),
+  );
+  switch (send(tab, app, `POST, "/as/" ++ id)) {
+  | exception (Failure(_)) => ()
+  | _ => Alcotest.fail("a user with the id of a guest")
+  };
+  Alcotest.(check(int))("no user can have one", 0, List.length(tab.cookies));
+  ignore(send(tab, app, `POST, "/as/guest-house"));
+  Alcotest.(check(string))("a name that only begins like it is fine", "guest-house", whoami(tab, app));
+  /* Where nobody is a guest there is nothing to mix up. */
+  let plain = AuthSession.middleware((), request =>
+    Lwt.bind(AuthSession.sign_in(request, _ => Lwt.return_ok({Auth.id: id, role: "member"})), _ =>
+      Dream.respond(Option.fold(~none="nobody", ~some=user => user.Auth.id, AuthSession.user(request)))
+    )
+  );
+  Alcotest.(check(string))("without guests any id will do", id, body(send(browser(), plain, `GET, "/")));
+};
+
+/* Continuing makes the session last longer, and the sockets that are open. */
+let socket_of_a_guest_who_continues = () => {
+  let {app, _} = realtime(~guests=(_, _, _) => Lwt.return_unit, ~guest_lifetime=1.2, ());
+  let tab = browser() and run = Lwt_main.run;
+  let id = guest_id(send(tab, app, `POST, "/auth/guest"));
+  let ws = socket(tab, app);
+  Alcotest.check(frame, "open", snapshot("inbox:" ++ id), run(subscribe(ws, "inbox:" ++ id)));
+  let closed = closing(ws);
+  run(Lwt_unix.sleep(0.8));
+  ignore(send(tab, app, `POST, "/auth/guest"));
+  run(Lwt_unix.sleep(0.7));
+  Alcotest.(check(bool))("still open after the first end", true, Lwt.is_sleeping(closed));
+  Alcotest.(check(int))("closed at the second", 4401, run(closed));
+};
+
+let sockets_of_guests = () => {
+  let {app, broadcast, _} = realtime(~guests=(_, _, _) => Lwt.return_unit, ());
+  let tab = browser() and run = Lwt_main.run;
+  let id = guest_id(send(tab, app, `POST, "/auth/guest"));
+  let ws = socket(tab, app);
+  Alcotest.check(frame, "a guest has an inbox", snapshot("inbox:" ++ id), run(subscribe(ws, "inbox:" ++ id)));
+  check_status("no other site can open it", 403, connect(~origin="http://evil.app.test", tab, app));
+  ignore(send(~body="ada", tab, app, `POST, "/auth/sign-in"));
+  run(broadcast("inbox:" ++ id, {|"private"|}));
+  Alcotest.(check(int))("signing in closes the socket", 4401, run(closing(ws)));
+  let ws = socket(tab, app);
+  Alcotest.check(frame, "the next one is the user's", snapshot("inbox:ada"), run(subscribe(ws, "inbox:ada")));
+  ignore(send(tab, app, `POST, "/auth/sign-out"));
+  Alcotest.(check(int))("and ends with her session", 4401, run(closing(ws)));
+};
+
 /* A state record of an application, deriving its codec from Auth's. */
 [@deriving json]
 type page = {
@@ -979,6 +1231,7 @@ let json_codec = () => {
     Alcotest.check(auth_state, label, state, read(Melange_json.to_string(wire(state))));
   same("anonymous", Auth.Anonymous);
   same("a user", Auth.Authenticated(ada));
+  same("a guest", Auth.Guest({id: "guest-1"}));
   same("awkward text", Auth.Authenticated({id: "a\"b\\c\n\t</script>", role: "r\195\169le \240\159\153\130"}));
   Alcotest.check(
     auth_state,
@@ -1003,6 +1256,8 @@ let json_codec = () => {
       "null",
       {|["Other"]|},
       {|["Authenticated"]|},
+      {|["Guest"]|},
+      {|["Guest",{}]|},
       {|["Authenticated",{"id":"u"}]|},
       {|["Authenticated",{"id":1,"role":"r"}]|},
       {|{"state":"anonymous"}|},
@@ -1071,6 +1326,21 @@ let () =
           Alcotest.test_case("sockets end with the lifetime", `Quick, sockets_end_with_the_lifetime),
           Alcotest.test_case("sockets that open late", `Quick, sockets_that_open_late),
           Alcotest.test_case("sockets of other sites", `Quick, sockets_of_other_sites),
+        ],
+      ),
+      (
+        "guests",
+        [
+          Alcotest.test_case("optional", `Quick, guests_are_optional),
+          Alcotest.test_case("becoming a guest", `Quick, becoming_a_guest),
+          Alcotest.test_case("a guest signs in", `Quick, guest_signs_in),
+          Alcotest.test_case("a guest and a user", `Quick, guest_and_user),
+          Alcotest.test_case("guests end", `Quick, guests_end),
+          Alcotest.test_case("ids", `Quick, guest_ids),
+          Alcotest.test_case("requests are forgotten", `Quick, guest_requests_are_forgotten),
+          Alcotest.test_case("a guest who left meanwhile", `Quick, guest_left_meanwhile),
+          Alcotest.test_case("sockets", `Quick, sockets_of_guests),
+          Alcotest.test_case("the socket of a guest who continues", `Quick, socket_of_a_guest_who_continues),
         ],
       ),
       (

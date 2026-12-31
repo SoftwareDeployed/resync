@@ -159,6 +159,102 @@ let same_user_again = browser => {
   Playwright.closeContext(context);
 };
 
+type response;
+[@mel.send] external body: response => P.t(string) = "text";
+/* What the server sent for a page, before any script ran. */
+let load = (page, url) => {
+  let* response = Playwright.goto(page, url);
+  switch (Js.Nullable.toOption(response)) {
+  | Some(response) => body(response)
+  | None => P.reject(Failure("no answer from " ++ url))
+  };
+};
+let shows = (page, id, words, ~label) => {
+  let* _ =
+    Playwright.waitForSelector(page, "#" ++ id ++ ":text(\"" ++ words ++ "\")")
+    |> P.catch(_ => {
+         let* shown = read(page, id);
+         P.reject(Failure(label ++ ": #" ++ id ++ " shows " ++ shown));
+       });
+  check(label, true);
+};
+
+/* The server renders AuthPage and the browser takes it over. Nothing here
+   loads the page again but [load]. */
+let one_page_on_both_sides = browser => {
+  let* context = Playwright.newContext(browser);
+  let* page = Playwright.newPageInContext(context);
+  /* React reports it here when its first render differs from the server's. */
+  let complaints = ref([||]);
+  let complain = text => complaints := (complaints^)->Js.Array.concat(~other=[|text|]);
+  Playwright.onPageError(page, "pageerror", complain);
+  Playwright.onConsole(page, "console", message =>
+    switch (Playwright.type_(message)) {
+    | "error"
+    | "warning" => complain(Playwright.text(message))
+    | _ => ()
+    }
+  );
+  let url = site ++ "/page";
+
+  let* html = load(page, url);
+  let* () = check("the server renders the page for a stranger", has(html, ">nobody<"), ~details=html);
+  let* () = Playwright.click(page, "#guest");
+  let* () = shows(page, "name", "guest-", ~label="who continues as a guest, without a new page");
+  let* guest = read(page, "name");
+  let* () = shows(page, "notes", "notes of " ++ guest, ~label="the store connects again as the guest");
+  let* () = push("notes", "something new");
+  let* () = shows(page, "notes", "something new", ~label="and goes on receiving");
+
+  let* html = load(page, url);
+  let* () = check("the server renders the next page for the guest", has(html, ">" ++ guest ++ "<"), ~details=html);
+  let* () = Playwright.click(page, "#ada");
+  let* () = shows(page, "name", "ada the member", ~label="the guest signs in, without a new page");
+  let* () = shows(page, "notes", "notes of ada", ~label="the store connects again as the user");
+
+  let* html = load(page, url);
+  let* () = check("the server renders the next page for the user", has(html, ">ada the member<"), ~details=html);
+  let* () = Playwright.click(page, "#out");
+  let* () = shows(page, "name", "nobody", ~label="the user signs out");
+  let* () = BrowserTestUtils.sleep(1500);
+  let* () = push("notes", "not for strangers");
+  let* () = BrowserTestUtils.sleep(500);
+  let* notes = read(page, "notes");
+  let* () = check("the store receives nothing more", notes == "notes of ada", ~details=notes);
+
+  /* The store keeps its last state in the browser, with the user in it. */
+  let* html = load(page, url);
+  let* () = check("the server renders for a stranger again", has(html, ">nobody<"), ~details=html);
+  let* () = shows(page, "notes", "notes of ada", ~label="the store brings back what the browser kept");
+  let* name = read(page, "name");
+  let* () = check("which does not sign anybody in", name == "nobody", ~details=name);
+  let* () = check("React took over every page as it was", complaints^ == [||],
+    ~details=Js.Array.join(~sep=" | ", complaints^));
+  Playwright.closeContext(context);
+};
+
+/* The store of a personal page belongs to whoever the page was loaded for.
+   After a sign-in or a sign-out a new page brings the next one. */
+let personal_page = browser => {
+  let* context = Playwright.newContext(browser);
+  let* page = Playwright.newPageInContext(context);
+  let url = site ++ "/page?personal=1";
+  let* _ = load(page, url);
+  let* () = Playwright.click(page, "#ada");
+  let* () = shows(page, "name", "ada the member", ~label="ada signs in on a personal page");
+  let* html = load(page, url);
+  let* () = check("the next page has her notes", has(html, ">notes of ada<"), ~details=html);
+  let* () = push("personal", "for ada alone");
+  let* () = shows(page, "notes", "for ada alone", ~label="which stay up to date");
+  let* () = Playwright.click(page, "#out");
+  let* () = shows(page, "name", "nobody", ~label="she signs out");
+  let* _ = load(page, url);
+  let* () = BrowserTestUtils.sleep(1000);
+  let* notes = read(page, "notes");
+  let* () = check("a stranger finds nothing of hers in the browser", notes == "none", ~details=notes);
+  Playwright.closeContext(context);
+};
+
 let start = () =>
   TestServer.buildAndStart(
     ~buildArgs=[|
@@ -188,6 +284,8 @@ let () = {
     let* code =
       run(browser)
       |> P.then_(() => same_user_again(browser))
+      |> P.then_(() => one_page_on_both_sides(browser))
+      |> P.then_(() => personal_page(browser))
       |> P.then_(() => P.resolve(0))
       |> P.catch(error => {
            Js.log2("[FAIL]", error);

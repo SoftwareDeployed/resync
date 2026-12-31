@@ -7,12 +7,13 @@
     not answered within [timeout] milliseconds, 30,000 by default, ends with an
     error and lets the next one go.
 
-    A realtime socket keeps the user it was opened with. After a sign-in or a
-    sign-out, and when [refresh] finds somebody else, the shared sockets of
-    this page connect again and their subscriptions start over. So do those
-    that lost their connection since the last call, since they may have opened
-    as somebody else. A store with a connection of its own is left to the
-    application.
+    A realtime socket keeps whoever it was opened for. After a sign-in or a
+    sign-out, and when another call finds somebody else, the sockets of this
+    page connect again and their subscriptions start over, those of synced
+    stores included. So do those that lost their connection since the last
+    call, since they may have opened as somebody else. A store with the
+    [PrivateOnline] policy does not come back by itself, so its connection is
+    left to the application, with everything that shares it.
 
     The browser sends the session cookie and the headers that show the request
     comes from this site. On the server these functions exist so shared code
@@ -45,4 +46,10 @@ let sign_in:
 
 /** Sign out: POST to [path/sign-out]. */
 let sign_out:
+  (~path: string=?, ~headers: list((string, string))=?, ~timeout: int=?, Auth.t) => answer;
+
+/** Be remembered without signing in: POST to [path/guest]. An unknown visitor
+    becomes a guest. A guest or a signed-in user stays who they are. An
+    application without guests answers ["HTTP 404"]. */
+let continue_as_guest:
   (~path: string=?, ~headers: list((string, string))=?, ~timeout: int=?, Auth.t) => answer;

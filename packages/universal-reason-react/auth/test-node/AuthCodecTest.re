@@ -34,10 +34,12 @@ let () = {
       json({|["Authenticated",{"id":"ada","role":"admin"}]|}),
     );
     equal(Auth.user_to_json(bob), json({|{"id":"bob","role":"member"}|}));
+    equal(Auth.auth_state_to_json(Auth.Guest({id: "guest-1"})), json({|["Guest",{"id":"guest-1"}]|}));
   });
 
   test("states read back", () => {
     equal(read({|["Anonymous"]|}), Auth.Anonymous);
+    equal(read({|["Guest",{"id":"guest-1"}]|}), Auth.Guest({id: "guest-1"}));
     equal(read({|["Authenticated",{"id":"ada","role":"admin"}]|}), Auth.Authenticated(ada));
     equal(
       read({|["Authenticated",{"role":"admin","id":"ada","email":"ada@example.test"}]|}),
@@ -55,6 +57,8 @@ let () = {
       "null",
       {|["Other"]|},
       {|["Authenticated"]|},
+      {|["Guest"]|},
+      {|["Guest",{}]|},
       {|["Authenticated",{"id":"u"}]|},
       {|["Authenticated",{"id":1,"role":"r"}]|},
       {|{"state":"anonymous"}|},

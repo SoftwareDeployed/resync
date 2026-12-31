@@ -70,7 +70,8 @@ let in_turn = (auth, send: unit => answer): answer => {
 };
 
 [@melange_only]
-let call = (~verb, ~url, ~headers, ~timeout, ~body, auth): answer => {
+/* [new_session]: the browser has another session now, even for the same user. */
+let call = (~verb, ~url, ~headers, ~timeout, ~body, ~new_session, auth): answer => {
   module P = Js.Promise;
   in_turn(auth, () =>
     Browser.fetch(
@@ -92,7 +93,7 @@ let call = (~verb, ~url, ~headers, ~timeout, ~body, auth): answer => {
            | (200, Some(state)) =>
              /* The realtime sockets of this page are still whoever it was
                 when they opened. */
-             RealtimeClient.Socket.reconnect(~all=verb == "POST" || state != Auth.state(auth));
+             RealtimeClient.Socket.reconnect(~all=new_session || state != Auth.state(auth));
              Auth.set_state(auth, state);
              Ok(state);
            | (200, None) => Error("The server did not answer with a sign-in state")
@@ -111,15 +112,19 @@ let call = (~verb, ~url, ~headers, ~timeout, ~body, auth): answer => {
 
 [@melange_only]
 let refresh = (~path="/auth", ~headers=[], ~timeout=30000, auth) =>
-  call(~verb="GET", ~url=path ++ "/session", ~headers, ~timeout, ~body=None, auth);
+  call(~verb="GET", ~url=path ++ "/session", ~headers, ~timeout, ~body=None, ~new_session=false, auth);
 
 [@melange_only]
 let sign_in = (~path="/auth", ~headers=[], ~timeout=30000, ~body, auth) =>
-  call(~verb="POST", ~url=path ++ "/sign-in", ~headers, ~timeout, ~body=Some(body), auth);
+  call(~verb="POST", ~url=path ++ "/sign-in", ~headers, ~timeout, ~body=Some(body), ~new_session=true, auth);
 
 [@melange_only]
 let sign_out = (~path="/auth", ~headers=[], ~timeout=30000, auth) =>
-  call(~verb="POST", ~url=path ++ "/sign-out", ~headers, ~timeout, ~body=None, auth);
+  call(~verb="POST", ~url=path ++ "/sign-out", ~headers, ~timeout, ~body=None, ~new_session=true, auth);
+
+[@melange_only]
+let continue_as_guest = (~path="/auth", ~headers=[], ~timeout=30000, auth) =>
+  call(~verb="POST", ~url=path ++ "/guest", ~headers, ~timeout, ~body=None, ~new_session=false, auth);
 
 /* The server renders pages; it does not call its own routes. */
 [@native_only]
@@ -137,4 +142,9 @@ let sign_in =
 
 [@native_only]
 let sign_out = (~path as _="/auth", ~headers as _=[], ~timeout as _=0, _auth: Auth.t) =>
+  browser_only();
+
+[@native_only]
+let continue_as_guest =
+    (~path as _="/auth", ~headers as _=[], ~timeout as _=0, _auth: Auth.t) =>
   browser_only();
