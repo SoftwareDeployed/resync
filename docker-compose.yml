@@ -88,6 +88,8 @@ services:
       - poker-socket:/var/run/postgresql
       - ./demos/poker/server/sql/poker.sql:/docker-entrypoint-initdb.d/10-poker.sql:ro
       - ./docker/poker-init.sh:/docker-entrypoint-initdb.d/20-role.sh:ro
+      - ./docker/poker-ledger.sql:/docker-entrypoint-initdb.d/30-ledger.sql:ro
+      - ./packages/reason-realtime/dream-middleware/sql/scoped_actions.sql:/ledger/scoped_actions.sql:ro
     healthcheck:
       test: ["CMD", "psql", "-Xq", "-U", "poker_app", "-d", "poker", "-c", "SELECT river_room.load('')"]
       interval: 5s

@@ -188,6 +188,13 @@ The named `poker-data` volume survives container replacement and ordinary `docke
 docker compose exec -T -u postgres poker-db psql -X -v ON_ERROR_STOP=1 -d poker < demos/poker/server/sql/poker.sql
 ```
 
+A volume that Compose created before it installed the command ledger lacks that too, and the server stops with `Poker database request failed`. Add the ledger once. Saved games stay:
+
+```bash
+docker compose up -d --wait poker-db
+docker compose exec -T -u postgres poker-db psql -X -v ON_ERROR_STOP=1 -d poker -f /docker-entrypoint-initdb.d/30-ledger.sql
+```
+
 ## Test and build targets
 
 ```bash
