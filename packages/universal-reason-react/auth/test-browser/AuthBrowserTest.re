@@ -179,6 +179,21 @@ let shows = (page, id, words, ~label) => {
   check(label, true);
 };
 
+/* Sends a message until the page shows it. The server hands it only to those
+   who are subscribed, and a page that has just loaded may not be yet. */
+let rec push_until_shown = (~attempts=100, page, channel, words, ~label) => {
+  let* () = push(channel, words);
+  let* () = BrowserTestUtils.sleep(50);
+  let* notes = read(page, "notes");
+  if (notes == words) {
+    check(label, true);
+  } else if (attempts == 0) {
+    P.reject(Failure(label ++ ": #notes shows " ++ notes));
+  } else {
+    push_until_shown(~attempts=attempts - 1, page, channel, words, ~label);
+  };
+};
+
 /* The server renders AuthPage and the browser takes it over. Nothing here
    loads the page again but [load]. */
 let one_page_on_both_sides = browser => {
@@ -244,8 +259,7 @@ let personal_page = browser => {
   let* () = shows(page, "name", "ada the member", ~label="ada signs in on a personal page");
   let* html = load(page, url);
   let* () = check("the next page has her notes", has(html, ">notes of ada<"), ~details=html);
-  let* () = push("personal", "for ada alone");
-  let* () = shows(page, "notes", "for ada alone", ~label="which stay up to date");
+  let* () = push_until_shown(page, "personal", "for ada alone", ~label="which stay up to date");
   let* () = Playwright.click(page, "#out");
   let* () = shows(page, "name", "nobody", ~label="she signs out");
   let* _ = load(page, url);
