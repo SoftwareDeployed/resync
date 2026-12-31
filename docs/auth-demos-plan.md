@@ -40,12 +40,13 @@ demo's own SQL. The rest was read in the code.
 The generated edge matcher answers 404 for a path that is not in `routes.json`,
 and `AuthSession.routes` is not in it.
 
-- [ ] Add `UniversalRouter.Auth.routes()` with the four endpoints, and
-      `provider(Auth)` to `RouteManifestGen`. The POST routes need `sameOrigin`.
-- [ ] Add `AuthSession.bindings` for `Server_builder.with_providers`. Keep
+- [x] Add `UniversalRouter.Session.routes()` with the four endpoints, and
+      `provider(Session)` to `RouteManifestGen`. The POST routes need
+      `sameOrigin`.
+- [x] Add `AuthSession.bindings` for `Server_builder.with_providers`. Keep
       `AuthSession.routes` for servers without a tree.
-- [ ] Make `~sign_in` optional, for an application that only has guests.
-- [ ] Test the manifest, and signing in through a bound tree under a mount path.
+- [x] Make `~sign_in` optional, for an application that only has guests.
+- [x] Test the manifest, and signing in through a bound tree under a mount path.
       A mounted page calls `AuthClient` with
       `~path=UniversalRouter.publicPath("/auth")`.
 

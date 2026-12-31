@@ -37,3 +37,35 @@ let () = {
   rejects([http("Bad", Post, "/", ~handler="not a handler", ())]);
   rejects([provider(Health), page("Probe", "/readyz", ~component="Page", ())]);
 };
+
+/* The session's routes, also under a path. The edge has to see where a POST
+   comes from. */
+let () = {
+  open Yojson.Safe.Util;
+  let text = (name, route) => route |> member(name) |> to_string;
+  let check = prefix => {
+    let out =
+      compile(~app="test", [
+        group(~path=prefix, ~middleware=["session"], [provider(Session)]),
+      ]);
+    let routes = Yojson.Safe.from_string(out.json) |> member("routes") |> to_list;
+    assert(
+      List.map(route => (text("method", route), text("path", route), text("origin", route)), routes)
+      == [
+           ("GET", prefix ++ "/auth/session", "if-present"),
+           ("POST", prefix ++ "/auth/sign-in", "required"),
+           ("POST", prefix ++ "/auth/sign-out", "required"),
+           ("POST", prefix ++ "/auth/guest", "required"),
+         ]
+    );
+    let mounted =
+      Printf.sprintf(
+        "  UniversalRouter.mount(~path=%S, ~middleware=[\"session\"], UniversalRouter.Session.routes()),",
+        prefix,
+      );
+    assert(List.mem(mounted, String.split_on_char('\n', out.tree)));
+  };
+  check("");
+  check("/shop");
+  rejects([group(~path="/:tenant", ~middleware=["session"], [provider(Session)])]);
+};

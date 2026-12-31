@@ -10,6 +10,10 @@ let sibling = "http://evil.app.localhost:" ++ port;
 let events = "ws://app.localhost:" ++ port ++ "/_events";
 /* The server takes 0.6 s to open this one. */
 let late_events = "ws://app.localhost:" ++ port ++ "/late/_events";
+/* Another server, with everything under a mount path. */
+let mount = "/demos/app";
+let mounted_port = "8096";
+let mounted_site = "http://app.localhost:" ++ mounted_port ++ mount;
 
 type cookie = {
   name: string,
@@ -37,9 +41,13 @@ let expect = (page, id, words, ~label) => {
        });
   check(label, true);
 };
-let push = (channel, body) => {
-  let* _ = post(site ++ "/push/" ++ channel, {"method": "POST", "body": body});
-  P.resolve();
+let push = (~site=site, channel, body) => {
+  let* response = post(site ++ "/push/" ++ channel, {"method": "POST", "body": body});
+  if (TestServer.responseOk(response)) {
+    P.resolve();
+  } else {
+    P.reject(Failure("the server did not take a message for " ++ channel));
+  };
 };
 let visit = (context, url) => {
   let* page = Playwright.newPageInContext(context);
@@ -196,7 +204,7 @@ let rec push_until_shown = (~attempts=100, page, channel, words, ~label) => {
 
 /* The server renders AuthPage and the browser takes it over. Nothing here
    loads the page again but [load]. */
-let one_page_on_both_sides = browser => {
+let one_page_on_both_sides = (~site, browser) => {
   let* context = Playwright.newContext(browser);
   let* page = Playwright.newPageInContext(context);
   /* React reports it here when its first render differs from the server's. */
@@ -218,7 +226,7 @@ let one_page_on_both_sides = browser => {
   let* () = shows(page, "name", "guest-", ~label="who continues as a guest, without a new page");
   let* guest = read(page, "name");
   let* () = shows(page, "notes", "notes of " ++ guest, ~label="the store connects again as the guest");
-  let* () = push("notes", "something new");
+  let* () = push(~site, "notes", "something new");
   let* () = shows(page, "notes", "something new", ~label="and goes on receiving");
 
   let* html = load(page, url);
@@ -232,7 +240,7 @@ let one_page_on_both_sides = browser => {
   let* () = Playwright.click(page, "#out");
   let* () = shows(page, "name", "nobody", ~label="the user signs out");
   let* () = BrowserTestUtils.sleep(1500);
-  let* () = push("notes", "not for strangers");
+  let* () = push(~site, "notes", "not for strangers");
   let* () = BrowserTestUtils.sleep(500);
   let* notes = read(page, "notes");
   let* () = check("the store receives nothing more", notes == "notes of ada", ~details=notes);
@@ -269,44 +277,64 @@ let personal_page = browser => {
   Playwright.closeContext(context);
 };
 
-let start = () =>
+/* Ready once its own routes answer, which may be under a mount path. */
+let start = (~mount="", port) =>
   TestServer.buildAndStart(
     ~buildArgs=[|
       "build", "--build-dir", "_build_browser_tests",
       "packages/universal-reason-react/auth/test-browser/auth_browser_server.exe",
     |],
-    ~spawnArgs=[|
-      "AUTH_TEST_ASSETS=./packages/universal-reason-react/auth/test-browser/generated",
-      "SERVER_INTERFACE=127.0.0.1",
-      "SERVER_PORT=" ++ port,
-      "./_build_browser_tests/default/packages/universal-reason-react/auth/test-browser/auth_browser_server.exe",
-    |],
-    ~baseUrl="http://127.0.0.1:" ++ port,
+    ~spawnArgs=
+      (mount == "" ? [||] : [|"RESYNC_BASE_PATH=" ++ mount|])
+      ->Js.Array.concat(
+        ~other=[|
+          "AUTH_TEST_ASSETS=./packages/universal-reason-react/auth/test-browser/generated",
+          "SERVER_INTERFACE=127.0.0.1",
+          "SERVER_PORT=" ++ port,
+          "./_build_browser_tests/default/packages/universal-reason-react/auth/test-browser/auth_browser_server.exe",
+        |],
+      ),
+    ~baseUrl="http://127.0.0.1:" ++ port ++ mount ++ "/readyz",
     ~timeoutLabel="auth browser test server",
     (),
   );
 
+let scenarios = browser => {
+  let* () = run(browser);
+  let* () = same_user_again(browser);
+  let* () = one_page_on_both_sides(~site, browser);
+  Js.log("The same page under a mount path:");
+  let* () = one_page_on_both_sides(~site=mounted_site, browser);
+  personal_page(browser);
+};
+
 let () = {
-  let finish = (server, code) => {
-    let* () = TestServer.stop(server);
-    BrowserTestUtils.exitProcess(code);
+  let servers = ref([||]);
+  let start = (~mount=?, port) => {
+    let* server = start(~mount?, port);
+    servers := (servers^)->Js.Array.concat(~other=[|server|]);
     P.resolve();
   };
-  ignore({
-    let* server = start();
+  let test = () => {
+    let* () = start(port);
+    let* () = start(~mount, mounted_port);
     let* browser = Playwright.launch(Playwright.chromium, Playwright.makeLaunchOptions(~headless=true, ()));
+    let* () = scenarios(browser);
+    Playwright.close(browser);
+  };
+  ignore({
     let* code =
-      run(browser)
-      |> P.then_(() => same_user_again(browser))
-      |> P.then_(() => one_page_on_both_sides(browser))
-      |> P.then_(() => personal_page(browser))
-      |> P.then_(() => P.resolve(0))
+      test()
+      |> P.then_(() => {
+           Js.log("Auth browser tests passed!");
+           P.resolve(0);
+         })
       |> P.catch(error => {
            Js.log2("[FAIL]", error);
            P.resolve(1);
          });
-    let* () = Playwright.close(browser);
-    if (code == 0) {Js.log("Auth browser tests passed!")};
-    finish(server, code);
+    let* _ = P.all(Js.Array.map(~f=TestServer.stop, servers^));
+    BrowserTestUtils.exitProcess(code);
+    P.resolve();
   });
 };

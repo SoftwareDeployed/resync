@@ -667,6 +667,18 @@ module Realtime = {
   );
 };
 
+/* Who is asking, and signing in and out. Mount these in a group with the
+   middleware of AuthSession, whose bindings serve them. */
+module Session = {
+  let state = get("/auth/session");
+  let signIn = post("/auth/sign-in");
+  let signOut = post("/auth/sign-out");
+  let guest = post("/auth/guest");
+  let routes = () => fragment(() =>
+    [resource(state), resource(signIn), resource(signOut), resource(guest)]
+  );
+};
+
 let restrict = (parent, child) => switch (parent, child) {
 | (TestOnly, _) | (_, TestOnly) => TestOnly
 | (Internal, _) | (_, Internal) => Internal

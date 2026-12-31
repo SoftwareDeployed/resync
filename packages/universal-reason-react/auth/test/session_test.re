@@ -659,8 +659,8 @@ let middleware_alone = () => {
   };
 };
 
-/* An application as its server mounts it: the route tree names the session,
-   and the sign-in routes share the one middleware value. */
+/* An application as its server mounts it: the route tree names the session
+   and has the session's own routes. */
 module HomePage = {
   let make = (~params as _, ~searchParams as _, ()) => React.null;
 };
@@ -671,6 +671,7 @@ let in_a_route_tree = () => {
       create([
         mount(Health.routes()),
         group(~middleware=["session"], [
+          mount(Session.routes()),
           mount(fragment(() => [resource(page)])),
           index(~id="home", ~page=(module HomePage), ()),
         ], ()),
@@ -698,9 +699,9 @@ let in_a_route_tree = () => {
         [
           Server_builder.health_binding,
           (page, AuthSession.require((user, _) => Dream.respond(user.Auth.id))),
+          ...AuthSession.bindings(~sign_in=identify, ()),
         ],
-      )
-      @ [Dream.scope("/", [session], AuthSession.routes(~sign_in=identify, ()))],
+      ),
     );
   let tab = browser();
   let probe = send(tab, app, `GET, "/readyz");
@@ -711,6 +712,80 @@ let in_a_route_tree = () => {
   Alcotest.(check(string))("and sees the one who signed in", "ada", body(send(tab, app, `GET, "/account")));
   Alcotest.(check(option(string)))("so does a rendered page", Some("/as/ada"),
     Dream.header(send(tab, app, `GET, "/"), "Location"));
+};
+
+/* The session's routes answer the same in a route tree and as a list. */
+let in_a_tree_or_a_list = () => {
+  let answers = (~sign_in=?, ~in_a_tree, ()) => {
+    let session = AuthSession.middleware(~guests=(_, _, _) => Lwt.return_unit, ());
+    let router: UniversalRouter.t(unit) =
+      UniversalRouter.(create([group(~middleware=["session"], [mount(Session.routes())], ())]));
+    let app =
+      Dream.router(
+        in_a_tree
+          ? UniversalRouterDream.endpointRoutes(
+              ~router,
+              ~middleware=[("session", session)],
+              AuthSession.bindings(~sign_in?, ()),
+            )
+          : [Dream.scope("/", [session], AuthSession.routes(~sign_in?, ()))],
+      );
+    let tab = browser();
+    let here = "http://" ++ host and evil = "http://evil.test";
+    [
+      (here, "", `GET, "/auth/session"),
+      (here, "", `POST, "/auth/guest"),
+      (evil, "", `POST, "/auth/guest"),
+      (here, "mallory", `POST, "/auth/sign-in"),
+      (here, "ada", `POST, "/auth/sign-in"),
+      (evil, "ada", `POST, "/auth/sign-in"),
+      (evil, "", `POST, "/auth/sign-out"),
+      (here, "", `POST, "/auth/sign-out"),
+      (here, "", `GET, "/auth/sign-in"),
+    ]
+    |> List.map(((origin, sent, method_, target)) => {
+         let response = send(~origin=Some(origin), ~body=sent, tab, app, method_, target);
+         let said = body(response);
+         String.concat(" ", [
+           string_of_int(status(response)),
+           Option.value(Dream.header(response, "Cache-Control"), ~default="-"),
+           String.starts_with(~prefix={|["Guest"|}, said) ? "a guest" : said,
+         ]);
+       });
+  };
+  let anonymous = {|200 no-store ["Anonymous"]|};
+  let compare = (label, ~sign_in=?, expected) =>
+    List.iter(
+      in_a_tree =>
+        Alcotest.(check(list(string)))(
+          label ++ (in_a_tree ? ", in a tree" : ", as a list"),
+          expected,
+          answers(~sign_in?, ~in_a_tree, ()),
+        ),
+      [true, false],
+    );
+  compare("with accounts", ~sign_in=identify, [
+    anonymous,
+    "200 no-store a guest",
+    "400 no-store ",
+    {|401 no-store {"error":"unknown user"}|},
+    {|200 no-store ["Authenticated",{"id":"ada","role":"admin"}]|},
+    "400 no-store ",
+    "400 no-store ",
+    anonymous,
+    "404 - ",
+  ]);
+  compare("with guests only", [
+    anonymous,
+    "200 no-store a guest",
+    "400 no-store ",
+    "404 no-store ",
+    "404 no-store ",
+    "400 no-store ",
+    "400 no-store ",
+    anonymous,
+    "404 - ",
+  ]);
 };
 
 /* A page over TLS, on a wildcard route. */
@@ -1312,6 +1387,7 @@ let () =
           Alcotest.test_case("paths and names", `Quick, paths_and_names),
           Alcotest.test_case("middleware alone", `Quick, middleware_alone),
           Alcotest.test_case("in a route tree", `Quick, in_a_route_tree),
+          Alcotest.test_case("in a tree or a list", `Quick, in_a_tree_or_a_list),
           Alcotest.test_case("wildcard route over TLS", `Quick, wildcard_over_tls),
         ],
       ),

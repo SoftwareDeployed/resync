@@ -1,4 +1,4 @@
-/** Calls from the browser to the routes that [AuthSession.routes] serves.
+/** Calls from the browser to the session's routes, which [AuthSession] serves.
     Each one puts the state the server answers with into the given [Auth.t],
     so whatever reads it sees the change.
 
@@ -26,7 +26,9 @@
 type answer = Js.Promise.t(result(Auth.auth_state, string));
 
 /** Ask the server who is signed in: GET [path/session]. [path] defaults to
-    ["/auth"]. [headers] are added to the request. */
+    ["/auth"]. An application under a mount path passes
+    [UniversalRouter.publicPath("/auth")]. [headers] are added to the
+    request. */
 let refresh:
   (~path: string=?, ~headers: list((string, string))=?, ~timeout: int=?, Auth.t) => answer;
 

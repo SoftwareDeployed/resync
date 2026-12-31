@@ -491,45 +491,67 @@ let same_origin = (inner, request) =>
   };
 
 /* Who is signed in is between this server and one browser. No cache on the
-   way may keep the answer and hand it to somebody else, or to the same
+   way may keep an answer and hand it to somebody else, or to the same
    browser after it has signed out. */
-let not_stored = response => {
-  Dream.set_header(response, "Cache-Control", "no-store");
-  response;
-};
+let not_stored = (inner, request) =>
+  Lwt.map(
+    response => {
+      Dream.set_header(response, "Cache-Control", "no-store");
+      response;
+    },
+    inner(request),
+  );
 
-let respond = state => Lwt.map(not_stored, Dream.json(encode(state)));
+let respond = state => Dream.json(encode(state));
 
-let routes = (~path="/auth", ~sign_in as check, ()) => [
-  Dream.get(path ++ "/session", request => respond(state(request))),
+let answer_state = request => respond(state(request));
+
+/* An application without accounts has nobody to sign in, and one without
+   guests has none to start. */
+let answer_sign_in = (check, request) =>
+  switch (check) {
+  | None => Dream.respond(~status=`Not_Found, "")
+  | Some(check) =>
+    Lwt.bind(sign_in(request, check), result =>
+      switch (result) {
+      | Ok(user) => respond(Auth.Authenticated(user))
+      | Error(message) =>
+        Dream.json(
+          ~status=`Unauthorized,
+          Melange_json.to_string(`Assoc([("error", `String(message))])),
+        )
+      }
+    )
+  };
+
+let answer_sign_out = request => Lwt.bind(sign_out(request), () => respond(Auth.Anonymous));
+
+let answer_guest = request =>
+  switch (session(request).guest) {
+  | None => Dream.respond(~status=`Not_Found, "")
+  | Some(_) => Lwt.bind(continue_as_guest(request), _ => respond(state(request)))
+  };
+
+let routes = (~path="/auth", ~sign_in=?, ()) => [
   Dream.scope(
     path,
-    [same_origin],
+    [not_stored, same_origin],
     [
-      Dream.post("/sign-in", request =>
-        Lwt.bind(sign_in(request, check), result =>
-          switch (result) {
-          | Ok(user) => respond(Auth.Authenticated(user))
-          | Error(message) =>
-            Lwt.map(
-              not_stored,
-              Dream.json(
-                ~status=`Unauthorized,
-                Melange_json.to_string(`Assoc([("error", `String(message))])),
-              ),
-            )
-          }
-        )
-      ),
-      Dream.post("/sign-out", request =>
-        Lwt.bind(sign_out(request), () => respond(Auth.Anonymous))
-      ),
-      Dream.post("/guest", request =>
-        switch (session(request).guest) {
-        | None => Lwt.map(not_stored, Dream.respond(~status=`Not_Found, ""))
-        | Some(_) => Lwt.bind(continue_as_guest(request), _ => respond(state(request)))
-        }
-      ),
+      Dream.get("/session", answer_state),
+      Dream.post("/sign-in", answer_sign_in(sign_in)),
+      Dream.post("/sign-out", answer_sign_out),
+      Dream.post("/guest", answer_guest),
     ],
   ),
 ];
+
+let bindings = (~sign_in=?, ()) => {
+  module Endpoints = UniversalRouter.Session;
+  [
+    (Endpoints.state, answer_state),
+    (Endpoints.signIn, answer_sign_in(sign_in)),
+    (Endpoints.signOut, answer_sign_out),
+    (Endpoints.guest, answer_guest),
+  ]
+  |> List.map(((endpoint, answer)) => (endpoint, not_stored(same_origin(answer))));
+};
