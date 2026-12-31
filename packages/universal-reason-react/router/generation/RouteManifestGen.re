@@ -2,7 +2,7 @@
    and implementations are module references, never linked into the tool. */
 module R = UniversalRouter;
 type method_ = Get | Post | Put | Patch | Delete | Head | WebSocket | Static;
-type provider = Health | Assets | Realtime;
+type provider = Health | Assets | Realtime | Session;
 type target = Page(string) | Handler(method_, string) | Bound(method_, bool, bool);
 type node =
   | Provider(provider)
@@ -116,16 +116,23 @@ let compile = (~app, nodes) => {
       if (path == "/") {invalid_arg("Use an empty path for a root group");};
       List.iter(visit(path == "" ? prefix : absolute(path), List.append(guards, local)), children)
     | Provider(p) =>
+      /* The edge refuses a parameter without a codec, and a provider has no
+         way to name one. */
+      if (List.exists(R.parameter, R.routeSegments(prefix))) {
+        invalid_arg("A provider needs a path without parameters: " ++ prefix);
+      };
       let (providerName, fragment) = switch (p) {
       | Health => ("Health", R.Health.routes())
       | Assets => ("Assets", R.Assets.routes())
       | Realtime => ("Realtime", R.Realtime.routes())
+      | Session => ("Session", R.Session.routes())
       };
       let router: R.t(unit) = R.create([R.mount(~path=prefix, fragment)]);
       List.iter((r: R.registration) => {
         if (r.exposure == Public) {
           let e = Option.get(r.target);
-          addEndpoint(providerName ++ ":" ++ r.pattern, r.pattern, e, [], false);
+          let sameOrigin = p == Session && e.verb != Get;
+          addEndpoint(providerName ++ ":" ++ r.pattern, r.pattern, e, [], sameOrigin);
         };
       }, router.registrations);
       Printf.bprintf(tree, "  UniversalRouter.mount(~path=%S, %s, UniversalRouter.%s.routes()),\n", prefix, middleware, providerName);

@@ -18,8 +18,8 @@ OAuth callback is [yours](#what-it-leaves-to-you).
 
 ## Add sign-in to a server
 
-Make the session middleware once, name it in the route tree, and give the
-sign-in routes the same value:
+Make the session middleware once, name it in the route tree, and mount the
+session's own routes inside it:
 
 ```reason
 /* Routes.re */
@@ -29,6 +29,7 @@ let router =
       mount(Health.routes()),
       mount(Assets.routes()),
       group(~middleware=["session"], [
+        mount(Session.routes()),
         mount(Realtime.routes()),
         index(~id="home", ~page=(module HomePage), ()),
         route(~id="account", ~path="account", ~page=(module AccountPage), [], ()),
@@ -57,9 +58,8 @@ let () =
        ~middleware:[ "session", session ]
        (Server_builder.health_binding
         :: Server_builder.realtime_binding realtime
-        :: Server_builder.asset_bindings ~doc_root)
-  |> Server_builder.with_routes
-       [ Dream.scope "/" [ session ] (AuthSession.routes ~sign_in ()) ]
+        :: Server_builder.asset_bindings ~doc_root
+        @ AuthSession.bindings ~sign_in ())
   |> Server_builder.run
 ```
 
@@ -73,15 +73,25 @@ bind it in the route tree as above: the endpoint that
 raises `Failure`, and the subscription or the write is refused. Health and
 assets do not need the session and stay out.
 
+An application that generates its tree writes `provider(Session)` in its
+`RouteManifest.re`, inside the same group. `routes.json` then lists the routes,
+and a proxy that goes by that file lets them through.
+
 ## The routes
 
-`AuthSession.routes ~sign_in ()` answers JSON under `/auth`. Pass `~path` to move
-them.
+`AuthSession.bindings ~sign_in ()` answers the endpoints of
+`UniversalRouter.Session` in JSON. A server without a route tree has the same
+answers as a list of Dream routes, which `~path` moves away from `/auth`:
+
+```ocaml
+let session_routes session =
+  Dream.scope "/" [ session ] (AuthSession.routes ~path:"/api/auth" ~sign_in ())
+```
 
 | Request | Answer |
 | --- | --- |
 | `GET /auth/session` | 200 and the current state |
-| `POST /auth/sign-in` | 200 and the new state, or 401 and `{"error": "..."}` when `sign_in` returns `Error` |
+| `POST /auth/sign-in` | 200 and the new state, or 401 and `{"error": "..."}` when `sign_in` returns `Error`. 404 without `~sign_in`, for an app that only has guests |
 | `POST /auth/sign-out` | 200 and the anonymous state |
 | `POST /auth/guest` | 200 and the new state, or 404 in an app without [guests](#guests) |
 
@@ -321,6 +331,13 @@ leaves the holder as it was. Any other failure is `Error` too: `"HTTP 400"`
 for a status, or the browser's words for a network failure.
 `AuthClient.refresh(auth)` asks the server again who is signed in.
 
+The calls go to `/auth`. Behind a proxy that serves the application under a path
+of its own (`RESYNC_BASE_PATH`), the page has to add that path:
+
+```reason
+let leave = () => AuthClient.sign_out(~path=UniversalRouter.publicPath("/auth"), auth);
+```
+
 Calls on one holder run one after another, in the order you make them. A
 refresh that is still out when the user signs out cannot put the old user back
 when its answer arrives late. A call without an answer ends with an `Error`
@@ -485,8 +502,9 @@ packages from `pnpm install`.
 
 Two more run on request. The first drives Chromium against a real server and
 looks at cookies, sockets, tabs and origins, and at `AuthPage.re`, a page that
-the server renders and the browser takes over. The second needs a PostgreSQL on
-your machine and works in a schema of its own:
+the server renders and the browser takes over, at the root and under a mount
+path. The second needs a PostgreSQL on your machine and works in a schema of
+its own:
 
 ```sh
 dune build --build-dir _build_browser_tests @auth-browser-tests

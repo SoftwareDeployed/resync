@@ -1,7 +1,8 @@
 /* A page as an application has it: one source that the server renders and the
    browser takes over. The state of a synced store says who is asking. Its
    notes are a channel that only guests and users may read. A personal page
-   keeps them in the browser for that one person. */
+   keeps them in the browser for that one person. It works under a mount path
+   as well. */
 open Melange_json.Primitives;
 
 [@deriving json]
@@ -41,7 +42,7 @@ module Store =
          ~transport={
            subscriptionOfState: (state: state) => Some(state.personal ? "personal" : "notes"),
            encodeSubscription: name => name,
-           eventUrl: "/_events",
+           eventUrl: UniversalRouter.publicPath("/_events"),
            baseUrl: "",
          },
          ~decodePatch=StoreJson.tryDecode(string_of_json),
@@ -67,6 +68,7 @@ module Home = {
       Tilia.React.useTilia();
       let auth = Holder.useStore();
       let store = Store.Context.useStore();
+      let path = UniversalRouter.publicPath("/auth");
       let call = (id, send: Auth.t => AuthClient.answer) =>
         <button id onClick={_ => ignore(send(auth))}> {React.string(id)} </button>;
       <main>
@@ -80,9 +82,9 @@ module Home = {
            )}
         </p>
         <p id="notes"> {React.string(store.state.notes)} </p>
-        {call("guest", auth => AuthClient.continue_as_guest(auth))}
-        {call("ada", auth => AuthClient.sign_in(~body="ada", auth))}
-        {call("out", auth => AuthClient.sign_out(auth))}
+        {call("guest", auth => AuthClient.continue_as_guest(~path, auth))}
+        {call("ada", auth => AuthClient.sign_in(~path, ~body="ada", auth))}
+        {call("out", auth => AuthClient.sign_out(~path, auth))}
       </main>;
     };
   };
@@ -93,7 +95,14 @@ let router: UniversalRouter.t(Store.t) =
   UniversalRouter.(
     create(
       ~document=document(~title="Page", ~stylesheets=[||], ~scripts=[|"/page.js"|], ()),
-      [route(~id="page", ~path="page", ~page=(module Home), [], ())],
+      [
+        mount(Health.routes()),
+        group(~middleware=["session"], [
+          mount(Session.routes()),
+          mount(Realtime.routes()),
+          route(~id="page", ~path="page", ~page=(module Home), [], ()),
+        ], ()),
+      ],
     )
   );
 

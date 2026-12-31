@@ -71,6 +71,7 @@
  (libraries
   auth_browser_page_native
   dream
+  dream-pure
   lwt.unix
   melange-json-native
   reason_realtime_dream_middleware

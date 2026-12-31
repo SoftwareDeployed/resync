@@ -1,6 +1,8 @@
 /* The server of AuthBrowserTest. A page, sign-in by name, a private inbox
    per user and a channel for everyone. POST /push/:name puts a message into
-   an inbox. /page is AuthPage, rendered here for whoever asks. */
+   an inbox. /page is AuthPage, rendered here for whoever asks. With a
+   RESYNC_BASE_PATH this is also the proxy in front, which takes that path
+   off. */
 open Lwt.Syntax;
 
 module Adapter_stub = {
@@ -96,23 +98,44 @@ let slowly = (inner, request) => Lwt.bind(Lwt_unix.sleep(0.6), () => inner(reque
 let () = {
   let session = AuthSession.middleware(~guests=(_, _, _) => Lwt.return_unit, ());
   let bundle = Dream.from_filesystem(Sys.getenv("AUTH_TEST_ASSETS"));
-  Server_builder.make(~doc_root=".", ())
-  |> Server_builder.with_routes([
-       Dream.get("/", _ => Dream.html(page)),
-       Dream.get("/app.js", bundle("AuthBrowserApp.bundle.js")),
-       Dream.get("/page.js", bundle("AuthPageApp.bundle.js")),
-       Dream.post("/push/:channel", push),
-       Dream.scope("/", [session], AuthSession.routes(~sign_in, ()) @ [
-         Dream.get("/page", UniversalRouterDream.handler(~app=rendered)),
-         Middleware.route("/_events", endpoint),
-         Dream.scope("/late", [slowly], [Middleware.route("/_events", endpoint)]),
-         /* Leaves before the sign-in and is answered after it. */
-         Dream.get("/slow", request => {
-           let before = AuthSession.user(request) != None;
-           let* () = Lwt_unix.sleep(0.6);
-           Dream.respond(before ? "signed in" : "anonymous");
-         }),
-       ]),
-     ])
-  |> Server_builder.run;
+  let routes =
+    UniversalRouterDream.routes(
+      ~app=rendered,
+      ~middleware=[("session", session)],
+      [
+        Server_builder.health_binding,
+        Server_builder.realtime_binding(endpoint),
+        ...AuthSession.bindings(~sign_in, ()),
+      ],
+    )
+    @ [
+      Dream.get("/", _ => Dream.html(page)),
+      Dream.get("/app.js", bundle("AuthBrowserApp.bundle.js")),
+      Dream.get("/page.js", bundle("AuthPageApp.bundle.js")),
+      Dream.post("/push/:channel", push),
+      Dream.scope("/", [session], [
+        Dream.scope("/late", [slowly], [Middleware.route("/_events", endpoint)]),
+        /* Leaves before the sign-in and is answered after it. */
+        Dream.get("/slow", request => {
+          let before = AuthSession.user(request) != None;
+          let* () = Lwt_unix.sleep(0.6);
+          Dream.respond(before ? "signed in" : "anonymous");
+        }),
+      ]),
+    ];
+  let routes =
+    switch (UniversalRouter.mountPath()) {
+    | "/" => routes
+    | mount => [
+        Dream.any(mount ++ "/**", request => {
+          let target = Dream.target(request) and start = String.length(mount);
+          Dream_pure.Message.set_target(
+            request,
+            String.sub(target, start, String.length(target) - start),
+          );
+          Dream.router(routes, request);
+        }),
+      ]
+    };
+  Server_builder.make(~doc_root=".", ()) |> Server_builder.with_routes(routes) |> Server_builder.run;
 };

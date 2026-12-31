@@ -181,18 +181,28 @@ let same_origin: Dream.middleware;
     - [POST path/sign-in] signs in with [sign_in] as the check: it decides who
       the request is. [Ok(user)] signs that user in and answers 200 with the
       new state. [Error(message)] answers 401 with [{"error": message}] and
-      leaves the session alone.
+      leaves the session alone. Leave [sign_in] out in an application that
+      only has guests. The answer is then 404.
     - [POST path/sign-out] signs out and answers 200 with the anonymous state.
     - [POST path/guest] is [continue_as_guest] and answers 200 with the new
       state, or 404 when [middleware] has no [guests].
 
     The POST routes sit behind [same_origin], so a request from another site
-    gets 400. All of these answers are [application/json] and carry
-    [Cache-Control: no-store]. */
+    gets 400. States and the reason for a refused sign-in are
+    [application/json], and an answer of 400 or 404 is empty. All of them
+    carry [Cache-Control: no-store]. */
 let routes:
   (
     ~path: string=?,
-    ~sign_in: Dream.request => Lwt.t(result(Auth.user, string)),
+    ~sign_in: Dream.request => Lwt.t(result(Auth.user, string))=?,
     unit
   ) =>
   list(Dream.route);
+
+/** The same answers for an application with a route tree: a handler for each
+    endpoint of [UniversalRouter.Session], for [Server_builder.with_providers].
+    Mount [UniversalRouter.Session.routes()] in a group that names [middleware].
+    The paths are then part of the tree, and of the manifest made from it. */
+let bindings:
+  (~sign_in: Dream.request => Lwt.t(result(Auth.user, string))=?, unit) =>
+  list((UniversalRouter.Endpoint.t, Dream.handler));
