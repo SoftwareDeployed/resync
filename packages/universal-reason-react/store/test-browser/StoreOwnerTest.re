@@ -53,11 +53,82 @@ let send = (~frame=?, id) => {
 };
 let check = (ok, reason) => if (!ok) {failwith(reason)};
 let owner = (~eventUrl="/_events", ()) => Owner.make(~eventUrl, ~baseUrl="", ());
-let idle = (mux: Mux.t) => {
-  let s = mux.owner;
-  s.websocket == None && s.probe.canceled && s.probe.timer == None && s.openingTimeoutId == None
-  && s.pingIntervalId == None && s.reconnectTimeoutId == None && Hashtbl.length(s.pendingAcks) == 0;
+let idle = (mux: Mux.t) =>
+  switch (mux.owner.phase) {
+  | Idle
+  | Closed => Hashtbl.length(mux.owner.pendingAcks) == 0
+  | _ => false
+  };
+let live = (mux: Mux.t) =>
+  switch (mux.owner.phase) {
+  | Open(live) => live
+  | _ => failwith("the connection is not open")
+  };
+let waiting = (mux: Mux.t) =>
+  switch (mux.owner.phase) {
+  | Waiting(_) => true
+  | _ => false
+  };
+/* The server was not ready and is asked again in a moment. */
+let probing = (mux: Mux.t) =>
+  switch (mux.owner.phase) {
+  | Connecting({nextProbe: Some(_), _}) => true
+  | _ => false
+  };
+
+/* The request that asks whether the server is ready. */
+[@mel.get] external aborted: Socket.signal => bool = "aborted";
+let readiness = (mux: Mux.t) =>
+  switch (mux.owner.phase) {
+  | Connecting({controller, _}) => Socket.signal(controller)
+  | _ => failwith("the connection is not opening")
+  };
+
+/* The timers of this page that still run. A phase gives up its timers when it
+   ends, so none is left once every connection has been released. */
+module Timers = {
+  type window;
+  type start = (. (unit => unit), int) => int;
+  type stop = (. int) => unit;
+  external window: window = "window";
+  [@mel.get] external timeout: window => start = "setTimeout";
+  [@mel.get] external interval: window => start = "setInterval";
+  [@mel.get] external clear: window => stop = "clearTimeout";
+  [@mel.set] external onTimeout: (window, start) => unit = "setTimeout";
+  [@mel.set] external onInterval: (window, start) => unit = "setInterval";
+  [@mel.set] external onClearTimeout: (window, stop) => unit = "clearTimeout";
+  [@mel.set] external onClearInterval: (window, stop) => unit = "clearInterval";
+
+  let running: Js.Set.t(int) = Js.Set.make();
+  let ended = id => running->Js.Set.delete(~value=id)->ignore;
+  let watch = () => {
+    let timeout = timeout(window);
+    let interval = interval(window);
+    let clear = clear(window);
+    onTimeout(window, (. callback, ms) => {
+      let id = ref(0);
+      id := timeout(. () => {
+        ended(id^);
+        callback();
+      }, ms);
+      running->Js.Set.add(~value=id^)->ignore;
+      id^;
+    });
+    onInterval(window, (. callback, ms) => {
+      let id = interval(. callback, ms);
+      running->Js.Set.add(~value=id)->ignore;
+      id;
+    });
+    let stop = (. id) => {
+      ended(id);
+      clear(. id);
+    };
+    onClearTimeout(window, stop);
+    onClearInterval(window, stop);
+  };
+  let none = () => Array.length(Js.Set.toArray(running)) == 0;
 };
+
 let subscribe = (~channel, ~recovery=RealtimeClient.Automatic, ~onOpen=?, ~onClose=?,
   ~onRegistered=?, ~patch=_ => (), ~ack=(_, _, _) => (), mux) =>
   Mux.subscribeChecked(~channel, ~recovery, ~onOpen?, ~onClose?, ~onRegistered?,
@@ -67,7 +138,12 @@ let subscribe = (~channel, ~recovery=RealtimeClient.Automatic, ~onOpen=?, ~onClo
 let rejected = f =>
   try {f()->ignore; false} { | Invalid_argument(_) => true };
 
+/* The answer to a question that the page has only just asked. */
+let sessionChecked = (~changed) =>
+  Socket.sessionChecked(~changed, ~losses=Socket.losses());
+
 let transport = () => {
+  Timers.watch();
   let first = owner();
   let mux = Owner.borrow(first);
   let action = string_to_json("write");
@@ -97,8 +173,8 @@ let transport = () => {
   let reply = (channel, status) => {|{"type":"ack","channel":"|} ++ channel
     ++ {|","status":"|} ++ status ++ {|","actionId":"|} ++ String.uppercase_ascii(actionId) ++ {|"}|};
   let patch = {|{"type":"patch","channel":"one","payload":{}}|};
-  let previous = Option.get(mux.owner.websocket);
-  mux.owner.connectionState.last_pong = Js.Date.now() -. 16000.;
+  let previous = Option.get(Socket.websocket(mux.owner));
+  live(mux).lastPong = Js.Date.now() -. 16000.;
   let* () = send(~frame="broken", 1);
   let* () = send(~frame={|{"type":"ponG"}|}, 1);
   let* () = send(~frame={|{"type":"batch","messages":[null,|} ++ reply("other", "error")
@@ -117,7 +193,7 @@ let transport = () => {
   let* _ = wait("uuid channel", _ => Array.length(acks^) >= 3);
   check(Array.length(acks^) == 3 && (acks^)[2] == ("uuid", actionId, "ok"), "disposed ack");
   wake(event("pageshow"));
-  check(manual^ == 1 && closes^ == 1 && mux.owner.websocket == None, "timeout before close");
+  check(manual^ == 1 && closes^ == 1 && Socket.websocket(mux.owner) == None, "timeout before close");
   Mux.unsubscribe(mux, uuid);
   let* next = wait("automatic reconnect", s => selects(s, 2) == [|"one"|]);
   emit(previous, message("message", {"data": patch}));
@@ -134,9 +210,9 @@ let transport = () => {
   Mux.unsubscribe(mux, a);
   check(idle(mux) && !idle(peer), "last release");
   let* () = send(3);
-  let* _ = wait("backoff", _ => peer.owner.reconnectTimeoutId != None);
+  let* _ = wait("backoff", _ => waiting(peer));
   Mux.unsubscribe(peer, c);
-  check(idle(peer), "backoff leaked");
+  check(idle(peer) && Timers.none(), "backoff leaked");
   let d = subscribe(~channel="fresh", mux);
   let* _ = wait("later borrow", s => selects(s, 4) == [|"fresh"|]);
   Mux.unsubscribe(mux, d);
@@ -145,14 +221,14 @@ let transport = () => {
   let retryOwner = owner(~eventUrl="/retry/_events", ());
   let retry = Owner.borrow(retryOwner);
   let e = subscribe(~channel="retry", retry);
-  let* before = wait("readiness", s => s.probes > 0 && retry.owner.probe.timer != None);
+  let* before = wait("readiness", s => s.probes > 0 && probing(retry));
   Mux.unsubscribe(retry, e);
   let stalledOwner = owner(~eventUrl="/stall/_events", ());
   let stalled = Owner.borrow(stalledOwner);
   let f = subscribe(~channel="opening", stalled);
   let* _ = wait("opening", s => s.openings == 1);
   Mux.unsubscribe(stalled, f);
-  check(idle(retry) && idle(stalled), "readiness/opening cleanup");
+  check(idle(retry) && idle(stalled) && Timers.none(), "readiness/opening cleanup");
   let expired = ref(0);
   let _ = subscribe(~channel="manual", ~recovery=Manual, ~onClose=() => incr(expired), stalled);
   let* final = wait(~ms=18000., "stalled handshake", _ => expired^ == 1);
@@ -163,12 +239,13 @@ let transport = () => {
     ++ ", active " ++ string_of_int(final.active) ++ ", idle " ++ string_of_bool(idle(stalled)));
   let ended = ref(0);
   let _ = subscribe(~channel="again", ~onClose=() => incr(ended), retry);
-  check(retry.owner.probe.delay == 250, "fresh owner readiness backoff");
+  check(retry.owner.readyDelay == 250, "fresh owner readiness backoff");
   let _ = subscribe(~channel="again", ~onClose=() => incr(ended), stalled);
-  let* _ = wait("retirement in progress", s => s.openings == 3 && retry.owner.probe.timer != None);
+  let* _ = wait("retirement in progress", s => s.openings == 3 && probing(retry));
   Owner.retire(retryOwner);
   Owner.retire(stalledOwner);
-  check(ended^ == 2 && idle(retry) && idle(stalled), "opening and readiness retirement");
+  check(ended^ == 2 && idle(retry) && idle(stalled) && Timers.none(),
+    "opening and readiness retirement");
   /* The browser has another session. What comes back by itself connects
      again; a private seat would not, so its connection stays as it is. */
   let listed = owner();
@@ -179,20 +256,55 @@ let transport = () => {
   let _ = subscribe(~channel="seat", ~recovery=Manual, seat);
   let _ = subscribe(~channel="beside", seat);
   let* before = wait("two connections", s => s.active == 2);
-  let kept = seat.owner.websocket;
-  Socket.reconnect(~all=true);
+  let kept = Socket.websocket(seat.owner);
+  sessionChecked(~changed=true);
   let* again = wait("a new connection", s =>
     s.upgrades == before.upgrades + 1 && selects(s, before.upgrades + 1) == [|"list"|]
   );
-  check(again.active == 2 && seat.owner.websocket === kept, "the wrong connection opened again");
-  let current = list.owner.websocket;
-  Socket.reconnect(~all=false);
-  check(list.owner.websocket === current, "connected again without a reason");
+  check(again.active == 2 && Socket.websocket(seat.owner) === kept, "the wrong connection opened again");
+  let current = Socket.websocket(list.owner);
+  sessionChecked(~changed=false);
+  check(Socket.websocket(list.owner) === current, "connected again without a reason");
+  /* An owner that nobody has used yet has nothing to lose. */
+  Mux.disconnect(Mux.make(~eventUrl="/_events", ~baseUrl=""));
+  sessionChecked(~changed=false);
+  check(Socket.websocket(list.owner) === current, "an unused owner counts as a lost connection");
+  /* Nor does one that opens for a store that comes later. */
+  let added = owner();
+  let later = Owner.borrow(added);
+  let _ = subscribe(~channel="later", later);
+  let* _ = wait("a later store", s => s.active == 3);
+  let other = Socket.websocket(later.owner);
+  sessionChecked(~changed=false);
+  check(Socket.websocket(later.owner) === other, "closed one that opened as a known user");
+  /* One is lost. The session may have ended, and nothing says which of the
+     others opened after that. */
   let* () = send(before.upgrades + 1);
-  let* _ = wait("a lost connection", s => s.upgrades == before.upgrades + 2 && s.active == 2);
-  let current = list.owner.websocket;
-  Socket.reconnect(~all=false);
-  check(list.owner.websocket !== current, "kept a connection that had been lost");
+  let* _ = wait("a lost connection", s => s.upgrades == before.upgrades + 3 && s.active == 3);
+  let current = Socket.websocket(list.owner);
+  sessionChecked(~changed=false);
+  check(Socket.websocket(list.owner) !== current, "kept a connection that had been lost");
+  check(Socket.websocket(later.owner) !== other, "kept one beside the lost one");
+  check(Socket.websocket(seat.owner) === kept, "closed a private seat");
+  let* _ = wait("both again", s => s.upgrades == before.upgrades + 5 && s.active == 3);
+  let current = Socket.websocket(list.owner);
+  sessionChecked(~changed=false);
+  check(Socket.websocket(list.owner) === current, "connected again twice for one loss");
+  /* One is lost after the page has asked. The answer may be older than that. */
+  let losses = Socket.losses();
+  let* () = send(before.upgrades + 5);
+  let* _ = wait("a loss meanwhile", s => s.upgrades == before.upgrades + 6 && s.active == 3);
+  let current = Socket.websocket(list.owner);
+  Socket.sessionChecked(~changed=false, ~losses);
+  check(Socket.websocket(list.owner) === current, "connected again for an answer that may be older");
+  sessionChecked(~changed=false);
+  check(Socket.websocket(list.owner) !== current, "an answer that may be older settled the loss");
+  let* _ = wait("both once more", s => s.upgrades == before.upgrades + 8 && s.active == 3);
+  let current = Socket.websocket(list.owner);
+  Socket.sessionChecked(~changed=false, ~losses);
+  sessionChecked(~changed=false);
+  check(Socket.websocket(list.owner) === current, "an older answer brought a settled loss back");
+  Owner.retire(added);
   Owner.retire(listed);
   Owner.retire(seated);
   check(idle(list) && idle(seat) && Array.length(Js.Set.toArray(Socket.subscribed)) == 0,
@@ -215,11 +327,24 @@ let transport = () => {
   }, leaving);
   let _ = subscribe(~channel="second", staying);
   let* _ = wait("two connections again", s => s.active == 2);
-  let kept = staying.owner.websocket;
-  Socket.reconnect(~all=true);
+  let kept = Socket.websocket(staying.owner);
+  sessionChecked(~changed=true);
   check(closed^ == 1, "the first connection was not closed");
-  check(staying.owner.websocket === kept && lost^ == 0, "closed a seat that was taken meanwhile");
+  check(Socket.websocket(staying.owner) === kept && lost^ == 0, "closed a seat that was taken meanwhile");
   Owner.retire(first);
   Owner.retire(second);
+  /* A connection that becomes manual while it waits is not opened again. */
+  let own = Mux.make(~eventUrl="/_events", ~baseUrl="");
+  let _ = subscribe(~channel="own", own);
+  let request = readiness(own);
+  let* _ = wait("an owner of its own", s => selects(s, s.upgrades) == [|"own"|]);
+  check(aborted(request), "the readiness request outlives the handshake");
+  Mux.disconnect(own);
+  check(waiting(own), "a lost connection is not tried again");
+  Mux.setManual(own);
+  check(idle(own), "a manual connection is tried again");
+  check(rejected(() => subscribe(~channel="own", own)), "a closed manual owner is used again");
+  Mux.dispose(own);
+  check(Timers.none(), "a timer outlived its connection");
   resolve();
 };

@@ -217,7 +217,8 @@ module Socket = {
       ~onPatch, ~onSnapshot, ~onAck, ~eventUrl, ~baseUrl, (),
     );
 
-  let reconnect = (~all as _) => ();
+  let losses = () => 0;
+  let sessionChecked = (~changed as _, ~losses as _) => ();
 };
 
 [@melange_only]
@@ -236,14 +237,6 @@ module Socket = {
   [@mel.get] external signal: controller => signal = "signal";
   [@mel.send] external abort: controller => unit = "abort";
   external fetch: (string, {. "signal": signal}) => Js.Promise.t(response) = "fetch";
-
-  type ready_probe = {
-    controller: controller,
-    mutable delay: int,
-    mutable timer: option(int),
-    mutable canceled: bool,
-  };
-  let newProbe = () => {controller: controller(), delay: 250, timer: None, canceled: false};
 
   [@mel.scope "window"] external listen: (string, unit => unit) => unit = "addEventListener";
   [@mel.scope "window"] external unlisten: (string, unit => unit) => unit = "removeEventListener";
@@ -281,29 +274,6 @@ module Socket = {
     Webapi.Url.href(url);
   };
 
-  /* Probe ownership follows the connection, not the URL: two independent
-     stores with the same endpoint must both be allowed to open. */
-  let rec openWhenReady = (probe, href, openSocket) => {
-    let retry = () =>
-      if (!probe.canceled) {
-        let delay = probe.delay;
-        probe.delay = min(delay * 2, 10000);
-        probe.timer = Some(setTimeout(() => {
-          probe.timer = None;
-          openWhenReady(probe, href, openSocket);
-        }, delay));
-      };
-    fetch(readyUrlOfHref(href), {"signal": signal(probe.controller)})
-    |> Js.Promise.then_(response => {
-         if (!probe.canceled) {
-           if (responseOk(response)) {probe.delay = 250; openSocket()} else {retry()};
-         };
-         Js.Promise.resolve();
-       })
-    |> Js.Promise.catch(_ => {retry(); Js.Promise.resolve()})
-    |> ignore;
-  };
-
   let pingIntervalMs = 5000.0;
   let pingTimeoutMs = 15000.0;
 
@@ -333,11 +303,40 @@ module Socket = {
     events: Events.t,
   };
 
-  /* Connection state for ping/pong tracking */
-  type connection_state = {
-    mutable last_ping: float,
-    mutable last_pong: float,
+  /* A socket, with the listeners on the page that belong to it. */
+  type wire = {
+    socket: websocket,
+    unlisten: unit => unit,
   };
+
+  /* One try to connect: ask the server whether it is ready, then open a
+     socket. The timer [deadline] ends both. */
+  type attempt = {
+    controller: controller,
+    deadline: int,
+    mutable nextProbe: option(int),
+    mutable handshake: option(wire),
+  };
+
+  type live = {
+    wire: wire,
+    ping: int,
+    mutable lastPing: float,
+    mutable lastPong: float,
+  };
+
+  /* What a connection is doing. Each phase holds the socket and the timers it
+     needs, and [disposeState] gives them up. */
+  type phase =
+    /* Nobody has subscribed yet. */
+    | Idle
+    | Connecting(attempt)
+    | Open(live)
+    /* Lost. The timer [retry] connects again. */
+    | Waiting({retry: int})
+    /* Lost or released. The next subscriber connects again, but a manual owner
+       has to be replaced. */
+    | Closed;
 
   type closeEvent;
   [@mel.get] external closeCode: closeEvent => int = "code";
@@ -353,25 +352,19 @@ module Socket = {
   /* Multiplexed connection state - shared across all subscriptions */
   type multiplexed_state = {
     key: string,
-    mutable websocket: option(websocket),
-    mutable probe: ready_probe,
-    mutable openingTimeoutId: option(int),
-    mutable unlisten: unit => unit,
+    mutable phase: phase,
+    /* How long to wait when the server is not ready. An attempt that runs out
+       of time leaves it to the next one. */
+    mutable readyDelay: int,
     mutable onConnected: unit => unit,
     pendingAcks: Hashtbl.t((string, string), pending_ack),
     mutable shared: bool,
     mutable manual: bool,
+    /* The code with which the connection was last lost. */
     mutable closeCode: int,
-    mutable pingIntervalId: option(int),
-    mutable reconnectTimeoutId: option(int),
     subscriptions: Js.Dict.t(array(subscription_callbacks)),
-    mutable connectionState: connection_state,
     mutable eventUrl: string,
     mutable baseUrl: string,
-    mutable isConnecting: bool,
-    mutable isClosing: bool,
-    /* Has lost its connection since [reconnect] last looked. */
-    mutable interrupted: bool,
   };
 
   [@mel.scope "Reflect"] external deleteState: (Js.Dict.t('a), string) => bool = "deleteProperty";
@@ -382,26 +375,28 @@ module Socket = {
   /* Every connection that somebody is subscribed on, whoever owns it. */
   let subscribed: Js.Set.t(multiplexed_state) = Js.Set.make();
 
+  /* How many connections this page has lost. A socket stays whoever its
+     cookies said when it opened, and a page cannot read them. But the server
+     closes the sockets of a session that ends. So after a loss, any socket of
+     the page may belong to somebody else, until the page has asked again who
+     is signed in. */
+  let lossCount = ref(0);
+  let losses = () => lossCount^;
+  /* How many of them an answer has settled. */
+  let settledCount = ref(0);
+
   /* Store owners are explicitly shared with queries, never pooled across
      authenticated scopes. Only legacy standalone queries use the URL map. */
   let createOwner = (~key, ~eventUrl, ~baseUrl) => {
     key, eventUrl, baseUrl,
-    websocket: None,
-    probe: newProbe(),
-    openingTimeoutId: None,
-    unlisten: () => (),
+    phase: Idle,
+    readyDelay: 250,
     shared: false,
     manual: false,
     closeCode: 1006,
     onConnected: () => (),
     pendingAcks: Hashtbl.create(8),
-    pingIntervalId: None,
-    reconnectTimeoutId: None,
     subscriptions: Js.Dict.empty(),
-    connectionState: {last_ping: Js.Date.now(), last_pong: Js.Date.now()},
-    isConnecting: false,
-    isClosing: false,
-    interrupted: false,
   };
 
   let getOrCreateStateByKey = (~key: string, ~eventUrl: string, ~baseUrl: string) =>
@@ -420,32 +415,60 @@ module Socket = {
       ~baseUrl,
     );
 
-  let clearPingInterval = state =>
-    switch (state.pingIntervalId) {
-    | Some(intervalId) =>
-      clearInterval(intervalId);
-      state.pingIntervalId = None;
-    | None => ()
-    };
-
-  let clearReconnectTimeout = state =>
-    switch (state.reconnectTimeoutId) {
-    | Some(timeoutId) => {
-        clearTimeout(timeoutId);
-        state.reconnectTimeoutId = None;
-      }
-    | None => ()
+  /* The socket of a connection, which may still be opening. */
+  let websocket = state =>
+    switch (state.phase) {
+    | Connecting({handshake, _}) => Option.map(wire => wire.socket, handshake)
+    | Open({wire, _}) => Some(wire.socket)
+    | Idle
+    | Waiting(_)
+    | Closed => None
     };
 
   let isCurrentWebSocket = (state, ws) =>
-    switch (state.websocket) {
+    switch (websocket(state)) {
     | Some(current) => current === ws
     | None => false
     };
 
-  let clearOpeningTimeout = state => {
-    Option.iter(clearTimeout, state.openingTimeoutId);
-    state.openingTimeoutId = None;
+  let isCurrentAttempt = (state, attempt) =>
+    switch (state.phase) {
+    | Connecting(current) => current === attempt
+    | _ => false
+    };
+
+  /* A manual connection that is lost stays lost. */
+  let setManual = state => {
+    state.manual = true;
+    switch (state.phase) {
+    | Waiting({retry}) =>
+      clearTimeout(retry);
+      state.phase = Closed;
+    | _ => ()
+    };
+  };
+
+  /* Probe ownership follows the connection, not the URL: two independent
+     stores with the same endpoint must both be allowed to open. */
+  let rec openWhenReady = (state, attempt, href, openSocket) => {
+    let retry = () =>
+      if (isCurrentAttempt(state, attempt)) {
+        let delay = state.readyDelay;
+        state.readyDelay = min(delay * 2, 10000);
+        attempt.nextProbe = Some(setTimeout(() => {
+          attempt.nextProbe = None;
+          openWhenReady(state, attempt, href, openSocket);
+        }, delay));
+      };
+    fetch(readyUrlOfHref(href), {"signal": signal(attempt.controller)})
+    |> Js.Promise.then_(response => {
+         if (isCurrentAttempt(state, attempt)) {
+           if (responseOk(response)) {state.readyDelay = 250; openSocket()} else {retry()};
+         };
+         Js.Promise.resolve();
+       })
+    |> Js.Promise.catch(_ => {retry(); Js.Promise.resolve()})
+    |> ignore;
   };
 
   let forgetAcks = (state, matches) =>
@@ -459,57 +482,54 @@ module Socket = {
       state.pendingAcks,
     );
 
+  let hangUp = ({socket, unlisten}) => {
+    unlisten();
+    socket->WebSocket.close;
+  };
+
+  /* Ends the present phase and gives up what belongs to it. */
   let disposeState = state => {
+    let phase = state.phase;
+    state.phase = Closed;
     forgetAcks(state, _ => true);
-    state.isClosing = true;
-    state.isConnecting = false;
-    state.probe.canceled = true;
-    abort(state.probe.controller);
-    Option.iter(clearTimeout, state.probe.timer);
-    state.probe.timer = None;
-    clearOpeningTimeout(state);
-    state.unlisten();
-    state.unlisten = () => ();
-    clearPingInterval(state);
-    clearReconnectTimeout(state);
-    switch (state.websocket) {
-    | Some(ws) => {
-        state.websocket = None;
-        ws->WebSocket.close;
-      }
-    | None => ()
+    switch (phase) {
+    | Idle
+    | Closed => ()
+    | Waiting({retry}) => clearTimeout(retry)
+    | Connecting({controller, deadline, nextProbe, handshake}) =>
+      clearTimeout(deadline);
+      Option.iter(clearTimeout, nextProbe);
+      abort(controller);
+      Option.iter(hangUp, handshake);
+    | Open({wire, ping, _}) =>
+      clearInterval(ping);
+      hangUp(wire);
     };
   };
 
   let sendFrame = (state, frame: string) =>
-    switch (state.websocket) {
-    | Some(ws) =>
-      if (ws->WebSocket.readyState == 1) {
-        try {
-          ws->WebSocket.send_string(frame);
-          true;
-        } {
-        | _ => false
-        };
-      } else {
-        false;
+    switch (state.phase) {
+    | Open({wire: {socket, _}, _}) when socket->WebSocket.readyState == 1 =>
+      try {
+        socket->WebSocket.send_string(frame);
+        true;
+      } {
+      | _ => false
       }
-    | None => false
+    | _ => false
     };
 
-  let updateLastPong = state => {
-    state.connectionState = {
-      ...state.connectionState,
-      last_pong: Js.Date.now(),
+  let updateLastPong = state =>
+    switch (state.phase) {
+    | Open(live) => live.lastPong = Js.Date.now()
+    | _ => ()
     };
-  };
 
-  let updateLastPing = state => {
-    state.connectionState = {
-      ...state.connectionState,
-      last_ping: Js.Date.now(),
+  let updateLastPing = state =>
+    switch (state.phase) {
+    | Open(live) => live.lastPing = Js.Date.now()
+    | _ => ()
     };
-  };
 
   let activeCallbacks = callbacks =>
     callbacks->Js.Array.filter(~f=callbacks => !callbacks.disposed.contents);
@@ -713,9 +733,9 @@ module Socket = {
         switch (StoreJson.tryDecode(Melange_json.Primitives.array_of_json(message => message), rawMessages)) {
         | Some(messages) =>
           /* A callback can release and reopen the same owner synchronously. */
-          let attempt = state.probe;
+          let phase = state.phase;
           messages->Js.Array.forEach(~f=message =>
-            if (!attempt.canceled && !state.isClosing) {safely(() => routeMessage(state, message))}
+            if (state.phase === phase) {safely(() => routeMessage(state, message))}
           )
         | None => ()
         }
@@ -752,7 +772,7 @@ module Socket = {
   let maybeClose = state => if (!hasSubscriptions(state)) {
     release(state);
     /* A new lease starts fresh. Only a retry inherits probe backoff. */
-    if (state.shared) {state.probe.delay = 250};
+    if (state.shared) {state.readyDelay = 250};
   };
 
   /* A consumer joining during backoff has not yet received a close. Mark
@@ -775,10 +795,20 @@ module Socket = {
 
   /* Detach first: the native close event can arrive much later than a
      timeout, after the application has already opened a replacement. */
-  let rec disconnected = (state, code) =>
-    if (!state.isClosing) {
+  let rec disconnected = (~lost=true, state, code) =>
+    switch (state.phase) {
+    | Waiting(_)
+    | Closed => ()
+    | Idle
+    | Connecting(_)
+    | Open(_) =>
       state.closeCode = code;
-      state.interrupted = true;
+      /* An owner that nobody has used yet has nothing to lose. */
+      switch (state.phase) {
+      | Connecting(_)
+      | Open(_) when lost => incr(lossCount)
+      | _ => ()
+      };
       disposeState(state);
       let subs = Js.Dict.entries(state.subscriptions);
       /* Install the single retry before invoking user code. A reentrant
@@ -786,31 +816,26 @@ module Socket = {
       if (!state.manual && subs->Js.Array.some(~f=((_, callbacks)) =>
         callbacks->Js.Array.some(~f=cb => !cb.disposed^ && cb.recovery == Automatic)
       )) {
-        state.reconnectTimeoutId = Some(setTimeout(() => {
-          state.reconnectTimeoutId = None;
-          state.isClosing = false;
-          connect(state);
-        }, 1000));
+        state.phase = Waiting({retry: setTimeout(() => connect(state), 1000)});
       };
       subs->Js.Array.forEach(~f=((_, callbacks)) =>
         callbacks->Js.Array.forEach(~f=notifyClosed)
       );
     }
 
-  and connect = state => {
-    if (!state.isConnecting && !state.isClosing && state.websocket == None) {
-      clearReconnectTimeout(state);
-      state.isConnecting = true;
+  and connect = state =>
+    switch (state.phase) {
+    | Connecting(_)
+    | Open(_) => ()
+    | Idle
+    | Waiting(_)
+    | Closed =>
       Js.Dict.entries(state.subscriptions)->Js.Array.forEach(~f=((_, callbacks)) =>
         callbacks->Js.Array.forEach(~f=callback => {
           callback.closeNotified = false;
           callback.selectPending = false;
         })
       );
-      let probe = newProbe();
-      /* The opening deadline can expire during readiness backoff. */
-      probe.delay = state.probe.delay;
-      state.probe = probe;
       let url =
         if (state.baseUrl == "") {
           let loc = Webapi.Dom.window->Webapi.Dom.Window.location;
@@ -824,48 +849,61 @@ module Socket = {
       let isSecure = Webapi.Url.protocol(url) == "https:" || Webapi.Url.protocol(url) == "wss:";
       url->Webapi.Url.setProtocol(isSecure ? "wss" : "ws");
       let href = url->Webapi.Url.href;
-      /* Include readiness and the opening handshake in the recovery bound. */
-      state.openingTimeoutId = Some(setTimeout(() =>
-        if (!probe.canceled && state.isConnecting) {disconnected(state, 1006)},
-        15000,
-      ));
+      let attempt = {
+        controller: controller(),
+        /* Include readiness and the opening handshake in the recovery bound. */
+        deadline: setTimeout(() => disconnected(state, 1006), 15000),
+        nextProbe: None,
+        handshake: None,
+      };
+      state.phase = Connecting(attempt);
       let openSocket = () =>
-        if (!probe.canceled && state.websocket == None) {
+        if (isCurrentAttempt(state, attempt)) {
           let ws: websocket = WebSocket.make(href);
-          state.websocket = Some(ws);
 
-          let sendPing = () => {
-            if (isCurrentWebSocket(state, ws) && ws->WebSocket.readyState == 1) {
-              let _ = sendFrame(state, pingFrameString());
-              updateLastPing(state);
-              Js.Dict.entries(state.subscriptions)->Js.Array.forEach(~f=((_, callbacks)) =>
-                requestSnapshot(state, callbacks)
-              );
+          let sendPing = () =>
+            switch (state.phase) {
+            | Open(live) when live.wire.socket === ws =>
+              if (ws->WebSocket.readyState == 1) {
+                let _ = sendFrame(state, pingFrameString());
+                live.lastPing = Js.Date.now();
+                Js.Dict.entries(state.subscriptions)->Js.Array.forEach(~f=((_, callbacks)) =>
+                  requestSnapshot(state, callbacks)
+                );
+              };
+              if (heartbeatExpired(live.lastPing, live.lastPong)) {
+                Js.Console.warn("RealtimeClient: Ping timeout, closing connection");
+                disconnected(state, 1006);
+              };
+            | _ => ()
             };
-            let connState = state.connectionState;
-            if (isCurrentWebSocket(state, ws) && heartbeatExpired(connState.last_ping, connState.last_pong)) {
-              Js.Console.warn("RealtimeClient: Ping timeout, closing connection");
-              disconnected(state, 1006);
-            };
-          };
 
-          state.unlisten = pageListeners(ws, () =>
-            if (isCurrentWebSocket(state, ws) && !state.isConnecting) {
-              if (heartbeatExpired(Js.Date.now(), state.connectionState.last_pong)) {
+          let unlisten = pageListeners(ws, () =>
+            switch (state.phase) {
+            | Open(live) when live.wire.socket === ws =>
+              if (heartbeatExpired(Js.Date.now(), live.lastPong)) {
                 disconnected(state, 1006);
               } else {
                 sendPing();
-              };
+              }
+            | _ => ()
             }
           );
+          let wire = {socket: ws, unlisten};
+          attempt.handshake = Some(wire);
 
           WebSocket.onOpen(ws, () => {
-            if (isCurrentWebSocket(state, ws)) {
-              clearOpeningTimeout(state);
-              state.connectionState = {last_ping: Js.Date.now(), last_pong: Js.Date.now()};
-              state.isConnecting = false;
-              clearPingInterval(state);
-              state.pingIntervalId = Some(setInterval(sendPing, Float.to_int(pingIntervalMs)));
+            if (isCurrentAttempt(state, attempt)) {
+              clearTimeout(attempt.deadline);
+              /* Only the status of the readiness answer counted. */
+              abort(attempt.controller);
+              let now = Js.Date.now();
+              state.phase = Open({
+                wire,
+                ping: setInterval(sendPing, Float.to_int(pingIntervalMs)),
+                lastPing: now,
+                lastPong: now,
+              });
               /* Opt into the server's heartbeat lease before a session can
                  acquire a seat, even if the very first interval is missed. */
               if (state.manual || state.shared) {
@@ -908,9 +946,8 @@ module Socket = {
             };
           });
         };
-      openWhenReady(probe, href, openSocket);
+      openWhenReady(state, attempt, href, openSocket);
     };
-  };
 
   /* Per-subscription connection handle */
   type connection_handle = {
@@ -951,8 +988,10 @@ module Socket = {
     | Some(owner) => owner
     | None => getOrCreateState(~eventUrl, ~baseUrl)
     };
-    if (state.manual && state.isClosing) {
-      invalid_arg("RealtimeClient: closed manual owner must be replaced");
+    switch (state.phase) {
+    | Closed when state.manual =>
+      invalid_arg("RealtimeClient: closed manual owner must be replaced")
+    | _ => ()
     };
 
     let callbacks = {
@@ -1047,14 +1086,16 @@ module Socket = {
        must both be able to release it from within that first callback. */
     try {
       onRegistered(handle);
-      if (!disposedRef^ && state.reconnectTimeoutId == None) {
-        state.isClosing = false;
-        connect(state);
-        switch (state.websocket) {
-        | Some(ws) when ws->WebSocket.readyState == 1 =>
+      if (!disposedRef^) {
+        switch (state.phase) {
+        | Idle
+        | Closed => connect(state)
+        | Open({wire, _}) when wire.socket->WebSocket.readyState == 1 =>
           callbacks.selectPending = shareSelect || sendFrame(state, selectFrameString(subscription, updatedAt));
           selected(state, callbacks);
-        | _ => ()
+        | Open(_)
+        | Connecting(_)
+        | Waiting(_) => ()
         };
       };
       handle;
@@ -1085,23 +1126,34 @@ module Socket = {
          activeCallbacks(callbacks)->Js.Array.some(~f=callback => callback.recovery == Manual)
        );
 
-  /* A socket stays whoever its cookies said when it opened. Open them again:
-     all of them after the cookies changed, and otherwise those that lost
-     their connection since the last time. The cookies may have changed and
-     changed back while they opened. A connection that carries a store which
-     would not come back is left alone, with everything on it. That is asked
-     of each one in its turn, because closing one can add such a store to the
-     next. */
-  let reconnect = (~all) =>
-    Js.Set.toArray(subscribed)
-    ->Js.Array.forEach(~f=state =>
-        if (recovers(state)) {
-          if ((all || state.interrupted) && (state.isConnecting || Option.is_some(state.websocket))) {
-            disconnected(state, 1000);
-          };
-          state.interrupted = false;
-        }
-      );
+  /* The page has asked the server who is signed in. [changed] says that it is
+     somebody else now, or the same user in a new session. Then every
+     connection opens again, and also after a loss: the session may have ended
+     and begun anew in another tab, and a socket opened in between is nobody's.
+     [losses] is how many losses the answer settles: those there had been when
+     the page asked, because a later one may be newer than the answer, or all
+     of them after a sign-in or a sign-out. A connection that carries a store
+     which would not come back stays as it is, with everything on it. That is
+     asked of each one in its turn, because closing one can add such a store to
+     the next. */
+  let sessionChecked = (~changed, ~losses as known) => {
+    let doubtful = changed || known > settledCount^;
+    settledCount := max(settledCount^, known);
+    if (doubtful) {
+      Js.Set.toArray(subscribed)
+      ->Js.Array.forEach(~f=state =>
+          if (recovers(state)) {
+            switch (state.phase) {
+            | Connecting(_)
+            | Open(_) => disconnected(~lost=false, state, 1000)
+            | Idle
+            | Waiting(_)
+            | Closed => ()
+            };
+          }
+        );
+    };
+  };
 
   let sendAction = (~handle: connection_handle, ~actionId: string, ~action: StoreJson.json) =>
     handle.sendWrite(~actionId, ~sequence=None, ~action);

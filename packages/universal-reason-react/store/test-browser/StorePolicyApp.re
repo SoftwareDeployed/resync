@@ -223,12 +223,12 @@ module Mixed = {
     let closes = ref(0);
     let _ = subscribe(~channel="visibility", ~recovery=Manual, ~onClose=() => incr(closes), mux);
     let* _ = wait("visibility mount", s => selects(s, id) == [|"visibility"|]);
-    mux.owner.connectionState.last_pong = 0.;
+    live(mux).lastPong = 0.;
     let* () = send(~frame={|{"type":"pong"}|}, id);
-    let* _ = wait("decoded pong", _ => mux.owner.connectionState.last_pong > 0.);
+    let* _ = wait("decoded pong", _ => live(mux).lastPong > 0.);
     wake(event("pageshow"));
     check(closes^ == 0, "valid pong ignored");
-    mux.owner.connectionState.last_pong = 0.;
+    live(mux).lastPong = 0.;
     /* waitForSelector waits for a visible box; an empty body is zero-height. */
     setText(body, "Ready for visibilitychange");
     setAttribute(body, "data-ready", "yes");
@@ -342,9 +342,9 @@ module Mixed = {
     let* () = send(~frame=snapshot, id + 1);
     let* _ = wait("send failure ready", _ => confirmed^ != "");
     /* Force a real send failure: encoder errors now reject without ending the binding. */
-    let websocket = transport.owner.websocket;
-    let pending = Fun.protect(~finally=() => transport.owner.websocket = websocket, () => {
-      transport.owner.websocket = None;
+    let phase = transport.owner.phase;
+    let pending = Fun.protect(~finally=() => transport.owner.phase = phase, () => {
+      transport.owner.phase = Closed;
       Broken.dispatchForMutation("fail");
     });
     let* failed = expectRejection(pending);
@@ -841,7 +841,7 @@ module Mixed = {
     let* _ = wait("old confirmed", _ => confirmed^ != "");
     let pending = expectRejection(Old.dispatchForMutation("old"));
     let* sent = wait("old pending", s => Array.length(frames(s, id, "command")) == 1);
-    let ws = Option.get(Owner.borrow(session).owner.websocket);
+    let ws = Option.get(Socket.websocket(Owner.borrow(session).owner));
     let queued = expectRejection(Queued.dispatchForMutation("queued"));
     Owner.retire(session);
     Owner.retire(session);

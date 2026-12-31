@@ -27,17 +27,19 @@ let show = (answer: result(Auth.auth_state, string)) => {
   Js.Promise.resolve();
 };
 
-let listen = channel =>
+/* [name] goes before the channel in the notes. */
+let listen = (~owner=?, ~name="", channel) =>
   ignore(
     RealtimeClient.Socket.subscribeSynced(
       ~subscription=channel,
       ~updatedAt=0.,
       ~onPatch=(~payload, ~timestamp as _) =>
-        note("inbox", channel ++ " got " ++ Option.value(string(payload), ~default="?")),
-      ~onSnapshot=_ => note("inbox", channel ++ " open"),
+        note("inbox", name ++ channel ++ " got " ++ Option.value(string(payload), ~default="?")),
+      ~onSnapshot=_ => note("inbox", name ++ channel ++ " open"),
       ~onAck=(_, _, _) => (),
       ~eventUrl="/_events",
       ~baseUrl="",
+      ~owner?,
       (),
     ),
   );
@@ -70,5 +72,11 @@ let () =
     click("bob", () => AuthClient.sign_in(~body="bob", auth));
     click("out", () => AuthClient.sign_out(auth));
     click("refresh", () => AuthClient.refresh(auth));
-    Js.Array.forEach(~f=listen, [|"news", "inbox-ada", "inbox-bob"|]);
+    /* A store that comes later brings a connection of its own. */
+    on(byId("later"), "click", () => {
+      let owner =
+        RealtimeClient.Socket.createOwner(~key="later", ~eventUrl="/_events", ~baseUrl="");
+      Js.Array.forEach(~f=channel => listen(~owner, ~name="later ", channel), [|"news", "inbox-ada"|]);
+    });
+    Js.Array.forEach(~f=channel => listen(channel), [|"news", "inbox-ada", "inbox-bob"|]);
   };

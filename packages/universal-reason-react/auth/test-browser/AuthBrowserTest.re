@@ -61,16 +61,25 @@ let inbox_after_news = (page, words) => {
   read(page, "inbox");
 };
 let count = (text, words) => Array.length(Js.String.split(~sep=words, text)) - 1;
-let rec opened = (~channel="news", page, ~times, attempts) => {
-  let* text = read(page, "inbox");
-  if (count(text, "[" ++ channel ++ " open]") >= times) {
+/* Waits until one of the page's lines has a note for the [times]th time. */
+let rec noted = (page, id, words, ~times, attempts) => {
+  let* text = read(page, id);
+  if (count(text, "[" ++ words ++ "]") >= times) {
     P.resolve();
   } else if (attempts == 0) {
-    P.reject(Failure("no new connection: " ++ text));
+    P.reject(Failure("no new [" ++ words ++ "]: " ++ text));
   } else {
     let* () = BrowserTestUtils.sleep(100);
-    opened(~channel, page, ~times, attempts - 1);
+    noted(page, id, words, ~times, attempts - 1);
   };
+};
+let opened = (~channel="news", page, ~times, attempts) =>
+  noted(page, "inbox", channel ++ " open", ~times, attempts);
+/* Asks the server who is signed in, and waits until the page has the answer. */
+let refresh = (page, who) => {
+  let* text = read(page, "who");
+  let* () = Playwright.click(page, "#refresh");
+  noted(page, "who", who, ~times=count(text, "[" ++ who ++ "]") + 1, 100);
 };
 
 let run = browser => {
@@ -138,12 +147,49 @@ let run = browser => {
   Playwright.closeContext(context);
 };
 
+/* Keeps what the server answers from a page until the test lets it go. */
+type route;
+type answer;
+[@mel.send] external intercept: (Playwright.page, string, route => P.t(unit)) => P.t(unit) = "route";
+[@mel.send] external forward: route => P.t(answer) = "fetch";
+[@mel.send] external fulfill: (route, {. "response": answer}) => P.t(unit) = "fulfill";
+type held = {
+  answered: P.t(unit),
+  let_go: unit => unit,
+};
+let hold = (page, path) => {
+  let signal = () => {
+    let send = ref(() => ());
+    let promise =
+      P.make((~resolve, ~reject as _) =>
+        send := (() => {let value = (); resolve(. value)})
+      );
+    (promise, () => send^());
+  };
+  let (answered, note) = signal();
+  let (free, let_go) = signal();
+  let* () =
+    intercept(page, "**" ++ path, route => {
+      let* answer = forward(route);
+      note();
+      let* () = free;
+      fulfill(route, {"response": answer});
+    });
+  P.resolve({answered, let_go});
+};
+
 /* Two tabs of one user, who signs out in the first and then in again. The
    second still names her, but its sockets opened while nobody was signed in. */
 let same_user_again = browser => {
   let* context = Playwright.newContext(browser);
   let* first = visit(context, site ++ "/");
   let* () = opened(first, ~times=1, 100);
+  let* () = Playwright.click(first, "#refresh");
+  let* () = expect(first, "who", "nobody", ~label="a refresh finds nobody, as the page thought");
+  let* () = BrowserTestUtils.sleep(2000);
+  let* text = read(first, "inbox");
+  let* () = check("and leaves alone what the page opened while it loaded",
+    count(text, "[news open]") == 1, ~details=text);
   let* () = Playwright.click(first, "#ada");
   let* () = opened(~channel="inbox-ada", first, ~times=1, 100);
   let* second = visit(context, site ++ "/");
@@ -152,6 +198,9 @@ let same_user_again = browser => {
   let* () = opened(~channel="inbox-ada", second, ~times=2, 100);
   let* () = Playwright.click(first, "#out");
   let* () = opened(second, ~times=3, 100);
+  /* This one was never lost, and is nobody's all the same. */
+  let* () = Playwright.click(second, "#later");
+  let* () = opened(~channel="later news", second, ~times=1, 100);
   let* () = Playwright.click(first, "#ada");
   let* () = opened(~channel="inbox-ada", first, ~times=2, 100);
   let* text = read(second, "inbox");
@@ -160,10 +209,40 @@ let same_user_again = browser => {
   let* () = Playwright.click(second, "#refresh");
   let* () = opened(~channel="inbox-ada", second, ~times=3, 100);
   let* () = check("a refresh makes them hers", true);
-  let* () = Playwright.click(second, "#refresh");
+  let* () = opened(~channel="later inbox-ada", second, ~times=1, 100);
+  let* () = check("also one that opened while nobody was signed in", true);
+  let* () = refresh(second, "ada");
   let* () = BrowserTestUtils.sleep(2000);
   let* text = read(second, "inbox");
-  let* () = check("and the next one leaves them alone", count(text, "[news open]") == 4, ~details=text);
+  let* () = check("and the next one leaves them alone",
+    count(text, "[news open]") == 4 && count(text, "[later news open]") == 2, ~details=text);
+  /* She signs out when the server has already answered the second tab, and the
+     tab has yet to read it. */
+  let* asked = hold(second, "/auth/session");
+  let* signing_out = hold(first, "/auth/sign-out");
+  let* text = read(first, "inbox");
+  let news = count(text, "[news open]");
+  let* () = Playwright.click(second, "#refresh");
+  let* () = asked.answered;
+  let* () = Playwright.click(first, "#out");
+  let* () = signing_out.answered;
+  /* Every socket of the two tabs has to be lost before an answer arrives. */
+  let* () = opened(second, ~times=5, 100);
+  let* () = opened(~channel="later news", second, ~times=3, 100);
+  let* () = opened(first, ~times=news + 1, 100);
+  asked.let_go();
+  signing_out.let_go();
+  let* () = opened(first, ~times=news + 2, 100);
+  let* () = refresh(first, "nobody");
+  let* () = BrowserTestUtils.sleep(2000);
+  let* text = read(first, "inbox");
+  let* () = check("a refresh after her own sign-out leaves the sockets alone",
+    count(text, "[news open]") == news + 2, ~details=text);
+  let* () = Playwright.click(first, "#ada");
+  let* () = opened(~channel="inbox-ada", first, ~times=3, 100);
+  let* () = Playwright.click(second, "#refresh");
+  let* () = opened(~channel="inbox-ada", second, ~times=4, 100);
+  let* () = check("an answer from before a loss does not settle it", true);
   Playwright.closeContext(context);
 };
 

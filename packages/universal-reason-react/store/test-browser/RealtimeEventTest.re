@@ -3,9 +3,34 @@
 module Mux = RealtimeClientMultiplexed.Multiplexed;
 module Socket = RealtimeClient.Socket;
 
+/* Opens a connection without any network. It takes frames if there is a
+   [send]. */
+[@mel.obj]
+external fakeSocket:
+  (~readyState: int, ~send: string => unit, ~close: unit => unit, unit) => WebSocket.t = "";
+let openOn = (~send=?, state: Socket.multiplexed_state) => {
+  Socket.disposeState(state);
+  let now = Js.Date.now();
+  let live: Socket.live = {
+    wire: {
+      socket: fakeSocket(
+        ~readyState=Option.is_some(send) ? 1 : 0,
+        ~send=Option.value(send, ~default=_ => ()),
+        ~close=() => (), (),
+      ),
+      unlisten: () => (),
+    },
+    ping: Socket.setInterval(() => (), 60000),
+    lastPing: now,
+    lastPong: now,
+  };
+  state.phase = Open(live);
+  live;
+};
+
 let make = () => {
   let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
-  mux.owner.isConnecting = true;
+  openOn(mux.owner)->ignore;
   mux;
 };
 
@@ -82,7 +107,7 @@ let delivery = () => {
   );
 };
 
-let revisions = testWire => {
+let revisions = () => {
   let mux = make();
   let receive = Socket.receiveFrame(mux.owner);
   let writes = ref([||]);
@@ -91,7 +116,7 @@ let revisions = testWire => {
   let note = (kind, _) => log := log^ ++ kind;
   let _ = subscribe(~patch=note("p"), ~custom=note("c"), ~snapshot=note("s"), mux);
   let _ = subscribe(~patch=_ => (), mux);
-  mux.owner.websocket = Some(testWire(~readyState=1, ~send, ~close=() => (), ()));
+  openOn(~send, mux.owner)->ignore;
   let snapshot = n => frame(~revision=n, "snapshot", None);
   let patch = n => frame(~revision=n, "patch", Some(UUID.make()));
   let base = 2147483647.;

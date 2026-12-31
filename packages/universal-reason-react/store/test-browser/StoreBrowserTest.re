@@ -922,14 +922,26 @@ module Socket = RealtimeClient.Socket;
 
 module Mux = RealtimeClientMultiplexed.Multiplexed;
 
+let openOn = RealtimeEventTest.openOn;
+let isOpen = (mux: Mux.t) =>
+  switch (mux.owner.phase) {
+  | Open(_) => true
+  | _ => false
+  };
+let isClosed = (mux: Mux.t) =>
+  switch (mux.owner.phase) {
+  | Closed => true
+  | _ => false
+  };
+
 let testSharedOwner = () => {
   let make = () => Mux.make(~eventUrl="/demo/_events", ~baseUrl="https://test.invalid");
   let owner = make();
   let independent = make();
-  /* Hold the probe open without starting network I/O. Exercise the public
-     subscriptions, real decoder, owner teardown and late-close guards. */
-  owner.owner.isConnecting = true;
-  independent.owner.isConnecting = true;
+  /* Open without any network I/O. Exercise the public subscriptions, real
+     decoder, owner teardown and late-close guards. */
+  let live = openOn(owner.owner);
+  openOn(independent.owner)->ignore;
   Mux.setManual(owner);
   let updates = ref(0);
   let snapshots = ref(0);
@@ -946,33 +958,32 @@ let testSharedOwner = () => {
   let table = subscribe(owner, "seat:table");
   let query = subscribe(owner, "history");
   let _ = subscribe(independent, "history");
-  owner.owner.connectionState.last_pong = 0.;
+  live.lastPong = 0.;
   Socket.receiveFrame(owner.owner, "malformed");
   Socket.receiveFrame(owner.owner, {|{"type":"batch","messages":[
     {"type":"snapshot","channel":"table","payload":{}},
     {"type":"patch","channel":"history","payload":{}},
     {"type":"ack","channel":"table","actionId":"1","status":"ok"}
   ]}|});
-  let silent = owner.owner.connectionState.last_pong == 0.;
+  let silent = live.lastPong == 0.;
   Socket.receiveFrame(owner.owner, {|{ "type" : "pong" }|});
-  let heartbeat = silent && owner.owner.connectionState.last_pong > 0.
+  let heartbeat = silent && live.lastPong > 0.
     && !Socket.heartbeatExpired(15000., 0.) && Socket.heartbeatExpired(20000., 0.);
   Mux.unsubscribe(owner, table);
   Mux.unsubscribe(owner, table);
-  let peerSurvived = !owner.owner.isClosing && Hashtbl.length(owner.handles) == 1;
+  let peerSurvived = isOpen(owner) && Hashtbl.length(owner.handles) == 1;
   Socket.receiveFrame(owner.owner, {|{"type":"snapshot","channel":"table","payload":{}}|});
   Socket.receiveFrame(owner.owner, {|{"type":"patch","channel":"history","payload":{}}|});
   Socket.disconnected(owner.owner, 4001);
   Socket.disconnected(owner.owner, 1006);
-  let isolated = !independent.owner.isClosing && owner.owner.closeCode == 4001
-    && owner.owner.reconnectTimeoutId == None && owner.owner.probe.canceled;
+  let isolated = isOpen(independent) && owner.owner.closeCode == 4001 && isClosed(owner);
   Mux.unsubscribe(owner, query);
   Mux.dispose(owner);
   Mux.dispose(independent);
   BrowserTestUtils.assertTrue(
     ~label="Scoped subscriptions survive peer release and disconnect once",
     snapshots^ == 1 && updates^ == 2 && acks^ == 0 && closes^ == 1
-    && heartbeat && peerSurvived && isolated && independent.owner.probe.canceled,
+    && heartbeat && peerSurvived && isolated && isClosed(independent),
     ~details="Heartbeat, channel fanout, isolation, or manual close policy regressed",
   );
 };
@@ -1117,16 +1128,11 @@ module PrivateProbe = StoreOffline.Synced.MakeWithPolicy({
     action == "invalid" ? failwith("cannot encode") : ProbeSchema.action_to_json(action);
 });
 
-/* A typed stand-in for just the browser socket. Exercise the actual
-   dispatcher, frame writer, acknowledgement handling and close path. */
-[@mel.obj]
-external testWire: (~readyState: int, ~send: (string => unit), ~close: (unit => unit), unit) => WebSocket.t = "";
-
 [@mel.get] external aborted: Socket.signal => bool = "aborted";
 
 let testReopenedBatch = () => {
   let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
-  mux.owner.isConnecting = true;
+  openOn(mux.owner)->ignore;
   let subscribe = onSnapshot => Mux.subscribe(
     ~channel="table", ~onSnapshot, ~onAck=(_, _, _) => (),
     ~onPatch=(~payload as _, ~timestamp as _) => (), mux,
@@ -1138,24 +1144,28 @@ let testReopenedBatch = () => {
     subscribe(_ => incr(seen))->ignore;
   });
   release := () => Mux.unsubscribe(mux, first);
-  mux.owner.probe.delay = 8000;
+  mux.owner.readyDelay = 8000;
   let frame = {|{"type":"snapshot","channel":"table","payload":{}}|};
   Socket.receiveFrame(mux.owner, {|{"type":"batch","messages":[|} ++ frame ++ "," ++ frame ++ "]}");
   Socket.receiveFrame(mux.owner, frame);
-  let probe = mux.owner.probe;
-  let signal = Socket.signal(probe.controller);
-  let reopening = !aborted(signal) && probe.delay == 8000;
+  let signal =
+    switch (mux.owner.phase) {
+    | Connecting({controller, _}) => Some(Socket.signal(controller))
+    | _ => None
+    };
+  let isAborted = () => Option.fold(~none=false, ~some=aborted, signal);
+  let reopening = Option.is_some(signal) && !isAborted() && mux.owner.readyDelay == 8000;
   Mux.dispose(mux);
   BrowserTestUtils.assertTrue(
     ~label="Reopening discards the old batch and disposal aborts the replacement probe",
-    seen^ == 1 && reopening && aborted(signal),
+    seen^ == 1 && reopening && isAborted(),
     ~details="Stale delivery, reset backoff or a leaked readiness request",
   );
 };
 
 let testAckRouting = () => {
   let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
-  mux.owner.isConnecting = true;
+  openOn(mux.owner)->ignore;
   let received = ref([||]);
   let subscribe = channel => Mux.subscribe(
     ~channel,
@@ -1170,7 +1180,7 @@ let testAckRouting = () => {
   let _ = subscribe("history");
   let writes = ref([||]);
   let send = frame => writes := (writes^)->Js.Array.concat(~other=[|frame|]);
-  mux.owner.websocket = Some(testWire(~readyState=1, ~send, ~close=() => (), ()));
+  openOn(~send, mux.owner)->ignore;
   let id = "019ebb8d-9185-74d6-a7b7-ed347907b650";
   let action = ProbeSchema.action_to_json("change");
   let sent = Mux.sendMutation(~subscription=first, ~actionId=id, ~action, mux);
@@ -1245,7 +1255,7 @@ let testPrivateOnline = () => {
   });
   let mux = Mux.make(~eventUrl="/_events", ~baseUrl="https://test.invalid");
   Mux.setManual(mux);
-  mux.owner.isConnecting = true;
+  openOn(mux.owner)->ignore;
   let origin = Mux.subscribeChecked(
     ~channel="seat:table",
     ~onClose=P.stopCommands,
@@ -1273,7 +1283,7 @@ let testPrivateOnline = () => {
       };
     };
   };
-  mux.owner.websocket = Some(testWire(~readyState=1, ~send, ~close=() => (), ()));
+  openOn(~send, mux.owner)->ignore;
   let rejected = promise => promise |> then_(_ => resolve(false)) |> catch(_ => resolve(true));
   let dispatch = () => P.dispatchForMutation("bet");
   let snapshot = (revision, value) =>
@@ -1291,7 +1301,7 @@ let testPrivateOnline = () => {
   patch(4.);
   let blocked = rejected(dispatch());
   let protected = confirmed^ == "90" && writes^ == 0 && Mux.needsSnapshot(origin)
-    && !mux.owner.isClosing;
+    && isOpen(mux);
   let immediate = ref(None);
   onPrivateConfirmation := state =>
     if (state == "100" && confirmed^ == state) {immediate := Some(dispatch())};
@@ -1672,7 +1682,7 @@ let run = () => {
   |> then_(_ => testReopenedBatch())
   |> then_(_ => testAckRouting())
   |> then_(_ => RealtimeEventTest.delivery())
-  |> then_(_ => RealtimeEventTest.revisions(testWire))
+  |> then_(_ => RealtimeEventTest.revisions())
   |> then_(_ => RealtimeEventTest.eviction())
   |> then_(_ => testPrivateOnline())
   |> then_(_ => testSettlementDisposal())
