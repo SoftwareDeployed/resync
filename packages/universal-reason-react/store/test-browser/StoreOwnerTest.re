@@ -169,5 +169,33 @@ let transport = () => {
   Owner.retire(retryOwner);
   Owner.retire(stalledOwner);
   check(ended^ == 2 && idle(retry) && idle(stalled), "opening and readiness retirement");
+  /* The browser has another session. What comes back by itself connects
+     again; a private seat would not, so its connection stays as it is. */
+  let listed = owner();
+  let seated = owner();
+  let list = Owner.borrow(listed);
+  let seat = Owner.borrow(seated);
+  let _ = subscribe(~channel="list", list);
+  let _ = subscribe(~channel="seat", ~recovery=Manual, seat);
+  let _ = subscribe(~channel="beside", seat);
+  let* before = wait("two connections", s => s.active == 2);
+  let kept = seat.owner.websocket;
+  Socket.reconnect(~all=true);
+  let* again = wait("a new connection", s =>
+    s.upgrades == before.upgrades + 1 && selects(s, before.upgrades + 1) == [|"list"|]
+  );
+  check(again.active == 2 && seat.owner.websocket === kept, "the wrong connection opened again");
+  let current = list.owner.websocket;
+  Socket.reconnect(~all=false);
+  check(list.owner.websocket === current, "connected again without a reason");
+  let* () = send(before.upgrades + 1);
+  let* _ = wait("a lost connection", s => s.upgrades == before.upgrades + 2 && s.active == 2);
+  let current = list.owner.websocket;
+  Socket.reconnect(~all=false);
+  check(list.owner.websocket !== current, "kept a connection that had been lost");
+  Owner.retire(listed);
+  Owner.retire(seated);
+  check(idle(list) && idle(seat) && Array.length(Js.Set.toArray(Socket.subscribed)) == 0,
+    "a released connection is remembered");
   resolve();
 };

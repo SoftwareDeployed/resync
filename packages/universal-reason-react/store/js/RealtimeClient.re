@@ -379,6 +379,9 @@ module Socket = {
   /* Global websocket state per URL combination */
   let globalStatesRef: ref(Js.Dict.t(multiplexed_state)) = ref(Js.Dict.empty());
 
+  /* Every connection that somebody is subscribed on, whoever owns it. */
+  let subscribed: Js.Set.t(multiplexed_state) = Js.Set.make();
+
   /* Store owners are explicitly shared with queries, never pooled across
      authenticated scopes. Only legacy standalone queries use the URL map. */
   let createOwner = (~key, ~eventUrl, ~baseUrl) => {
@@ -734,6 +737,7 @@ module Socket = {
 
   /* Close websocket if no active subscriptions */
   let release = state => {
+    subscribed->Js.Set.delete(~value=state)->ignore;
     disposeState(state);
     switch (Js.Dict.get(globalStatesRef.contents, state.key)) {
     | Some(current) when current === state => deleteState(globalStatesRef.contents, state.key)->ignore
@@ -1004,6 +1008,7 @@ module Socket = {
       channelId,
       existing->Js.Array.concat(~other=[|callbacks|]),
     );
+    subscribed->Js.Set.add(~value=state)->ignore;
 
     let handle = {
       channel: subscription,
@@ -1071,18 +1076,29 @@ module Socket = {
       ~onAck, ~eventUrl, ~baseUrl, ~owner?, (),
     );
 
-  /* A socket stays whoever its cookies said when it opened. Open the shared
-     ones again: all of them after the cookies changed, and otherwise those
-     that lost their connection since the last time. The cookies may have
-     changed and changed back while they opened. Private sessions carry their
-     own credential and are left alone. */
+  /* Whether everything on a connection comes back by itself after it closed.
+     A store with the PrivateOnline policy does not, with or without a private
+     session. */
+  let recovers = state =>
+    !state.manual
+    && !Js.Dict.values(state.subscriptions)->Js.Array.some(~f=callbacks =>
+         activeCallbacks(callbacks)->Js.Array.some(~f=callback => callback.recovery == Manual)
+       );
+
+  /* A socket stays whoever its cookies said when it opened. Open them again:
+     all of them after the cookies changed, and otherwise those that lost
+     their connection since the last time. The cookies may have changed and
+     changed back while they opened. A connection that carries a store which
+     would not come back is left alone, with everything on it. */
   let reconnect = (~all) =>
-    Js.Dict.values(globalStatesRef.contents)->Js.Array.forEach(~f=state => {
-      if ((all || state.interrupted) && (state.isConnecting || Option.is_some(state.websocket))) {
-        disconnected(state, 1000);
-      };
-      state.interrupted = false;
-    });
+    Js.Set.toArray(subscribed)
+    ->Js.Array.filter(~f=recovers)
+    ->Js.Array.forEach(~f=state => {
+        if ((all || state.interrupted) && (state.isConnecting || Option.is_some(state.websocket))) {
+          disconnected(state, 1000);
+        };
+        state.interrupted = false;
+      });
 
   let sendAction = (~handle: connection_handle, ~actionId: string, ~action: StoreJson.json) =>
     handle.sendWrite(~actionId, ~sequence=None, ~action);
