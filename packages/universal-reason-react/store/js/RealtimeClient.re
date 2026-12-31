@@ -1089,16 +1089,19 @@ module Socket = {
      all of them after the cookies changed, and otherwise those that lost
      their connection since the last time. The cookies may have changed and
      changed back while they opened. A connection that carries a store which
-     would not come back is left alone, with everything on it. */
+     would not come back is left alone, with everything on it. That is asked
+     of each one in its turn, because closing one can add such a store to the
+     next. */
   let reconnect = (~all) =>
     Js.Set.toArray(subscribed)
-    ->Js.Array.filter(~f=recovers)
-    ->Js.Array.forEach(~f=state => {
-        if ((all || state.interrupted) && (state.isConnecting || Option.is_some(state.websocket))) {
-          disconnected(state, 1000);
-        };
-        state.interrupted = false;
-      });
+    ->Js.Array.forEach(~f=state =>
+        if (recovers(state)) {
+          if ((all || state.interrupted) && (state.isConnecting || Option.is_some(state.websocket))) {
+            disconnected(state, 1000);
+          };
+          state.interrupted = false;
+        }
+      );
 
   let sendAction = (~handle: connection_handle, ~actionId: string, ~action: StoreJson.json) =>
     handle.sendWrite(~actionId, ~sequence=None, ~action);

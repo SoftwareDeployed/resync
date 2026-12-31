@@ -197,5 +197,29 @@ let transport = () => {
   Owner.retire(seated);
   check(idle(list) && idle(seat) && Array.length(Js.Set.toArray(Socket.subscribed)) == 0,
     "a released connection is remembered");
+  /* The end of one connection can change the next one. Here somebody takes a
+     seat on it, which has to stay. */
+  let* _ = wait("no connection", s => s.active == 0);
+  let first = owner();
+  let second = owner();
+  let leaving = Owner.borrow(first);
+  let staying = Owner.borrow(second);
+  let closed = ref(0);
+  let lost = ref(0);
+  let _ = subscribe(~channel="first", ~onClose=() => {
+    incr(closed);
+    if (closed^ == 1) {
+      let _ = subscribe(~channel="late seat", ~recovery=Manual, ~onClose=() => incr(lost), staying);
+      ();
+    };
+  }, leaving);
+  let _ = subscribe(~channel="second", staying);
+  let* _ = wait("two connections again", s => s.active == 2);
+  let kept = staying.owner.websocket;
+  Socket.reconnect(~all=true);
+  check(closed^ == 1, "the first connection was not closed");
+  check(staying.owner.websocket === kept && lost^ == 0, "closed a seat that was taken meanwhile");
+  Owner.retire(first);
+  Owner.retire(second);
   resolve();
 };
