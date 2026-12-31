@@ -1,7 +1,7 @@
 {
   "packages": [
     {
-      "source": "git:github.com/SoftwareDeployed/ocaml-ai-experiment@5a349cb4e758d62c6dab3d16edc0200c4a1cf2cf",
+      "source": "git:github.com/SoftwareDeployed/ocaml-ai-experiment@9b3a1e2a98fb05fdac8203f7f61c85b5fc211975",
       "extensions": ["pi-extension/check.ts"]
     }
   ]
