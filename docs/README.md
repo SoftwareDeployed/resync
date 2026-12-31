@@ -79,7 +79,7 @@ After the basics are working, move to:
 
 - **[universal-reason-react/router](universal-reason-react.router.md)** - Shared nested routing for Dream and Reason React. Define routes once, use them everywhere.
 - **[universal-reason-react/store](universal-reason-react.store.md)** - Tilia-backed store authoring with SSR hydration, persistence, and real-time sync.
-- **[universal-reason-react/auth](universal-reason-react.auth.md)** - Sign-in state shared by server and client, and sign-in sessions for Dream servers with routes and guards (`AuthSession`).
+- **[universal-reason-react/auth](universal-reason-react.auth.md)** - Who is asking, for server and client, and sessions of users and guests on Dream servers with routes and guards (`AuthSession`).
 - **[universal-reason-react/components](universal-reason-react.components.md)** - Universal rendering helpers and shared components.
 - **[universal-reason-react/lucide-icons](universal-reason-react.lucide-icons.md)** - Universal Lucide icon rendering for server and client.
 - **[universal-reason-react/intl](universal-reason-react.intl.md)** - Universal internationalization library with `Intl.NumberFormatter` and `Intl.DateTimeFormatter` for both server (via ICU4C) and client (via native `Intl`).

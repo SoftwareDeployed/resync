@@ -1,5 +1,5 @@
 /* The realtime sockets of each session on this server. A socket keeps the
-   user it was opened with, so it has to end when the session does. */
+   user or guest it was opened with, so it has to end when the session does. */
 open Lwt.Syntax;
 
 let monotonic = SessionStore.monotonic;
@@ -17,9 +17,11 @@ type socket = {
   mutable close: option(int => unit),
 };
 
-type t = {
-  store: SessionStore.t,
+type t('who) = {
+  store: SessionStore.t('who),
   recheck: float,
+  /* Whether a session can come to last longer while its sockets are open. */
+  renewable: bool,
   sessions: Hashtbl.t(string, Hashtbl.t(int, socket)),
   mutable last_id: int,
 };
@@ -28,7 +30,13 @@ type t = {
    connects again, as whoever its cookie then says. */
 let session_ended = 4401;
 
-let create = (~store, ~recheck) => {store, recheck, sessions: Hashtbl.create(64), last_id: 0};
+let create = (~store, ~recheck, ~renewable) => {
+  store,
+  recheck,
+  renewable,
+  sessions: Hashtbl.create(64),
+  last_id: 0,
+};
 
 /* Comes before the lookup. A sign-out on this server has then either removed
    the session already, or finds the request here. */
@@ -90,6 +98,8 @@ let good_until = (t, {SessionStore.asked, ends, _}) => Float.min(ends, asked +. 
    an answer nobody can say that the session still exists, so the socket ends
    then too. */
 let rec keep_checking = (t, socket, {SessionStore.ends, _} as entry) => {
+  /* Only the store knows whether a renewable session has ended. */
+  let ends = t.renewable ? infinity : ends;
   let until = time => Lwt_unix.sleep(Float.max(0., time -. monotonic()));
   let* () = Lwt.pick([until(good_until(t, entry)), socket.over]);
   if (is_over(socket)) {

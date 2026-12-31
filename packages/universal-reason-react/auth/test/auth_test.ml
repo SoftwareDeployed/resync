@@ -39,14 +39,28 @@ let test_signal_returns_state () =
   let signal = Auth.signal auth in
   Alcotest.(check bool) "signal initially anonymous" false
     (match signal.StoreSignal.get () with
-     | Auth.Anonymous -> false
+     | Auth.Anonymous | Auth.Guest _ -> false
      | Auth.Authenticated _ -> true);
   let user = {Auth.id = "u4"; role = "surgeon"} in
   Auth.set_state auth (Auth.Authenticated user);
   Alcotest.(check bool) "signal reflects update" true
     (match signal.StoreSignal.get () with
-     | Auth.Anonymous -> false
+     | Auth.Anonymous | Auth.Guest _ -> false
      | Auth.Authenticated _ -> true)
+
+let test_guest_is_not_signed_in () =
+  let auth = Auth.make ~initial:(Auth.Guest { Auth.id = "guest-1" }) () in
+  let id () = Auth.id_of (Auth.state auth) in
+  Alcotest.(check bool) "not signed in" false (Auth.is_authenticated auth);
+  Alcotest.(check bool) "no user" true (Auth.user auth = None);
+  Alcotest.(check bool) "no role" false (Auth.has_role auth "");
+  Alcotest.(check bool) "but a guest" true (Auth.guest auth <> None);
+  Alcotest.(check (option string)) "with an id" (Some "guest-1") (id ());
+  Auth.set_state auth (Auth.Authenticated { Auth.id = "u1"; role = "admin" });
+  Alcotest.(check bool) "a user is no guest" true (Auth.guest auth = None);
+  Alcotest.(check (option string)) "and has an id too" (Some "u1") (id ());
+  Auth.set_state auth Auth.Anonymous;
+  Alcotest.(check (option string)) "nobody has none" None (id ())
 
 let () =
   Alcotest.run "auth"
@@ -59,5 +73,6 @@ let () =
           Alcotest.test_case "update" `Quick test_update;
           Alcotest.test_case "has_role when anonymous" `Quick test_has_role_when_anonymous;
           Alcotest.test_case "signal returns state" `Quick test_signal_returns_state;
+          Alcotest.test_case "a guest is not signed in" `Quick test_guest_is_not_signed_in;
         ] );
     ]

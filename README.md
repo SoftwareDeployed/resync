@@ -81,7 +81,7 @@ The packages in this monorepo are meant to be used together to build a universal
 - `packages/universal-reason-react/intl` gives you a universal API for calling JavaScript Intl API from native OCaml and JS using ocaml-icu4c under the hood.
 - `packages/universal-reason-react/router` gives you one route tree for Dream and the browser, including SSR entrypoints.
 - `packages/universal-reason-react/store` gives you the Tilia-backed store authoring model, hydration, persistence, and realtime sync.
-- `packages/universal-reason-react/auth` gives you sign-in state shared by server and client, sign-in sessions for a Dream server, and sign-in calls from the browser. See [docs/universal-reason-react.auth.md](docs/universal-reason-react.auth.md).
+- `packages/universal-reason-react/auth` tells server and client who is asking (a stranger, a guest or a user), keeps their sessions on a Dream server, and signs in and out from the browser. See [docs/universal-reason-react.auth.md](docs/universal-reason-react.auth.md).
 - `packages/universal-reason-react/lucide-icons` keeps SVG icon rendering consistent across server and client.
 - `packages/reason-realtime/dream-middleware` exposes the Dream websocket endpoint and middleware plumbing.
 - `packages/reason-realtime/pgnotify-adapter` turns PostgreSQL `LISTEN/NOTIFY` into realtime events that can feed the store.

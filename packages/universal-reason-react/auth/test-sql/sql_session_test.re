@@ -339,6 +339,138 @@ let exercise = (~strict, url) => {
   check("which a sign-in does", "ada", users());
 };
 
+/* A browser that keeps several cookies, for guests. */
+let visit = (~body="", ~headers=[], jar, app, method_, target) => {
+  let cookies = String.concat("; ", List.map(((name, value)) => name ++ "=" ++ value, jar^));
+  let headers =
+    [("Host", host), ("Origin", "http://" ++ host), ...headers]
+    @ (cookies == "" ? [] : [("Cookie", cookies)]);
+  let* response = app(Dream.request(~method_, ~target, ~headers, body));
+  List.iter(
+    header => {
+      let pair = List.hd(String.split_on_char(';', header));
+      let at = String.index(pair, '=');
+      let name = String.sub(pair, 0, at);
+      let value = String.sub(pair, at + 1, String.length(pair) - at - 1);
+      let others = List.remove_assoc(name, jar^);
+      jar := value == "" ? others : [(name, value), ...others];
+    },
+    Dream.headers(response, "Set-Cookie"),
+  );
+  Lwt.return(response);
+};
+
+/* Guests: rows of their own, which leave nothing behind. */
+let guests = url => {
+  let failing = ref(false) and moves = ref([]);
+  let server = () => {
+    let events =
+      Middleware.create(
+        ~adapter=Adapter.pack((module Adapter_stub), ()),
+        ~resolve_subscription=(_, channel) => Lwt.return_some(channel),
+        ~load_snapshot=(_, _) => Lwt.return("null"),
+        (),
+      );
+    let session =
+      AuthSession.middleware(
+        ~store=AuthSession.Sql,
+        ~recheck=0.2,
+        ~guests=
+          (_, guest, user) =>
+            if (failing^) {
+              Lwt.fail_with("the move failed");
+            } else {
+              moves := [guest.Auth.id ++ " to " ++ user.Auth.id, ...moves^];
+              Lwt.return_unit;
+            },
+        (),
+      );
+    Dream.sql_pool(
+      url,
+      Dream.router([
+        Dream.scope("/", [session], AuthSession.routes(~sign_in=identify, ()) @ [
+          Dream.post("/keep", request =>
+            Lwt.bind(AuthSession.continue_as_guest(request), id => Dream.respond(id))
+          ),
+          Dream.get("/who", request =>
+            Dream.respond(Option.value(Auth.id_of(AuthSession.state(request)), ~default="nobody"))
+          ),
+          Middleware.route("/_events", events),
+        ]),
+      ]),
+    );
+  };
+  let run = (~body=?, jar, app, method_, target) =>
+    Lwt_main.run(Lwt.bind(visit(~body?, jar, app, method_, target), Dream.body));
+  let who = (jar, app) => run(jar, app, `GET, "/who");
+  let outcome = run =>
+    switch (run()) {
+    | exception (Failure(message)) => message
+    | exception (Caqti_error.Exn(_)) => "error"
+    | answer => answer
+    };
+  let rows = () => ask(url, "SELECT count(*)::text FROM resync_guest");
+  let users = () =>
+    ask(url, "SELECT (SELECT count(*) FROM resync_session)::text || ' ' || (SELECT count(*) FROM resync_session_user)");
+  execute(url, "DELETE FROM resync_session");
+  execute(url, "DELETE FROM resync_session_user");
+
+  let first = server() and second = server();
+  let tab = ref([]);
+  check("a stranger", "nobody", who(tab, first));
+  check("is not a row", "0", rows());
+  let id = run(tab, first, `POST, "/keep");
+  let token = List.assoc("resync.session.guest", tab^);
+  check(
+    "a guest is one, with a hash of the token",
+    Digestif.SHA256.(to_hex(digest_string("resync.session.guest=" ++ token))) ++ " " ++ id,
+    ask(url, "SELECT concat_ws(' ', token_hash, guest_id) FROM resync_guest"),
+  );
+  let days = () =>
+    ask(url, "SELECT round(extract(epoch FROM expires_at - now()) / 86400)::int::text FROM resync_guest");
+  check("for 90 days", "90", days());
+  check("another server knows the guest", id, who(tab, second));
+  execute(url, "UPDATE resync_guest SET expires_at = now() + interval '3 days'");
+  check("continuing keeps the id", id, run(tab, second, `POST, "/keep"));
+  check("and starts the 90 days again", "90 1", days() ++ " " ++ rows());
+  check("nothing of it is a user's", "0 0", users());
+
+  let ws = {
+    let response = Lwt_main.run(visit(~headers=[("Upgrade", "websocket")], tab, second, `GET, "/_events"));
+    closed(Option.get(Dream_pure.Message.get_websocket(response)));
+  };
+  wait(0.5);
+  check("the guest's socket stays open", "true", still_open(ws));
+  failing := true;
+  check("a sign-in whose move fails", "the move failed",
+    outcome(() => run(~body="ada", tab, first, `POST, "/auth/sign-in")));
+  check("leaves no session", "0", ask(url, "SELECT count(*)::text FROM resync_session"));
+  check("and the guest", id, who(tab, first));
+  failing := false;
+  let copy = ref(tab^);
+  ignore(run(~body="ada", tab, first, `POST, "/auth/sign-in"));
+  check("then the guest is ada", "ada", who(tab, second));
+  check("her things moved once", id ++ " to ada", String.concat(", ", moves^));
+  check("the guest's row is gone", "0", rows());
+  check("a copy of the cookie is nobody", "nobody", who(copy, second));
+  check("the socket on the other server closes", "4401", closing(ws));
+
+  let tab = ref([]);
+  ignore(run(tab, first, `POST, "/keep"));
+  execute(url, "ALTER TABLE resync_guest RENAME TO moved");
+  check("no answer from the database", "error", outcome(() => who(tab, first)));
+  execute(url, "ALTER TABLE moved RENAME TO resync_guest");
+  execute(url, "UPDATE resync_guest SET expires_at = now() - interval '1 second'");
+  check("an expired guest", "nobody", who(tab, first));
+  let next = run(tab, first, `POST, "/keep");
+  check("comes back as another one", "true", string_of_bool(next != id && who(tab, first) == next));
+  check("the expired row waits for a sweep", "2", rows());
+  ignore(run(ref([]), server(), `POST, "/keep"));
+  check("which a new guest does", "2", rows());
+  check("guests leave no trace among the users", "1",
+    ask(url, "SELECT count(*)::text FROM resync_session_user"));
+};
+
 let () = {
   let given =
     switch (Sys.getenv_opt("AUTH_TEST_DB_URL")) {
@@ -369,6 +501,7 @@ let () = {
       |> String.split_on_char(';')
       |> List.iter(statement => if (String.trim(statement) != "") {execute(url, statement)});
       exercise(~strict, url);
+      guests(url);
     },
   );
   Printf.printf("sql session store: %d checks passed\n", checks^);

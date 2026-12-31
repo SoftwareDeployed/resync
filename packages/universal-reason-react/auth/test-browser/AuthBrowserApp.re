@@ -20,6 +20,7 @@ let show = (answer: result(Auth.auth_state, string)) => {
   note("who",
     switch (answer) {
     | Ok(Authenticated(user)) => user.id
+    | Ok(Guest(guest)) => guest.id
     | Ok(Anonymous) => "nobody"
     | Error(message) => message
     });

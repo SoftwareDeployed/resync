@@ -1,0 +1,25 @@
+; AuthPage for the server of the test. The browser has it from the directory
+; above.
+
+(library
+ (name auth_browser_page_native)
+ (modules AuthPage)
+ (wrapped false)
+ (libraries
+  melange-json-native
+  server-reason-react.js
+  server-reason-react.react
+  server-reason-react.reactDom
+  universal_reason_react_auth_native
+  universal_reason_react_router_native
+  universal_reason_react_store_native)
+ (preprocess
+  (pps
+   ppx_platform
+   server-reason-react.ppx
+   server-reason-react.melange_ppx
+   melange-json-native.ppx))
+ (modes native))
+
+(copy_files
+ (files ../AuthPage.re))
