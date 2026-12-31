@@ -136,3 +136,6 @@ dist
 # OCaml bisect_ppx coverage
 _coverage/
 *.coverage
+
+# Packages that pi installs from .pi/settings.json
+.pi/git/
