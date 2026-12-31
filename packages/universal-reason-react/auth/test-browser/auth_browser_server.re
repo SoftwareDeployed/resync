@@ -81,6 +81,7 @@ let page = {|<!doctype html><html><body>
 <p id="who"></p><p id="inbox"></p><p id="socket"></p>
 <button id="ada">ada</button><button id="bob">bob</button>
 <button id="out">out</button><button id="refresh">refresh</button>
+<button id="later">later</button>
 <script src="/app.js"></script></body></html>|};
 
 let sign_in = request =>

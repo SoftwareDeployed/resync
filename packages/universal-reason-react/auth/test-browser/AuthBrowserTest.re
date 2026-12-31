@@ -136,6 +136,12 @@ let same_user_again = browser => {
   let* context = Playwright.newContext(browser);
   let* first = visit(context, site ++ "/");
   let* () = opened(first, ~times=1, 100);
+  let* () = Playwright.click(first, "#refresh");
+  let* () = expect(first, "who", "nobody", ~label="a refresh finds nobody, as the page thought");
+  let* () = BrowserTestUtils.sleep(2000);
+  let* text = read(first, "inbox");
+  let* () = check("and leaves alone what the page opened while it loaded",
+    count(text, "[news open]") == 1, ~details=text);
   let* () = Playwright.click(first, "#ada");
   let* () = opened(~channel="inbox-ada", first, ~times=1, 100);
   let* second = visit(context, site ++ "/");
@@ -144,6 +150,9 @@ let same_user_again = browser => {
   let* () = opened(~channel="inbox-ada", second, ~times=2, 100);
   let* () = Playwright.click(first, "#out");
   let* () = opened(second, ~times=3, 100);
+  /* This one was never lost, and is nobody's all the same. */
+  let* () = Playwright.click(second, "#later");
+  let* () = opened(~channel="later news", second, ~times=1, 100);
   let* () = Playwright.click(first, "#ada");
   let* () = opened(~channel="inbox-ada", first, ~times=2, 100);
   let* text = read(second, "inbox");
@@ -152,10 +161,13 @@ let same_user_again = browser => {
   let* () = Playwright.click(second, "#refresh");
   let* () = opened(~channel="inbox-ada", second, ~times=3, 100);
   let* () = check("a refresh makes them hers", true);
+  let* () = opened(~channel="later inbox-ada", second, ~times=1, 100);
+  let* () = check("also one that opened while nobody was signed in", true);
   let* () = Playwright.click(second, "#refresh");
   let* () = BrowserTestUtils.sleep(2000);
   let* text = read(second, "inbox");
-  let* () = check("and the next one leaves them alone", count(text, "[news open]") == 4, ~details=text);
+  let* () = check("and the next one leaves them alone",
+    count(text, "[news open]") == 4 && count(text, "[later news open]") == 2, ~details=text);
   Playwright.closeContext(context);
 };
 

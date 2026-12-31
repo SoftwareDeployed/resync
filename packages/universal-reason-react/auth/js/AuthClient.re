@@ -93,7 +93,7 @@ let call = (~verb, ~url, ~headers, ~timeout, ~body, ~new_session, auth): answer 
            | (200, Some(state)) =>
              /* The realtime sockets of this page are still whoever it was
                 when they opened. */
-             RealtimeClient.Socket.reconnect(~all=new_session || state != Auth.state(auth));
+             RealtimeClient.Socket.sessionChecked(~changed=new_session || state != Auth.state(auth));
              Auth.set_state(auth, state);
              Ok(state);
            | (200, None) => Error("The server did not answer with a sign-in state")

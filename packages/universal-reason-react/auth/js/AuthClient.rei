@@ -10,10 +10,11 @@
     A realtime socket keeps whoever it was opened for. After a sign-in or a
     sign-out, and when another call finds somebody else, the sockets of this
     page connect again and their subscriptions start over, those of synced
-    stores included. So do those that lost their connection since the last
-    call, since they may have opened as somebody else. A store with the
-    [PrivateOnline] policy does not come back by itself, so its connection is
-    left to the application, with everything that shares it.
+    stores included. The first call that succeeds after a lost connection does
+    the same, even if it finds the same user: the session may have ended and
+    begun anew in another tab, and a socket opened in between is nobody's. A
+    store with the [PrivateOnline] policy does not come back by itself, so its
+    connection is left to the application, with everything that shares it.
 
     The browser sends the session cookie and the headers that show the request
     comes from this site. On the server these functions exist so shared code

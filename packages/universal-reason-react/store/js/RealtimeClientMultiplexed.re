@@ -106,8 +106,7 @@ module Multiplexed = {
      share this handle with other subscriptions. */
   let setManual = t => {
     if (t.owner.shared) {invalid_arg("Set recovery per subscription on a shared owner")};
-    t.owner.manual = true;
-    Socket.clearReconnectTimeout(t.owner);
+    Socket.setManual(t.owner);
     t.pending = [||];
   };
   let closeCode = t => t.owner.closeCode;
