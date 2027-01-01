@@ -853,6 +853,19 @@ let goneWhileAway = (~browser, ~baseUrl) => {
   let* gone = untoldChat(~known=fresh, "The page asks for the next one too");
   let _ = rows("DELETE FROM threads WHERE id = '" ++ gone ++ "'");
   let* () = isOpen("It goes on asking, and leaves a chat that goes before it was listed", fresh);
+
+  /* Now the last chat that is left goes, and it was never listed either. */
+  let _never = delay(line, isPatch(_, "\"INSERT\""));
+  let* last = untoldChat(~known=fresh, "The page asks for the last new chat");
+  let _ = rows("DELETE FROM threads WHERE id = '" ++ fresh ++ "'");
+  let* () = unlisted(fresh);
+  let* (before, _) = History.place(page);
+  let _ = rows("DELETE FROM threads WHERE id = '" ++ last ++ "'");
+  let* () = shows(page, "#start-page", "Start chatting");
+  let* (after, _) = History.place(page);
+  let* () =
+    check("The start page takes its place in the history", after == before,
+      ~details=string_of_int(after - before));
   line.receives = None;
   P.resolve();
 };

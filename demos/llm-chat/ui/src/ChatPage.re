@@ -504,9 +504,10 @@ module View = {
               |> ignore;
             } else {
               /* A chat that is gone leaves no entry to go back to, but one that was
-                 only missing from the list does. */
+                 only missing from the list does. If no chat is open, it is gone. */
               let go =
-                isInList(addressId) || wasMissing.current ? router.push : router.replace;
+                openId != "" && (isInList(addressId) || wasMissing.current)
+                  ? router.push : router.replace;
               go(
                 openId == ""
                   ? RouteHandles.Chat.path()
