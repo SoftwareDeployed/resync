@@ -43,7 +43,20 @@ router publishes the mount with its hydration state and resolves stylesheet,
 module and navigation URLs under it. Use `UniversalRouter.publicPath` for
 other root-relative resources, form actions, HTTP redirects and socket paths.
 Readiness probes target the sibling of the mounted `_events` endpoint.
-The mounted storefront expects the chat app under the sibling `llm-chat` path.
+The mounted storefront links to the chat app under the sibling `llm-chat` path.
+
+## Chat sessions
+
+The chat remembers each visitor as a guest, in a session cookie of its own. It
+no longer reads `X-Resync-Visitor`. Before you deploy it, apply
+[`sessions.sql`](../packages/universal-reason-react/auth/sql/sessions.sql) to its
+database. Then let the edge
+
+- pass the cookies whose names start with `__Host-llm-chat.session` to Dream, and
+  `Set-Cookie` back. They are valid for the whole host, so do not pass those of
+  other applications;
+- let `POST /start`, `POST /share/*`, `POST /shared/*/fork` and `POST /auth/*`
+  through.
 
 ## Poker WebSockets
 

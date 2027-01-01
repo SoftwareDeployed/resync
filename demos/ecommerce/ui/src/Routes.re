@@ -7,7 +7,7 @@ module StorefrontLayoutView = {
     | Some(_) =>
       <>
         children
-        <SupportChatWidget />
+        <SupportChatLink />
       </>
     | None => <NotFound />
     };

@@ -64,7 +64,16 @@ let run = () => {
                  |> then_(_ => BrowserTestUtils.assertNotContains(~label="No loading placeholder on initial load", ~unexpected="Loading", text))
                )
             /* The selected reservation unit controls the equipment's rate. */
-            |> then_(_ => page->Playwright.waitForSelector("#support-chat-toggle"))
+            |> then_(_ => page->Playwright.evaluateString("document.querySelector('#support-chat-link').href"))
+            |> then_(href =>
+                 BrowserTestUtils.assertTrue(
+                   ~label="Support links to the chat demo",
+                   href == "http://127.0.0.1:8897/",
+                   ~details=href,
+                 )
+               )
+            /* The count appears when React has taken over the page. */
+            |> then_(_ => page->Playwright.waitForSelector("text=Selected equipment (0)"))
             |> then_(_ => page->Playwright.check("#type_hour"))
             |> then_(_ => page->Playwright.waitForSelectorWithTimeout("#item-" ++ itemId ++ " >> text=$100.00", ~timeout=5000))
             |> then_(_ => BrowserTestUtils.textOrEmpty(page, "#item-" ++ itemId))

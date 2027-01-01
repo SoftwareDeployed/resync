@@ -13,13 +13,11 @@ demo's own SQL. The rest was read in the code.
 1. **Which accounts, if any?** Pull requests 1 to 5 need none. For 6 I recommend a
    provider such as GitHub over passwords of our own: nothing to store, no
    attempts to limit.
-2. **How does a chat begin?** Today a first visit creates a chat at once, also
-   for every bot. I recommend a **Start chatting** button. Typing at once is
-   possible, but then the first message has to survive a new page.
-3. **The shop's support widget** opens a socket to the chat server without being
-   anybody. It works locally only because all browsers share one identity there.
-   Deployed, it subscribes without the visitor's scope and is refused. Give it a
-   guest where shop and chat share a host, or replace it with a link?
+2. **How does a chat begin?** Decided: with a **Start chatting** button. Before, a
+   first visit created a chat at once, also for every bot.
+3. **The shop's support widget.** Decided: a link to the chat takes its place. The
+   widget opened a socket to the chat server without being anybody, which a
+   deployed chat refuses.
 
 ## Pull requests
 
@@ -28,7 +26,7 @@ demo's own SQL. The rest was read in the code.
 | 0 | `feat/auth-guests` | | guests in `AuthSession`, stores that connect again |
 | 1 | `resync/auth-routes` | 0 | sign-in routes in the route tree |
 | 2 | `poker/compose-ledger` | | `docker compose up poker-demo` starts again |
-| 3 | `llm-chat/sessions` | 1 | chats belong to a guest |
+| 3 | `feat/chat-guests` | 1 | chats belong to a guest |
 | 4 | `poker/seat-owner` | 1, 2 | a seat belongs to a guest |
 | 5 | `poker/your-tables` | 4 | come back to a table from a new tab |
 | 6 | `demos/accounts` | 3, 5 | guests sign in and keep their things |
@@ -63,42 +61,48 @@ never installs it, so the server stops with `Poker database request failed`
 
 ### 3. Chat: guests instead of the visitor header
 
-Today every local browser is the owner `local`. Deployed, a trusted proxy names
+Before, every local browser was the owner `local`. Deployed, a trusted proxy named
 the visitor in `X-Resync-Visitor`.
 
 Database:
 
-- [ ] Add `CHECK (owner_key <> '')` to the four tables with an owner. On a pooled
+- [x] Add `CHECK (owner_key <> '')` to the four tables with an owner. On a pooled
       connection that has served somebody, a write without an owner succeeds with
       an empty one, and every other stranger can read it (tried). Today the
       guard prevents that. With strangers let in, the table has to.
-- [ ] Apply `sessions.sql`. Drop the `local` case from `chat_channel`.
+- [x] Apply `sessions.sql`. Drop the `local` case from `chat_channel`.
 
 Server:
 
-- [ ] Put `AuthSession.middleware` with `~cookie:"llm-chat.session"` in place of
+- [x] Put `AuthSession.middleware` with `~cookie:"llm-chat.session"` into
       `Visitor.guard`. Take the assets out of that group, or every one costs a
       lookup.
-- [ ] Let `Visitor.owner` be SHA-256 of `llm-chat:` and the id from
+- [x] Let `Visitor.owner` be SHA-256 of `llm-chat:` and the id from
       `Auth.id_of`, or nothing for a stranger. Keep hashing: channel names hold
       only 26 characters of the owner, and plain ids that begin alike would share
       a channel (tried).
-- [ ] Refuse a stranger's subscription and mutation. `validate_mutation` runs
+- [x] Refuse a stranger's subscription and mutation. `validate_mutation` runs
       before the database is touched.
-- [ ] `GET /` creates nothing. A stranger, or a guest without chats, gets the start
+- [x] `GET /` creates nothing. A stranger, or a guest without chats, gets the start
       page. `POST /start`, same origin, continues as a guest, creates the chat and
       redirects to it.
-- [ ] Open a shared chat for strangers too. Forking one continues as a guest.
-- [ ] Send the hashed owner to the model as `X-Resync-Visitor`. It has the same
+- [x] Open a shared chat for strangers too. Forking one continues as a guest.
+- [x] Send the hashed owner to the model as `X-Resync-Visitor`. It has the same
       shape as today. Hash the ledger keys locally as well.
+
+Page:
+
+- [x] Keep the last chat until the server has deleted it. Before, its socket closed
+      first, so deleting the only chat never reached the server and the next visit
+      brought it back (tried).
 
 Tests:
 
-- [ ] Three scenarios open two pages with `browser.newPage`, which gives each page
+- [x] Three scenarios open two pages with `browser.newPage`, which gives each page
       its own cookies: cross-tab sync, UI create sync and deleting the active
       chat. Open both in one context.
-- [ ] The reconnection scenario inserts a row for `local`. Use the guest's owner.
-- [ ] New: two browsers never see each other's chats, a stranger's visit leaves
+- [x] The reconnection scenario inserts a row for `local`. Use the guest's owner.
+- [x] New: two browsers never see each other's chats, a stranger's visit leaves
       no row, a shared link opens and forks, a guest signs out.
 
 Chats are deleted 24 hours after they were created, so nothing is migrated. A

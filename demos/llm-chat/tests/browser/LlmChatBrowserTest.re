@@ -542,7 +542,7 @@ let installMalformedSendPromptLedger = () => {
 let removeMalformedSendPromptLedger = () => {
   execSql("DROP TABLE IF EXISTS _resync_actions_send_prompt");
   execSql(
-    "CREATE TABLE IF NOT EXISTS _resync_actions (action_id uuid PRIMARY KEY, mutation_name text NOT NULL, status text NOT NULL CHECK (status IN ('ok', 'failed')), processed_at timestamptz NOT NULL DEFAULT NOW(), error_message text)",
+    "CREATE TABLE IF NOT EXISTS _resync_actions (action_id text PRIMARY KEY, mutation_name text NOT NULL, status text NOT NULL CHECK (status IN ('ok', 'failed')), processed_at timestamptz NOT NULL DEFAULT NOW(), error_message text)",
   );
   execSql(
     "CREATE INDEX IF NOT EXISTS idx_resync_actions_lookup ON _resync_actions(action_id, mutation_name)",
@@ -713,13 +713,13 @@ let cleanup = (~browser, ~server, ~mock) => {
      );
 };
 
-let runThreadListAndInputScenario = (~browser, ~baseUrl) => {
+let runThreadListAndInputScenario = (~context, ~baseUrl) => {
   Js.log("Running thread list and input interaction scenario...");
-  browser
-  ->Playwright.newPage
+  context
+  ->Playwright.newPageInContext
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ => page->Playwright.waitForSelector("#thread-list"))
        |> then_(_ =>
             waitForSelectorText(
@@ -748,10 +748,10 @@ let runThreadListAndInputScenario = (~browser, ~baseUrl) => {
      );
 };
 
-let runMessageDisplayScenario = (~browser, ~threadUrl) => {
+let runMessageDisplayScenario = (~context, ~threadUrl) => {
   Js.log("Running message display scenario...");
-  browser
-  ->Playwright.newPage
+  context
+  ->Playwright.newPageInContext
   |> then_(page =>
        page
        ->Playwright.goto(threadUrl)
@@ -788,7 +788,7 @@ let runOllamaStreamingScenario = (~browser, ~baseUrl, ~mock) => {
   ->Playwright.newPage
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ =>
             page->Playwright.evaluateString(
               createThreadScript(~baseUrl, ~title="Strict Streaming Test"),
@@ -875,7 +875,7 @@ let runSseStreamingScenario = (~browser, ~baseUrl, ~mock) => {
   ->Playwright.newPage
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ =>
             page->Playwright.evaluateString(
               createThreadScript(~baseUrl, ~title="SSE Streaming Test"),
@@ -958,7 +958,7 @@ let runStreamErrorScenario = (~browser, ~baseUrl, ~mock) => {
   ->Playwright.newPage
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ =>
             page->Playwright.evaluateString(
               createThreadScript(~baseUrl, ~title="Stream Error Test"),
@@ -1025,17 +1025,17 @@ let rec waitForTabConvergence = (~pageA, ~pageB, ~prompt, ~label, ~attemptsLeft)
      );
 };
 
-let runCrossTabRealtimeSyncScenario = (~browser, ~baseUrl) => {
+let runCrossTabRealtimeSyncScenario = (~context, ~baseUrl) => {
   Js.log("Running cross-tab realtime sync scenario...");
   let prompt =
     "Please give a somewhat detailed multi-sentence answer about websocket streaming so the response is not too short.";
   let pageARef = ref(None);
-  browser
-  ->Playwright.newPage
+  context
+  ->Playwright.newPageInContext
   |> then_(pageA => {
        pageARef := Some(pageA);
        pageA
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ =>
             pageA->Playwright.evaluateString(
               createThreadScript(~baseUrl, ~title="Cross-tab Test"),
@@ -1047,8 +1047,8 @@ let runCrossTabRealtimeSyncScenario = (~browser, ~baseUrl) => {
             ->Playwright.goto(threadUrl)
             |> then_(_ => pageA->Playwright.waitForSelector("#prompt-input"))
             |> then_(_ =>
-                 browser
-                 ->Playwright.newPage
+                 context
+                 ->Playwright.newPageInContext
                  |> then_(pageB =>
                       pageB
                       ->Playwright.goto(threadUrl)
@@ -1179,7 +1179,7 @@ let runStreamingScrollScenario = (~browser, ~baseUrl) => {
   ->Playwright.newPage
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ =>
             page->Playwright.evaluateString(
               createThreadScript(~baseUrl, ~title="Streaming Scroll Stability Test"),
@@ -1279,7 +1279,7 @@ let runStreamingScrollOptOutScenario = (~browser, ~baseUrl) => {
   ->Playwright.newPage
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ =>
             page->Playwright.evaluateString(
               createThreadScript(~baseUrl, ~title="Streaming Scroll Opt Out Test"),
@@ -1357,7 +1357,7 @@ let runRootRedirectScenario = (~browser, ~baseUrl) => {
   ->Playwright.newPage
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ => page->Playwright.waitForSelector("#thread-list"))
        |> then_(_ => page->Playwright.evaluateString("window.location.href"))
        |> then_(firstUrl => {
@@ -1386,8 +1386,10 @@ let runThreadDeletionScenario = (~browser, ~baseUrl) => {
   ->Playwright.newPage
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
-       |> then_(_ => page->Playwright.waitForSelector("#thread-list"))
+       ->VisitorTest.startChat(~baseUrl)
+       /* A second chat, because without any the start page comes back. */
+       |> then_(_ => page->Playwright.click("#new-thread-button"))
+       |> then_(_ => page->Playwright.waitForSelector(".thread-item >> nth=1"))
        |> then_(_ =>
             waitForSelectorText(
               ~page,
@@ -1404,9 +1406,14 @@ let runThreadDeletionScenario = (~browser, ~baseUrl) => {
             )
           )
        |> then_(firstThreadId =>
-            page->Playwright.evaluateString(
-              "document.querySelectorAll('.thread-item').length.toString()"
+            VisitorTest.eventually("Thread deletion: second thread saved", () =>
+              VisitorTest.ownerOf(firstThreadId) != ""
             )
+            |> then_(_ =>
+                 page->Playwright.evaluateString(
+                   "document.querySelectorAll('.thread-item').length.toString()"
+                 )
+               )
             |> then_(countBefore =>
                  page->Playwright.click(".thread-delete-button")
                  |> then_(_ => BrowserTestUtils.sleep(800))
@@ -1439,7 +1446,7 @@ let runThreadDeletionScenario = (~browser, ~baseUrl) => {
                            let stillPresent = threadIdsAfterRefresh->includes(firstThreadId);
                            BrowserTestUtils.assertTrue(
                              ~label="Deleted thread id absent after refresh",
-                             !stillPresent,
+                             !stillPresent && VisitorTest.ownerOf(firstThreadId) == "",
                              ~details=
                                "Deleted thread id: " ++ firstThreadId ++ ", Found ids: " ++ threadIdsAfterRefresh,
                            );
@@ -1448,20 +1455,17 @@ let runThreadDeletionScenario = (~browser, ~baseUrl) => {
                            /* Prove websocket is still connected by creating a new thread */
                            Js.log("Creating new thread to prove websocket is alive...");
                            page->Playwright.click("#new-thread-button")
-                           |> then_(_ => BrowserTestUtils.sleep(800))
+                           |> then_(_ => page->Playwright.waitForSelector(".thread-item >> nth=1"))
                            |> then_(_ =>
                                 page->Playwright.evaluateString(
-                                  "document.querySelectorAll('.thread-item').length.toString()"
+                                  "(document.querySelector('.thread-item')?.id || '').replace('thread-item-', '')"
                                 )
                               )
-                           |> then_(countAfterCreate => {
-                                let count = int_of_string(countAfterCreate);
-                                BrowserTestUtils.assertTrue(
-                                  ~label="New thread created successfully over websocket",
-                                  count > 0,
-                                  ~details="Thread count after create: " ++ countAfterCreate,
-                                );
-                              })
+                           |> then_(newThreadId =>
+                                VisitorTest.eventually("New thread created successfully over websocket", () =>
+                                  VisitorTest.ownerOf(newThreadId) != ""
+                                )
+                              )
                            })
                     })
                )
@@ -1493,7 +1497,7 @@ let runDeleteInactiveThreadKeepsActiveScenario = (~browser, ~baseUrl) => {
   ->Playwright.newPage
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ => page->Playwright.waitForSelector("#thread-list"))
        |> then_(_ => page->Playwright.click("#new-thread-button"))
        |> then_(_ =>
@@ -1568,7 +1572,7 @@ let runDbSyncScenario = (~browser, ~baseUrl) => {
   ->Playwright.newPage
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ => page->Playwright.waitForSelector("#thread-list"))
        |> then_(_ =>
             waitForSelectorText(
@@ -1645,7 +1649,7 @@ let runDbCreateSyncScenario = (~browser, ~baseUrl) => {
   ->Playwright.newPage
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ => page->Playwright.waitForSelector("#thread-list"))
        |> then_(_ =>
             waitForSelectorText(
@@ -1701,18 +1705,18 @@ let runDbCreateSyncScenario = (~browser, ~baseUrl) => {
      })
 };
 
-let runUiCreateSyncScenario = (~browser, ~baseUrl) => {
+let runUiCreateSyncScenario = (~context, ~baseUrl) => {
   Js.log("Running UI create sync scenario...");
-  browser
-  ->Playwright.newPage
+  context
+  ->Playwright.newPageInContext
   |> then_(pageA =>
        pageA
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ => pageA->Playwright.waitForSelector("#thread-list"))
        |> then_(_ => pageA->Playwright.evaluateString("window.location.href"))
        |> then_(originalThreadUrl =>
-            browser
-            ->Playwright.newPage
+            context
+            ->Playwright.newPageInContext
             |> then_(pageB =>
                  pageB
                  ->Playwright.goto(originalThreadUrl)
@@ -1788,7 +1792,7 @@ let runMessageSyncScenario = (~browser, ~baseUrl) => {
   ->Playwright.newPage
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ => page->Playwright.waitForSelector("#thread-list"))
        |> then_(_ => page->Playwright.waitForSelector("#prompt-input"))
        |> then_(_ => page->Playwright.fill("#prompt-input", "Message sync test prompt"))
@@ -1848,7 +1852,7 @@ let runEmptyStateScenario = (~browser, ~baseUrl) => {
   browser
   ->Playwright.newPage
   |> then_(page => {
-       page->Playwright.goto(baseUrl ++ "/")
+       page->VisitorTest.startChat(~baseUrl)
        |> then_(_ => {
             let url = baseUrl ++ "/api/test/create-thread";
             let script =
@@ -1921,7 +1925,7 @@ let runDeleteAllThreadsScenario = (~browser, ~baseUrl) => {
   ->Playwright.newPage
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ => page->Playwright.waitForSelector("#thread-list"))
        |> then_(_ =>
             page->Playwright.evaluateString(
@@ -1932,9 +1936,9 @@ let runDeleteAllThreadsScenario = (~browser, ~baseUrl) => {
        |> then_(_ =>
             waitForSelectorText(
               ~page,
-              ~selector="#no-threads-state",
-              ~expected="No conversations yet",
-              ~label="Delete all threads: UI shows no conversations message",
+              ~selector="#start-page",
+              ~expected="Start chatting",
+              ~label="Delete all threads: the start page comes back",
               ~attemptsLeft=100,
             )
           )
@@ -1953,18 +1957,41 @@ let runDeleteAllThreadsScenario = (~browser, ~baseUrl) => {
      );
 };
 
-let runCrossTabDeleteActiveThreadScenario = (~browser, ~baseUrl) => {
+/* With [~another] chat both tabs go on with that one. Without it the start
+   page comes back. */
+let runCrossTabDeleteActiveThreadScenario = (~context, ~baseUrl, ~another) => {
   Js.log("Running cross-tab delete active thread scenario...");
-  browser
-  ->Playwright.newPage
+  context
+  ->Playwright.newPageInContext
   |> then_(pageA => {
        pageA
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ => pageA->Playwright.waitForSelector("#thread-list"))
+       |> then_(_ => readCurrentThreadId(pageA))
+       |> then_(firstId =>
+            if (another) {
+              pageA->Playwright.click("#new-thread-button")
+              |> then_(_ =>
+                   waitForThreadRouteChange(
+                     ~page=pageA,
+                     ~previousThreadId=firstId,
+                     ~label="Cross-tab delete: second thread route ready",
+                   )
+                 )
+              |> then_(_ => readCurrentThreadId(pageA))
+              |> then_(id =>
+                   VisitorTest.eventually("Cross-tab delete: second thread saved", () =>
+                     VisitorTest.ownerOf(id) != ""
+                   )
+                 );
+            } else {
+              resolve();
+            }
+          )
        |> then_(_ => pageA->Playwright.evaluateString("window.location.href"))
        |> then_(threadUrl => {
-            browser
-            ->Playwright.newPage
+            context
+            ->Playwright.newPageInContext
             |> then_(pageB => {
                  pageB
                  ->Playwright.goto(threadUrl)
@@ -1974,19 +2001,13 @@ let runCrossTabDeleteActiveThreadScenario = (~browser, ~baseUrl) => {
                       pageB
                       ->Playwright.click("#delete-thread-" ++ threadId ++ "")
                       |> then_(_ => BrowserTestUtils.sleep(1000))
-                      |> then_(_ =>
-                           pageA->Playwright.evaluateString(
-                             "document.querySelectorAll('.thread-item').length.toString()"
-                           )
-                         )
-                      |> then_(threadCount => {
-                           let count = int_of_string(threadCount);
-                           if (count == 0) {
+                      |> then_(_ => {
+                           if (!another) {
                              waitForSelectorText(
                                ~page=pageA,
-                               ~selector="#no-threads-state",
-                               ~expected="No conversations yet",
-                               ~label="Cross-tab delete: shows no threads message when last thread deleted",
+                               ~selector="#start-page",
+                               ~expected="Start chatting",
+                               ~label="Cross-tab delete: the start page comes back when the last thread is deleted",
                                ~attemptsLeft=50,
                              )
                              |> then_(_ =>
@@ -2004,7 +2025,10 @@ let runCrossTabDeleteActiveThreadScenario = (~browser, ~baseUrl) => {
                            } else {
                              waitForExpressionTrue(
                                ~page=pageA,
-                               ~expression="window.location.pathname !== '/' ? 'true' : 'false'",
+                               ~expression=
+                                 "!['/', '/"
+                                 ++ threadId
+                                 ++ "'].includes(window.location.pathname) ? 'true' : 'false'",
                                ~label="Cross-tab delete: navigated to remaining thread",
                                ~attemptsLeft=50,
                              )
@@ -2036,7 +2060,7 @@ let runReconnectionScenario = (~browser, ~baseUrl, ~serverRef) => {
   ->Playwright.newPage
   |> then_(page =>
        page
-       ->Playwright.goto(baseUrl ++ "/")
+       ->VisitorTest.startChat(~baseUrl)
        |> then_(_ => page->Playwright.waitForSelector("#prompt-input"))
        |> then_(_ => page->Playwright.fill("#prompt-input", prompt))
        |> then_(_ => page->Playwright.click("#send-button"))
@@ -2082,14 +2106,13 @@ let runReconnectionScenario = (~browser, ~baseUrl, ~serverRef) => {
                       Js.log("Reconnection: server stopped");
                       let msgId = UUID.make();
                       /* A plain psql session has no chat owner set, and the
-                         column default reads it. `local` is the visitor of a
-                         server that is not deployed (Visitor.ml). */
+                         column default reads it. */
                       let sql =
-                        "INSERT INTO messages (id, owner_key, thread_id, role, content) VALUES ('"
+                        "INSERT INTO messages (id, owner_key, thread_id, role, content) SELECT '"
                         ++ msgId
-                        ++ "', 'local', '"
+                        ++ "', owner_key, id, 'assistant', 'Message while disconnected' FROM threads WHERE id = '"
                         ++ threadId
-                        ++ "', 'assistant', 'Message while disconnected')";
+                        ++ "'";
                       execSql(sql);
                       BrowserTestUtils.sleep(1000);
                     })
@@ -2167,13 +2190,20 @@ let run = () => {
        browserRef := Some(browser);
        switch (serverRef.contents) {
        | Some(server) =>
-           runRootRedirectScenario(~browser, ~baseUrl=server.baseUrl)
+           VisitorTest.run(~browser, ~baseUrl=server.baseUrl)
+           |> then_(_ => runRootRedirectScenario(~browser, ~baseUrl=server.baseUrl))
            |> then_(_ =>
                 runEmptyStateScenario(~browser, ~baseUrl=server.baseUrl)
-                |> then_(_ => runThreadListAndInputScenario(~browser, ~baseUrl=server.baseUrl))
-                |> then_(threadUrl =>
-                     runMessageDisplayScenario(~browser, ~threadUrl)
-                     |> then_(_ => runCrossTabRealtimeSyncScenario(~browser, ~baseUrl=server.baseUrl))
+                |> then_(_ =>
+                     VisitorTest.inOneBrowser(browser, context =>
+                       runThreadListAndInputScenario(~context, ~baseUrl=server.baseUrl)
+                       |> then_(threadUrl => runMessageDisplayScenario(~context, ~threadUrl))
+                     )
+                   )
+                |> then_(_ =>
+                     VisitorTest.inOneBrowser(browser, context =>
+                       runCrossTabRealtimeSyncScenario(~context, ~baseUrl=server.baseUrl)
+                     )
                      |> then_(_ =>
                           switch (mockRef.contents) {
                           | Some(mock) =>
@@ -2216,11 +2246,30 @@ let run = () => {
                         )
                      |> then_(_ => runDbSyncScenario(~browser, ~baseUrl=server.baseUrl))
                      |> then_(_ => runDbCreateSyncScenario(~browser, ~baseUrl=server.baseUrl))
-                     |> then_(_ => runUiCreateSyncScenario(~browser, ~baseUrl=server.baseUrl))
+                     |> then_(_ =>
+                          VisitorTest.inOneBrowser(browser, context =>
+                            runUiCreateSyncScenario(~context, ~baseUrl=server.baseUrl)
+                          )
+                        )
                      |> then_(_ => runMessageSyncScenario(~browser, ~baseUrl=server.baseUrl))
                      |> then_(_ => runDeleteAllThreadsScenario(~browser, ~baseUrl=server.baseUrl))
                      |> then_(_ =>
-                          runCrossTabDeleteActiveThreadScenario(~browser, ~baseUrl=server.baseUrl)
+                          VisitorTest.inOneBrowser(browser, context =>
+                            runCrossTabDeleteActiveThreadScenario(
+                              ~context,
+                              ~baseUrl=server.baseUrl,
+                              ~another=false,
+                            )
+                          )
+                        )
+                     |> then_(_ =>
+                          VisitorTest.inOneBrowser(browser, context =>
+                            runCrossTabDeleteActiveThreadScenario(
+                              ~context,
+                              ~baseUrl=server.baseUrl,
+                              ~another=true,
+                            )
+                          )
                         )
                      |> then_(_ =>
                           runReconnectionScenario(~browser, ~baseUrl=server.baseUrl, ~serverRef)

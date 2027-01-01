@@ -2,8 +2,8 @@ let defaultPort = 9998;
 
 let baseUrl = "http://127.0.0.1:" ++ Js.Int.toString(defaultPort);
 
-/* The suite drops tables and deletes every thread of the local visitor, so
-   it never uses DB_URL, which may name a database someone wants to keep.
+/* The suite drops tables and leaves its chats behind, so it never uses
+   DB_URL, which may name a database someone wants to keep.
    Name a disposable database in LLM_CHAT_TEST_DB_URL; without it the suite
    uses the compose database. Its server and its own SQL use the same one. */
 let dbUrl =

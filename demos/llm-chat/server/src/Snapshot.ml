@@ -39,29 +39,30 @@ let copy = Caqti_type.(string ->? string) {|
   ) SELECT id::text FROM fork
 |}
 
-let headers = ["Cache-Control", "private, no-store"; "Referrer-Policy", "no-referrer";
+(* The link stays on this site. With "no-referrer" a browser would send
+   "Origin: null" with the fork button, which looks like another site. *)
+let headers = ["Cache-Control", "private, no-store"; "Referrer-Policy", "same-origin";
                "X-Robots-Tag", "noindex, nofollow, noarchive"]
 let missing () = Dream.respond ~headers ~status:`Not_Found "Snapshot unavailable or expired."
-let create ~id request =
-  let id = ThreadId.toString id in
-  let token = Dream.to_base64url (Dream.random 32) in
-  let* saved = Visitor.sql request (fun (module Db : Caqti_lwt.CONNECTION) ->
-    let* result = Db.find_opt publish (Visitor.digest token, id) in
-    Caqti_lwt.or_fail result) in
-  match saved with
-  | None -> missing ()
-  | Some _ -> Dream.respond ~headers (RouteHandles.SharedChat.href ~token:(Option.get (SnapshotToken.parse token)) ())
+let create ~id =
+  AuthSession.same_origin (AuthSession.require_guest_or_user (fun _ request ->
+    let token = Dream.to_base64url (Dream.random 32) in
+    let* saved = Visitor.sql request (fun (module Db : Caqti_lwt.CONNECTION) ->
+      let* result = Db.find_opt publish (Visitor.digest token, ThreadId.toString id) in
+      Caqti_lwt.or_fail result) in
+    match saved with
+    | None -> missing ()
+    | Some _ -> Dream.respond ~headers (RouteHandles.SharedChat.href ~token:(Option.get (SnapshotToken.parse token)) ())))
 
-let with_snapshot query respond ~token request =
+let with_snapshot sql query ~token request =
   let hash = Visitor.digest (SnapshotToken.toString token) in
-  let* result = Visitor.sql request (fun (module Db : Caqti_lwt.CONNECTION) ->
+  sql request (fun (module Db : Caqti_lwt.CONNECTION) ->
     let* result = Db.find set_hash hash in
     let* _ = Caqti_lwt.or_fail result in
     let* result = Db.find_opt query hash in
-    Caqti_lwt.or_fail result) in
-  match result with None -> missing () | Some value -> respond request token value
+    Caqti_lwt.or_fail result)
 
-let show _request token transcript =
+let show token transcript =
   let open Yojson.Safe.Util in
   let message item =
     let role = if member "role" item = `String "user" then "user" else "assistant" in
@@ -83,8 +84,19 @@ let show _request token transcript =
     (Dream.html_escape (RouteHandles.ForkSnapshot.href ~token ())) messages
     (Dream.html_escape (UniversalRouter.publicPath "/app.js")))
 
-let fork request _token id =
-  Dream.redirect ~headers request (RouteHandles.Thread.href ~threadId:(ThreadId.ofString id) ())
+let view ~token request =
+  let* transcript = with_snapshot Visitor.sql_for_anybody read ~token request in
+  match transcript with None -> missing () | Some transcript -> show token transcript
 
-let view = with_snapshot read show
-let copyThread = with_snapshot copy fork
+(* The copy belongs to whoever asks for it, so a stranger becomes a guest. A
+   link that is gone makes nobody one. *)
+let copyThread ~token = AuthSession.same_origin (fun request ->
+  let* transcript = with_snapshot Visitor.sql_for_anybody read ~token request in
+  if Option.is_none transcript then missing ()
+  else
+    let* _ = AuthSession.continue_as_guest request in
+    let* copied = with_snapshot Visitor.sql copy ~token request in
+    match copied with
+    | None -> missing ()
+    | Some id ->
+        Dream.redirect ~headers request (RouteHandles.Thread.href ~threadId:(ThreadId.ofString id) ()))
