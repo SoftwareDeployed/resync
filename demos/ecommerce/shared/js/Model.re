@@ -60,13 +60,11 @@ module Order = {
 type t = {
   inventory: array(InventoryItem.t),
   [@json.option] premise: option(PeriodList.Premise.t),
-  [@json.option] order: option(Order.t),
 };
 
 module SSR = {
   let empty: t = {
     premise: None,
-    order: None,
     inventory: [||],
   };
 };

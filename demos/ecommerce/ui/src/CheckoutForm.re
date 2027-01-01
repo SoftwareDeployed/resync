@@ -29,7 +29,7 @@ let configureCheckoutForm = () => ();
 /* Client-only checkout form. Cart lines live in IndexedDB, so the item
    inputs are rendered on the client; submitting POSTs a plain HTML form to
    /api/checkout, which creates the order server-side and redirects to
-   /order/:id. The cart is cleared optimistically on submit. */
+   /order/:id. The cart is emptied when that page opens. */
 module Form = {
   [@react.component]
   let make =

@@ -8,19 +8,7 @@ let format_price = (cents: int) =>
 [@react.component]
 let make =
   leaf(() => {
-    let main_store = Store.Context.useStore();
-
-    /* The order is confirmed: empty the local cart that produced it.
-       (Hooks must run unconditionally, before the switch below.) */
-    React.useEffect0(() => {
-      switch (main_store.config.order) {
-      | Some(_) => CartStore.clear()
-      | None => ()
-      };
-      None;
-    });
-
-    switch (main_store.config.order) {
+    switch (PlacedOrder.useOrder()) {
     | None =>
       <Card className="bg-white/40">
         <h1 className="m-2 text-xl font-bold text-slate-700">
@@ -80,7 +68,7 @@ let make =
                       <span className="text-xs text-slate-500">
                         {("Qty "
                           ++ Int.to_string(item.quantity)
-                          ++ " × "
+                          ++ {js| × |js}
                           ++ item.unit_label)->str}
                       </span>
                     </div>
