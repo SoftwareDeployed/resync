@@ -411,6 +411,9 @@ let reconcilePatch = (patch, streaming) =>
   | _ => streaming
   };
 
+/* Why the server refuses an action in a chat that it does not have. */
+let noActiveThread = "No active thread";
+
 let guardTree =
   StoreBuilder.GuardTree.whenTrue(
     ~condition=(state: state) =>
@@ -426,7 +429,7 @@ let guardTree =
           | SendPrompt(_) | DeleteThread(_) | SelectThread(_) => true
           | _ => false
           },
-        ~reason="No active thread",
+        ~reason=noActiveThread,
         (),
       ),
     (),

@@ -179,15 +179,39 @@ module Line = {
 
   type control = {
     mutable up: bool,
+    /* The frames that the page has sent. */
+    mutable said: list(string),
     /* Frames of the page with these words go no further. */
     mutable holds: option(string),
     mutable held: int,
     mutable line: option(t),
     /* The frames that the server has sent over this line. */
     mutable heard: ref(list(string)),
+    /* Gets what the server says in place of the page, one message at a time. */
+    mutable receives: option((t, string) => unit),
+  };
+
+  /* The server can put several messages into one frame. */
+  let messages = text => {
+    let batch =
+      Option.bind(Js.Json.decodeObject(Js.Json.parseExn(text)), fields =>
+        Option.bind(Js.Dict.get(fields, "messages"), Js.Json.decodeArray)
+      );
+    switch (batch) {
+    | Some(messages) => messages->Js.Array.map(~f=message => Js.Json.stringify(message))
+    | None => [|text|]
+    };
   };
   let tap = page => {
-    let control = {up: true, holds: None, held: 0, line: None, heard: ref([])};
+    let control = {
+      up: true,
+      said: [],
+      holds: None,
+      held: 0,
+      line: None,
+      heard: ref([]),
+      receives: None,
+    };
     let* () =
       intercept(page, Js.Re.fromString("/_events$"), line =>
         if (control.up) {
@@ -196,15 +220,20 @@ module Line = {
           let heard = ref([]);
           control.line = Some(line);
           control.heard = heard;
-          onMessage(line, text =>
+          onMessage(line, text => {
+            control.said = [text, ...control.said];
             switch (control.holds) {
             | Some(words) when includes(text, words) => control.held = control.held + 1
             | _ => send(server, text)
-            }
-          );
+            };
+          });
           onMessage(server, text => {
             heard := [text, ...heard^];
-            send(line, text);
+            switch (control.receives) {
+            | None => send(line, text)
+            | Some(receive) =>
+              messages(text)->Js.Array.forEach(~f=message => receive(line, message))
+            };
           });
         } else {
           ignore(close(line));
@@ -219,6 +248,85 @@ module Line = {
     | None => P.resolve()
     };
   };
+};
+
+/* What the page has sent with all of these words. */
+let sent = (line: Line.control, words) =>
+  List.filter(text => List.for_all(includes(text), words), line.said);
+
+/* Whether the server has answered one of them. An answer names its action. */
+let isAnswered = (line: Line.control, words) => {
+  let actionId = text =>
+    Option.bind(Js.Json.decodeObject(Js.Json.parseExn(text)), fields =>
+      Option.bind(Js.Dict.get(fields, "actionId"), Js.Json.decodeString)
+    );
+  sent(line, words)
+  |> List.filter_map(actionId)
+  |> List.exists(id => List.exists(text => includes(text, id), line.heard^));
+};
+
+/* Keeps back what the server says, until it is delivered. */
+let delay = (line: Line.control, isLate) => {
+  let late = ref([||]);
+  line.receives =
+    Some(
+      (socket, message) => {
+        let deliver = () => Line.send(socket, message);
+        if (isLate(message)) {
+          late := (late^)->Js.Array.concat(~other=[|deliver|]);
+        } else {
+          deliver();
+        };
+      },
+    );
+  late;
+};
+let deliver = (line: Line.control, late) => {
+  line.receives = None;
+  (late^)->Js.Array.forEach(~f=deliver => deliver());
+};
+
+/* Storage that is slow. While this holds the store of the page's actions, the
+   page cannot save what becomes of one. */
+module SlowStorage = {
+  type window;
+  external window: window = "window";
+  [@mel.set] external setHeld: (window, bool) => unit = "actionsHeld";
+  [@mel.get] external isHeld: window => bool = "actionsHeld";
+  /* Runs in the page, so the callback can use bindings, but nothing else from
+     this file. */
+  [@mel.send]
+  external runInPage: (Playwright.page, unit => P.t(unit)) => P.t(unit) = "evaluate";
+
+  let hold = page =>
+    runInPage(page, () =>
+      P.make((~resolve, ~reject as _) => {
+        let opening = IndexedDB.openRaw("llm-chat", 2);
+        IndexedDB.setOnsuccess(
+          opening,
+          () => {
+            let actions =
+              IndexedDB.resultAsDatabase(opening)
+              ->IndexedDB.transaction([|"actions"|], "readwrite")
+              ->IndexedDB.objectStore("actions");
+            setHeld(window, true);
+            /* A transaction ends when it has nothing left to do. */
+            let rec wait = () => {
+              let request = IndexedDB.getRaw(actions, "none");
+              IndexedDB.setOnsuccess(request, () =>
+                if (isHeld(window)) {
+                  let held = ();
+                  resolve(. held);
+                  wait();
+                }
+              );
+            };
+            wait();
+          },
+        );
+      })
+    );
+  let release = page => Playwright.evaluate(page, () => setHeld(window, false));
 };
 
 /* Waits as long as Playwright does, 30 seconds. */
@@ -387,6 +495,13 @@ let listed = (page, id) => {
   P.resolve(Array.length(found) == 1);
 };
 
+let newChat = page => {
+  let before = idOf(page);
+  let* () = Playwright.click(page, "#new-thread-button");
+  let* () = eventually("Another chat starts", () => idOf(page) != before);
+  P.resolve(idOf(page));
+};
+
 /* What becomes of a page whose only chat goes. */
 let lastChat = (~browser, ~baseUrl) => {
   let* context = Playwright.newContext(browser);
@@ -421,7 +536,35 @@ let lastChat = (~browser, ~baseUrl) => {
   let* () = check("A page without a connection does not see its chat go", there);
   line.up = true;
   let* () = shows(page, "#start-page", "Start chatting");
-  check("A tab that finds its chat gone when it reconnects shows the start page", true);
+  let* () =
+    check("A tab that finds its chat gone when it reconnects shows the start page", true);
+
+  /* Now with an earlier chat in the history of the tab, which is gone as well. */
+  let* _ = Playwright.goto(page, before);
+  let* first = start();
+  let* second = newChat(page);
+  let* _ = opened(page, line);
+  let* () =
+    eventually("The second chat is saved", () =>
+      isAnswered(line, ["create_new_thread", second])
+    );
+  let* () = Line.cut(line);
+  let _ = rows("DELETE FROM threads WHERE id IN ('" ++ first ++ "', '" ++ second ++ "')");
+  line.up = true;
+  let* () = shows(page, "#start-page", "Start chatting");
+  let rec goBackTo = (~steps, address) =>
+    if (url(page) == address || steps == 0) {
+      P.resolve();
+    } else {
+      let* _ = goBack(page);
+      let* () =
+        eventually("Going back leads to no chat that is gone", () =>
+          url(page) == address || url(page) == baseUrl ++ "/"
+        );
+      goBackTo(~steps=steps - 1, address);
+    };
+  let* () = goBackTo(~steps=6, before);
+  check("and past all of them", url(page) == before, ~details=url(page));
 };
 
 /* What a guest does without a connection, or just before they open another
@@ -430,12 +573,6 @@ let unsent = (~browser, ~baseUrl) => {
   let* context = Playwright.newContext(browser);
   let* page = Playwright.newPageInContext(context);
   let* line = Line.tap(page);
-  let newChat = () => {
-    let before = idOf(page);
-    let* () = Playwright.click(page, "#new-thread-button");
-    let* () = eventually("Another chat starts", () => idOf(page) != before);
-    P.resolve(idOf(page));
-  };
   let openChat = id => {
     let* () = Playwright.click(page, "#thread-item-" ++ id);
     eventually("An earlier chat is open", () => idOf(page) == id);
@@ -455,7 +592,7 @@ let unsent = (~browser, ~baseUrl) => {
   let* first = opened(page, line);
 
   let* () = Line.cut(line);
-  let* written = newChat();
+  let* written = newChat(page);
   let words = "written without a connection";
   let* () = write(page, words);
   let* () = openChat(first);
@@ -472,7 +609,7 @@ let unsent = (~browser, ~baseUrl) => {
   let* there = listed(page, written);
   let* () = check("and the new chat is in the list", there && idOf(page) == first);
 
-  let* third = newChat();
+  let* third = newChat(page);
   let* _ = opened(page, line);
   let* () = remove(first);
   let* () = openChat(written);
@@ -484,13 +621,187 @@ let unsent = (~browser, ~baseUrl) => {
   let* () = Playwright.click(page, "#delete-thread-" ++ third);
   let* () = eventually("One chat is left", () => ownerOf(third) == "");
   let* () = remove(written);
-  let* fresh = newChat();
+  let* fresh = newChat(page);
   line.holds = None;
   let* () =
     eventually("The only chat can be replaced before the server has deleted it", () =>
       ownerOf(written) == "" && ownerOf(fresh) != ""
     );
   left(written);
+};
+
+/* A chat can go while its page has no connection, for example when it expires
+   in a tab that sleeps. The page leaves it then, and gives back what was written
+   there. */
+let goneWhileAway = (~browser, ~baseUrl) => {
+  let* context = Playwright.newContext(browser);
+  let* page = Playwright.newPageInContext(context);
+  let* line = Line.tap(page);
+  let savedChat = () => {
+    let* _ = newChat(page);
+    let* id = opened(page, line);
+    let* () =
+      eventually("The new chat is saved", () => isAnswered(line, ["create_new_thread", id]));
+    P.resolve(id);
+  };
+  let losesChat = (~meanwhile=() => P.resolve(), id) => {
+    let* () = Line.cut(line);
+    let* () = meanwhile();
+    let _ = rows("DELETE FROM threads WHERE id = '" ++ id ++ "'");
+    line.up = true;
+    P.resolve();
+  };
+  let isOpen = (label, id) => {
+    let* _ =
+      Playwright.waitForSelector(page, "#thread-item-" ++ id ++ ".thread-item--active");
+    eventually(label, () => idOf(page) == id);
+  };
+  let givesBack = words => {
+    let* () = shows(page, "#unsent-messages", words);
+    let* () = Playwright.click(page, "#unsent-messages button");
+    let* _ =
+      Playwright.waitForSelectorWithOptions(page, "#unsent-messages", {"state": "detached"});
+    P.resolve();
+  };
+  let* () = startChat(page, ~baseUrl);
+  let* first = opened(page, line);
+
+  let* gone = savedChat();
+  let* () = losesChat(gone);
+  let* () = isOpen("A tab that finds its chat gone opens the latest one", first);
+
+  let words = "for a chat that is gone";
+  let* gone = savedChat();
+  let* () = losesChat(~meanwhile=() => write(page, words), gone);
+  let* () = givesBack(words);
+  let* () = isOpen("A message that could not be sent is given back", first);
+
+  let words = "not finished yet";
+  let* gone = savedChat();
+  let* () = losesChat(~meanwhile=() => Playwright.fill(page, "#prompt-input", words), gone);
+  let* () = givesBack(words);
+  let* () = isOpen("and so is one that was still being written", first);
+
+  /* Another error does not say whether the chat is there. */
+  let refusal = "No active thread";
+  let* gone = savedChat();
+  let refusals = ref(0);
+  line.receives =
+    Some(
+      (socket, message) => {
+        let isRefused = includes(message, refusal);
+        if (isRefused) {
+          incr(refusals);
+        };
+        Line.send(
+          socket,
+          isRefused && refusals^ == 1
+            ? Js.String.replace(~search=refusal, ~replacement="Mutation failed", message)
+            : message,
+        );
+      },
+    );
+  let* () = losesChat(gone);
+  let* () = isOpen("After an answer that does not say it, the page asks again", first);
+  line.receives = None;
+  let* () = check("and leaves only then", refusals^ == 2, ~details=string_of_int(refusals^));
+
+  let* latest = savedChat();
+  let* gone = savedChat();
+  let held = line.held;
+  line.holds = Some("select_thread");
+  let* () = losesChat(gone);
+  let* () = eventually("The page asks for its chat", () => line.held > held);
+  let* () = Playwright.click(page, "#thread-item-" ++ first);
+  let* () = isOpen("Another chat is opened meanwhile", first);
+  line.holds = None;
+  let* () =
+    eventually("The answer comes after that", () =>
+      List.exists(text => includes(text, refusal), line.heard^)
+    );
+  let words = "written where it was opened";
+  let* () = write(page, words);
+  let* () = shows(page, "#message-list", "Mock assistant saw " ++ words ++ " while streaming");
+  let* () =
+    check("and whoever has opened it stays there",
+      rows("SELECT thread_id FROM messages WHERE role = 'user' AND content = '" ++ words ++ "'")
+      == first
+      && ownerOf(latest) != "");
+
+  /* The answers are there, but the browser has not saved them yet. */
+  let* gone = savedChat();
+  let late = delay(line, message => includes(message, refusal));
+  let* () = losesChat(gone);
+  let* () = eventually("The answer about the chat is on its way", () => Array.length(late^) > 0);
+  let words = "for a chat that is being left";
+  let* () = write(page, words);
+  let* () =
+    eventually("and so is the one about a message in it", () =>
+      isAnswered(line, ["send_prompt", words])
+    );
+  let* () = SlowStorage.hold(page);
+  deliver(line, late);
+  let* () = Playwright.evaluate(page, () => ());
+  let* () = Playwright.click(page, "#thread-item-" ++ latest);
+  let* () = isOpen("Another chat is opened before they are saved", latest);
+  let* () = SlowStorage.release(page);
+  let* () = givesBack(words);
+  let* () = isOpen("The message is given back, and that chat stays open", latest);
+
+  /* A new chat is missing from the list as well, until the server tells of it. */
+  let isPatch = (message, kind) =>
+    Js.Array.every(~f=includes(message), [|"\"patch\"", "\"threads\"", kind|]);
+  let asks = id => List.length(sent(line, ["select_thread", id]));
+  /* A new chat that the server does not tell of. The page keeps its own version in
+     the list until something else in there changes. Then the chat is missing. */
+  let untoldChat = (~known, label) => {
+    let* id = savedChat();
+    let _ = rows("UPDATE threads SET title = 'Changed' WHERE id = '" ++ known ++ "'");
+    let* () = eventually(label, () => isAnswered(line, ["select_thread", id]));
+    P.resolve(id);
+  };
+  let unlisted = id => {
+    let* _ =
+      Playwright.waitForSelectorWithOptions(page, "#thread-item-" ++ id, {"state": "detached"});
+    P.resolve();
+  };
+  /* While one is missing, the page asks for it again and again. That has to end
+     when another chat is opened, because asking for a chat opens it. */
+  let _never = delay(line, isPatch(_, "\"INSERT\""));
+  let* passing = untoldChat(~known=latest, "The page asks for a new chat");
+  let* () = Playwright.click(page, "#thread-item-" ++ latest);
+  let* () = isOpen("Another chat is opened before it asks again", latest);
+  let before = asks(passing);
+  let* () = BrowserTestUtils.sleep(3000);
+  let* () =
+    check("and that one stays open", asks(passing) == before && idOf(page) == latest);
+
+  /* Here the new chat is the only one that is left. */
+  let late = delay(line, isPatch(_, "\"INSERT\""));
+  let* fresh =
+    untoldChat(~known=latest, "The page asks for a chat that is missing from the list");
+  let _ =
+    rows(
+      "DELETE FROM threads WHERE id IN ('"
+      ++ String.concat("', '", [first, latest, passing])
+      ++ "')",
+    );
+  let* () = unlisted(first);
+  let* () = unlisted(latest);
+  let* () = unlisted(passing);
+  deliver(line, late);
+  let* () = isOpen("A new chat is not taken for one that is gone", fresh);
+  let before = asks(fresh);
+  let* () = BrowserTestUtils.sleep(3000);
+  let* () = check("and the page asks for it no more", asks(fresh) == before);
+
+  let _never =
+    delay(line, message => isPatch(message, "") && !includes(message, fresh));
+  let* gone = untoldChat(~known=fresh, "The page asks for the next one too");
+  let _ = rows("DELETE FROM threads WHERE id = '" ++ gone ++ "'");
+  let* () = isOpen("It goes on asking, and leaves a chat that goes before it was listed", fresh);
+  line.receives = None;
+  P.resolve();
 };
 
 let signingOut = (~browser, ~baseUrl) => {
@@ -525,6 +836,7 @@ let run = (~browser, ~baseUrl) => {
   let* () = sharing(~browser, ~baseUrl);
   let* () = lastChat(~browser, ~baseUrl);
   let* () = unsent(~browser, ~baseUrl);
+  let* () = goneWhileAway(~browser, ~baseUrl);
   let* () = signingOut(~browser, ~baseUrl);
   withoutOwner();
 };

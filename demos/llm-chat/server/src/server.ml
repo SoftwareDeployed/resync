@@ -78,8 +78,8 @@ let get_config request thread_id =
        current_thread_id=None would flap the route back to "/" and, since
        current=None unsubscribes, wedge the client there. The new thread row
        itself arrives via its INSERT patch after commit. A thread that was
-       deleted meanwhile is echoed as well. The page notices that only when no
-       thread is left. *)
+       deleted meanwhile is echoed as well. The page asks for a thread that is
+       missing from its list, and leaves it if there is none. *)
     current_thread_id = Some thread_id;
     messages;
     updated_at = max latest_thread_at latest_message_at;
