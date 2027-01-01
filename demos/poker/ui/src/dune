@@ -26,12 +26,7 @@
 
 ; The server-rendered page loads the CSS separately. Use an ordered CSS
 ; entry point and let esbuild inject the generated client manifest.
-(rule
- (target bootstrap.js)
- (deps (alias_rec melange))
- (action
-  (with-stdout-to %{target}
-   (run %{bin:server-reason-react.extract_client_components} app))))
+(include ../../../bundler/manifest.inc)
 
 (rule
  (target bundle-flags)

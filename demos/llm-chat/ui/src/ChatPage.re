@@ -43,30 +43,16 @@ let handleSend =
 let handleSend = (_store, _sendPromptMutation, _prompt, _setDraft) =>
   ();
 
-let onThreadClick =
-    (
-      router: UniversalRouter.routerApi,
-      selectThread: string => Js.Promise.t(unit),
-      threadId,
-      _event,
-    ) => {
-  let _ = selectThread(threadId);
-  router.push(RouteHandles.Thread.path(~threadId=ThreadId.ofString(threadId), ()));
+/* The page goes to the address of a chat once that is open. */
+let onThreadClick = (selectThread: string => Js.Promise.t(unit), threadId, _event) => {
+  let _ = selectThread(threadId) |> Js.Promise.catch(_ => Js.Promise.resolve());
+  ();
 };
 
 let onNewChatClick =
-    (
-      createThread: LlmChatStore.create_thread_payload => Js.Promise.t(unit),
-      router: UniversalRouter.routerApi,
-      _event,
-    ) => {
-  let uuid = UUID.make();
+    (createThread: LlmChatStore.create_thread_payload => Js.Promise.t(unit), _event) => {
   let _ =
-    createThread({id: uuid, title: "New Chat"})
-    |> Js.Promise.then_(_ => {
-         router.push(RouteHandles.Thread.path(~threadId=ThreadId.ofString(uuid), ()));
-         Js.Promise.resolve();
-       })
+    createThread({id: UUID.make(), title: "New Chat"})
     |> Js.Promise.catch(_ => Js.Promise.resolve());
   ();
 };
@@ -99,43 +85,37 @@ let leaveIfGone =
     ) => {
   let stopped = ref(false);
   /* Another chat can be opened before an answer has been dealt with, or before
-     this asks again. Asking then would bring this one back. */
+     this asks. Asking then would bring this one back. */
   let isOpen = () => !stopped^ && store.state.current_thread_id == Some(threadId);
+  /* The page opens the chat of its new address. */
   let leave = () => {
     onLeave();
-    switch (store.state.threads) {
-    | [||] => router.replace(RouteHandles.Chat.path())
-    | threads =>
-      let latest = threads[0].id;
-      selectThread(latest) |> Js.Promise.catch(_ => Js.Promise.resolve()) |> ignore;
-      router.replace(RouteHandles.Thread.path(~threadId=ThreadId.ofString(latest), ()));
-    };
+    router.replace(
+      switch (store.state.threads) {
+      | [||] => RouteHandles.Chat.path()
+      | threads => RouteHandles.Thread.path(~threadId=ThreadId.ofString(threads[0].id), ())
+      },
+    );
   };
-  let rec ask = pause => {
-    let askLater = () =>
-      Js.Global.setTimeout(
-        ~f=() =>
-          if (isOpen()) {
-            ask(min(2 * pause, 60000));
-          },
-        pause,
-      )
-      |> ignore;
-    selectThread(threadId)
-    |> Js.Promise.then_(() => Js.Promise.resolve(askLater()))
-    |> Js.Promise.catch(error =>
-         Js.Promise.resolve(
-           switch (Js.Exn.anyToExnInternal(error)) {
-           | Failure(reason) when reason == LlmChatStore.noActiveThread =>
-             if (isOpen()) {
-               leave();
-             }
-           | _ => askLater()
-           },
+  let rec ask = pause =>
+    if (isOpen()) {
+      let askLater = () =>
+        Js.Global.setTimeout(~f=() => ask(min(2 * pause, 60000)), pause) |> ignore;
+      selectThread(threadId)
+      |> Js.Promise.then_(() => Js.Promise.resolve(askLater()))
+      |> Js.Promise.catch(error =>
+           Js.Promise.resolve(
+             switch (Js.Exn.anyToExnInternal(error)) {
+             | Failure(reason) when reason == LlmChatStore.noActiveThread =>
+               if (isOpen()) {
+                 leave();
+               }
+             | _ => askLater()
+             },
+           )
          )
-       )
-    |> ignore;
-  };
+      |> ignore;
+    };
   ask(2000);
   () => stopped := true;
 };
@@ -452,10 +432,10 @@ module ConnectionBanner = {
       <div className="connection-banner" id="connection-banner">
         {React.string(
            pendingActions > 0
-             ? "You're offline — "
+             ? {js|You're offline — |js}
                ++ string_of_int(pendingActions)
                ++ " message(s) queued. They'll send automatically when the connection returns."
-             : "Connection lost — reconnecting…",
+             : {js|Connection lost — reconnecting…|js},
          )}
       </div>;
     | _ => React.null;
@@ -465,13 +445,12 @@ module ConnectionBanner = {
 module View = {
   [@react.component]
   let make =
-    leaf(() => {
+    leaf((~addressId: string) => {
       useTilia();
       module Hooks = LlmChatStore.Hooks;
       open Hooks;
       let store = LlmChatStore.Context.useStore();
       let router = UniversalRouter.useRouter();
-      let pathname = UniversalRouter.usePathname();
       let (draft, setDraft) = React.useState(() => "");
       let latestDraft = React.useRef("");
       latestDraft.current = draft;
@@ -487,8 +466,9 @@ module View = {
       let messages = store.state.messages;
       let threads = store.state.threads;
       let currentThreadId = Option.value(store.state.current_thread_id, ~default="");
-      let isListed =
-        threads->Js.Array.some(~f=(thread: Model.Thread.t) => thread.id == currentThreadId);
+      let isInList = id =>
+        threads->Js.Array.some(~f=(thread: Model.Thread.t) => thread.id == id);
+      let isListed = isInList(currentThreadId);
       let streaming = useStreaming();
       let streamingText = streamingTextForThread(~currentThreadId, streaming);
       let currentStreamId =
@@ -507,20 +487,34 @@ module View = {
           ~streamError=streaming.streamError,
         );
 
+      /* The page is mounted anew for every address, and by itself it goes only to the
+         one of the open chat. So if the address names another one at first, somebody
+         has gone back or forward, or the page has left a chat that is gone. */
+      let isNew = React.useRef(true);
+      /* Whether the open chat was missing from the list before the last change. */
+      let wasMissing = React.useRef(false);
       React.useEffect1(
         () => {
           setDraft(_ => "");
-          /* A chat that is gone leaves no entry to go back to. */
-          let (expectedPath, go) =
-            currentThreadId == ""
-              ? (RouteHandles.Chat.path(), router.replace)
-              : (
-                RouteHandles.Thread.path(~threadId=ThreadId.ofString(currentThreadId), ()),
-                isListed ? router.push : router.replace,
+          let openId = Option.value(store.state.current_thread_id, ~default="");
+          if (openId != addressId) {
+            if (isNew.current && isInList(addressId)) {
+              selectThread(addressId)
+              |> Js.Promise.catch(_ => Js.Promise.resolve())
+              |> ignore;
+            } else {
+              /* A chat that is gone leaves no entry to go back to, but one that was
+                 only missing from the list does. */
+              let go =
+                isInList(addressId) || wasMissing.current ? router.push : router.replace;
+              go(
+                openId == ""
+                  ? RouteHandles.Chat.path()
+                  : RouteHandles.Thread.path(~threadId=ThreadId.ofString(openId), ()),
               );
-          if (pathname != expectedPath) {
-            go(expectedPath);
+            };
           };
+          isNew.current = false;
           let rafId = Webapi.requestCancellableAnimationFrame(_ => {
             scrollToBottom();
           });
@@ -532,10 +526,9 @@ module View = {
       /* The server goes on naming a chat that is gone, because it cannot tell
          one from a chat that is not saved yet. */
       React.useEffect2(
-        () =>
-          if (isListed || currentThreadId == "") {
-            None;
-          } else {
+        () => {
+          wasMissing.current = !isListed && currentThreadId != "";
+          if (wasMissing.current) {
             Some(
               leaveIfGone(
                 ~store,
@@ -545,7 +538,10 @@ module View = {
                 currentThreadId,
               ),
             );
-          },
+          } else {
+            None;
+          };
+        },
         (currentThreadId, isListed),
       );
 
@@ -558,7 +554,7 @@ module View = {
           <button
             className="new-thread-button"
             id="new-thread-button"
-            onClick={event => onNewChatClick(createThread, router, event)}>
+            onClick={event => onNewChatClick(createThread, event)}>
             {React.string("New Chat")}
           </button>
           {threads
@@ -574,9 +570,7 @@ module View = {
                    "thread-item" ++ (isActive ? " thread-item--active" : "")
                  }
                  id={"thread-item-" ++ thread.id}
-                 onClick={event =>
-                   onThreadClick(router, selectThread, thread.id, event)
-                 }>
+                 onClick={event => onThreadClick(selectThread, thread.id, event)}>
                  <span className="thread-item-title">
                    {React.string(thread.title)}
                  </span>
@@ -671,4 +665,7 @@ module View = {
     });
 };
 
-let make = (~params as _, ~searchParams as _, ()) => <View />;
+let make = (~params, ~searchParams as _, ()) =>
+  <View
+    addressId={Option.value(UniversalRouter.Params.find("threadId", params), ~default="")}
+  />;

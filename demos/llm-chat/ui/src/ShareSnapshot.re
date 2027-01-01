@@ -61,7 +61,7 @@ let make = (~threadId) => {
   <div className="share-snapshot">
     {switch (phase) {
      | Closed => <button onClick={_ => change(Confirm)}> {React.string("Share snapshot")} </button>
-     | Saving => <span role="status"> {React.string("Creating link…")} </span>
+     | Saving => <span role="status"> {React.string({js|Creating link…|js})} </span>
      | Confirm | Failed =>
        <>
          <p>

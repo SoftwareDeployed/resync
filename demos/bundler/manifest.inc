@@ -4,5 +4,7 @@
  (target bootstrap.js)
  (deps (alias_rec melange))
  (action
-  (with-stdout-to %{target}
-   (run %{bin:server-reason-react.extract_client_components} app))))
+  (progn
+   (run node %{dep:../../../bundler/dist/demos/bundler/CheckText.mjs} app)
+   (with-stdout-to %{target}
+    (run %{bin:server-reason-react.extract_client_components} app)))))

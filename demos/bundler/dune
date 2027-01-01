@@ -1,7 +1,7 @@
-; Compile a single Node entry point for the demos that use esbuild plugins.
+; Compile the Node programs that the demos are built with.
 (melange.emit
  (target dist)
- (modules Bundle)
+ (modules Bundle CheckText)
  (module_systems (esm "mjs"))
  (preprocess (pps melange.ppx))
  (libraries melange.js))
