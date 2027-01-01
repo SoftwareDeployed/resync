@@ -44,7 +44,7 @@ let suite =
           else
             ());
       Alcotest.test_case "getActionsByScope returns empty array" `Quick (fun () ->
-          let result : string StoreCache.action_record array ref = ref [||] in
+          let result : string option StoreCache.action_record array ref = ref [||] in
           let resolved = ref false in
           let _ =
             Js.Promise.then_

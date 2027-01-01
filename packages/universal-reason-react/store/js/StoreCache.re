@@ -12,6 +12,8 @@ type action_record('action) = StoreIndexedDB.ledger_entry('action) = {
   enqueuedAt: float,
   retryCount: int,
   error: option(string),
+  identity: option(string),
+  subscription: option(string),
 };
 
 module type Adapter = {
@@ -28,9 +30,15 @@ module type Adapter = {
     Js.Promise.t(option(action_record(action)));
   let putAction:
     (~storeName: string, action_record(action)) => Js.Promise.t(unit);
+  /* An action from another version of the page may no longer be readable. */
   let getActionsByScope:
     (~storeName: string, ~scopeKey: string, unit) =>
-    Js.Promise.t(array(action_record(action)));
+    Js.Promise.t(array(action_record(option(action))));
+  /* What a connection of this scope can send: its own actions, and those that
+     the same person has left in other scopes. */
+  let getSendable:
+    (~storeName: string, ~scopeKey: string, ~identity: option(string), unit) =>
+    Js.Promise.t(array(action_record(option(action))));
   let deleteActions:
     (~storeName: string, ~ids: array(string), unit) => Js.Promise.t(unit);
 };
@@ -91,6 +99,8 @@ module IndexedDB =
     enqueuedAt: record.enqueuedAt,
     retryCount: record.retryCount,
     error: record.error,
+    identity: record.identity,
+    subscription: record.subscription,
   };
 
   let getAction = (~storeName, ~id, ()) =>
@@ -110,14 +120,43 @@ module IndexedDB =
         enqueuedAt: record.enqueuedAt,
         retryCount: record.retryCount,
         error: record.error,
+        identity: record.identity,
+        subscription: record.subscription,
       },
     );
 
+  let readActionRecord =
+      (row: StoreIndexedDB.action_record): action_record(option(action)) => {
+    ...row,
+    action:
+      switch (Schema.action_of_json(row.action)) {
+      | action => Some(action)
+      | exception _ => None
+      },
+  };
+
   let getActionsByScope = (~storeName, ~scopeKey, ()) =>
     Js.Promise.then_(
-      results => Js.Promise.resolve(results->Js.Array.map(~f=mapActionRecord)),
+      rows => Js.Promise.resolve(rows->Js.Array.map(~f=readActionRecord)),
       StoreIndexedDB.getActionsByScope(~name=storeName, ~scopeKey, ()),
     );
+
+  let getSendable = (~storeName, ~scopeKey, ~identity, ()) =>
+    switch (identity) {
+    | None => getActionsByScope(~storeName, ~scopeKey, ())
+    | Some(_) =>
+      Js.Promise.then_(
+        rows =>
+          Js.Promise.resolve(
+            rows
+            ->Js.Array.filter(~f=(row: StoreIndexedDB.action_record) =>
+                row.scopeKey == scopeKey || row.identity == identity
+              )
+            ->Js.Array.map(~f=readActionRecord),
+          ),
+        StoreIndexedDB.getActions(~name=storeName, ()),
+      )
+    };
 
   let deleteActions = (~storeName, ~ids, ()) =>
     StoreIndexedDB.deleteActions(~name=storeName, ~ids, ());
@@ -137,6 +176,8 @@ module NoCache =
   let getAction = (~storeName as _, ~id as _, ()) => Js.Promise.resolve(None);
   let putAction = (~storeName as _, _record) => Js.Promise.resolve();
   let getActionsByScope = (~storeName as _, ~scopeKey as _, ()) =>
+    Js.Promise.resolve([||]);
+  let getSendable = (~storeName as _, ~scopeKey as _, ~identity as _, ()) =>
     Js.Promise.resolve([||]);
   let deleteActions = (~storeName as _, ~ids as _, ()) => Js.Promise.resolve();
 };

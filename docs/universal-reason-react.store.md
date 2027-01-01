@@ -588,6 +588,26 @@ Pipeline steps:
 
 Use this when patch payloads correspond to ordinary table row upserts/deletes and you want the package to derive the patch decoder for you.
 
+### Unsent actions of other scopes
+
+`scopeKeyOfState` says which part of the data a state holds, for example one list of many. An action belongs to the scope of the state that follows it, and it is sent when that scope has a connection. If the page moves to another scope before that, the action waits until the first one is opened again.
+
+Pass `~identityOfState` to `withSync` or `withSyncCrud` to send it from whichever scope is open next:
+
+```reason
+~scopeKeyOfState=(state: state) => state.user_id ++ ":" ++ state.list_id,
+~identityOfState=(state: state) => Some(state.user_id),
+```
+
+The store then also subscribes to the other scope, on the same connection, until its actions are settled. Actions are sent in the order in which they were dispatched, also across scopes. Newer ones go first only if the browser cannot read what it has saved within five seconds. A store with the `PrivateOnline` policy keeps no unsent actions, so `~identityOfState` changes nothing there.
+
+- **Return the same identity only for the same person**, and `None` while nobody is known. The store asks for it whenever a connection opens, and never sends what another identity has left in another scope.
+- **Keep the identity in the scope key as well**, as in the example. The open scope goes by its key alone: whoever opens it sees what is saved there, and sends what is unsent there.
+- **Actions without an identity** go out when their scope is opened, as before. They were left while nobody was known, or before the store had `~identityOfState`.
+- **The server still decides.** If it refuses the other scope, the action stays in the browser for a later connection. The edge transport refuses by closing the connection. If that happens three times in a row over the same subscription, the store leaves it out until a connection opens at least five minutes later.
+- **The page shows their effect only once the server has applied them.** Until then it knows only the optimistic state of the open scope.
+- **The page hears only of failures.** `ActionFailed` and `onActionError` report an action that the server rejects. The promise of the dispatch was already rejected when the scope changed.
+
 ## Guard Trees (Validation)
 
 StoreBuilder supports declarative guard trees that can be shared between client and server. A guard tree branches on state predicates and decides whether an action is allowed or denied before `reduce` runs.

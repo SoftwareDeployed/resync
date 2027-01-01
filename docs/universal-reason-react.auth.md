@@ -474,7 +474,8 @@ host, need different names: `AuthSession.middleware ~cookie:"shop.session" ()`.
   IndexedDB by scope key. Put the id of the user or guest in the scope key of a
   store that holds private data, and load the page again after signing in or
   out. Otherwise the next user of the browser sees the last one's data, and
-  unsent actions run as them.
+  unsent actions run as them. Use the same id for `~identityOfState` if a store
+  should [send unsent actions from any of its scopes](universal-reason-react.store.md#unsent-actions-of-other-scopes).
 - **The Cloudflare edge transport** (`RESYNC_CLOUDFLARE`). There the Worker
   owns the sockets, so a sign-out on the server cannot close them. Sessions
   are not tested with it.

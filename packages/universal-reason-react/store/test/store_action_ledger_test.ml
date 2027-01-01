@@ -11,6 +11,8 @@ let make_record ~id ~status ~enqueued_at : StoreActionLedger.t =
     enqueuedAt = enqueued_at;
     retryCount = 0;
     error = None;
+    identity = None;
+    subscription = None;
   }
 
 let suite =
@@ -59,6 +61,14 @@ let suite =
           Alcotest.(check int) "Same timestamp sort failed" 2 (Array.length sorted);
           Alcotest.(check string) "First equal timestamp record preserved" "a" sorted.(0).id;
           Alcotest.(check string) "Second equal timestamp record preserved" "b" sorted.(1).id);
+      Alcotest.test_case "sortByEnqueuedAt goes by id within one millisecond" `Quick
+        (fun () ->
+          let r1 = make_record ~id:"a" ~status:"pending" ~enqueued_at:1000.0 in
+          let r2 = make_record ~id:"b" ~status:"pending" ~enqueued_at:1000.0 in
+          let sorted = StoreActionLedger.sortByEnqueuedAt [| r2; r1 |] in
+          Alcotest.(check (list string))
+            "Later id came first" [ "a"; "b" ]
+            (List.map (fun (r : StoreActionLedger.t) -> r.id) (Array.to_list sorted)));
       Alcotest.test_case "statusOfString parses pending correctly" `Quick (fun () ->
           match StoreActionLedger.statusOfString "pending" with
           | StoreActionLedger.Pending -> ()
@@ -115,6 +125,8 @@ let suite =
               enqueuedAt = 1234567890.0;
               retryCount = 0;
               error = None;
+              identity = None;
+              subscription = None;
             }
           in
           Alcotest.(check bool)

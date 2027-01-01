@@ -462,6 +462,10 @@ module StoreDef = Store.Frp.Synced.Streaming.Build({
       },
       ~hooks=Store.Sync.hooks(~onActionError=onActionError, ()),
       ~guardTree,
+      /* What is unsent goes out from whichever chat is open, but only as the
+         guest who wrote it. */
+      ~identityOfState=
+        (state: state) => state.visitor_scope == "" ? None : Some(state.visitor_scope),
       {
         storeName: "llm-chat",
         emptyState: {

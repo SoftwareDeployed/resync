@@ -291,7 +291,9 @@ module PolicyTest = {
            it is visible; the listener and elapsed-time check are unmocked. */
         dispatchEvent(page, "body", "visibilitychange");
       } else {resolve()};
-      let* _ = Playwright.waitForSelector(page, "body[data-policy-result]");
+      let* _ = Playwright.waitForSelectorWithTimeout(
+        page, "body[data-policy-result]", ~timeout=60000,
+      );
       let* result = BrowserTestUtils.bodyText(page);
       let* () = BrowserTestUtils.assertTrue(~label, result == "Owner checks passed", ~details=result);
       let* () = if (mode == "sessions") {
@@ -308,6 +310,9 @@ module PolicyTest = {
     |> then_(() => test("sessions", "Private attach, credentials, safe positions, deadlines and terminal isolation"))
     |> then_(() => test("mixed", "Two mounted stores and queries: routing, replay, release orders and retirement"))
     |> then_(() => test("visibility", "A visible document checks elapsed heartbeat time"))
+    |> then_(() => test("scopes", "Unsent actions go out from whichever scope is open, in order and only as their author"))
+    |> then_(() => test("storage", "Unsent actions go out in order from a browser that saves nothing or fails to read"))
+    |> then_(() => test("refusals", "A scope that the server refuses keeps its actions and holds up no other"))
     |> catch(error => {cleanup(); BrowserTestUtils.rejectPromiseError(error)})
     |> then_(() => {cleanup(); resolve()});
   };
@@ -1608,6 +1613,8 @@ let testPrunableAckedActionIdsHandleMalformedUuid = () => {
       enqueuedAt: 1000.0,
       retryCount: 0,
       error: None,
+      identity: None,
+      subscription: None,
     },
   |];
   let result =
@@ -1634,6 +1641,8 @@ let testPrunableAckedActionIdsHandleCurrentUuidTimestamp = () => {
       enqueuedAt: 1781263077765.0,
       retryCount: 0,
       error: None,
+      identity: None,
+      subscription: None,
     },
   |];
   let before =

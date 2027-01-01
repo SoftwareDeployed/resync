@@ -74,6 +74,9 @@ let deleteRaw = (_store: objectStore, _key: string) => unavailable();
 let getAllRaw = (_idx: index, _key: string) => unavailable();
 
 [@native_only]
+let getEveryRaw = (_store: objectStore) => unavailable();
+
+[@native_only]
 let objectStoreNames = (_db: database) => [||];
 
 [@native_only]
@@ -174,6 +177,10 @@ external deleteRaw: (objectStore, string) => request = "delete";
 [@melange_only]
 [@mel.send]
 external getAllRaw: (index, string) => request = "getAll";
+
+[@melange_only]
+[@mel.send]
+external getEveryRaw: objectStore => request = "getAll";
 
 /* Database metadata */
 [@melange_only]

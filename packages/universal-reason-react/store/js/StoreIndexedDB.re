@@ -12,6 +12,10 @@ type ledger_entry('action) = {
   enqueuedAt: float,
   retryCount: int,
   error: option(string),
+  /* Whose action it is, and the subscription that it goes over. Rows from
+     before this was recorded have neither. */
+  identity: option(string),
+  subscription: option(string),
 };
 
 type action_record = ledger_entry(StoreJson.json);
@@ -138,14 +142,13 @@ let putActionJs = (db: database, record: action_record) =>
 [@native_only]
 let putActionJs = (_db, _record) => Js.Promise.resolve();
 
-/* Get all actions for a scope */
+/* Get the actions that a query of the object store finds */
 [@melange_only]
-let getActionsByScopeJs = (db: database, scopeKey: string) => {
+let readActionsJs = (db: database, query) => {
   let tx = IndexedDB.transaction(db, [|"actions"|], "readonly");
   let store = IndexedDB.objectStore(tx, "actions");
-  let idx = IndexedDB.index(store, "scopeKey");
   Js.Promise.make((~resolve, ~reject) => {
-    let req = IndexedDB.getAllRaw(idx, scopeKey);
+    let req = query(store);
     IndexedDB.setOnsuccess(req, () => {
       switch (Js.Nullable.toOption(IndexedDB.resultAsNullable(req))) {
       | Some(arr) => resolve(. arr)
@@ -156,8 +159,22 @@ let getActionsByScopeJs = (db: database, scopeKey: string) => {
   });
 };
 
+/* Get all actions for a scope */
+[@melange_only]
+let getActionsByScopeJs = (db, scopeKey) =>
+  readActionsJs(db, store =>
+    IndexedDB.getAllRaw(IndexedDB.index(store, "scopeKey"), scopeKey)
+  );
+
 [@native_only]
 let getActionsByScopeJs = (_db, _scopeKey) => Js.Promise.resolve([||]);
+
+/* Get the actions of every scope */
+[@melange_only]
+let getActionsJs = db => readActionsJs(db, store => IndexedDB.getEveryRaw(store));
+
+[@native_only]
+let getActionsJs = _db => Js.Promise.resolve([||]);
 
 /* Delete multiple actions by id */
 [@melange_only]
@@ -221,6 +238,9 @@ let getActionsByScope = (~name: string, ~scopeKey: string, ()) =>
     db => getActionsByScopeJs(db, scopeKey),
     ensureOpen(~name, ()),
   );
+
+let getActions = (~name: string, ()) =>
+  Js.Promise.then_(db => getActionsJs(db), ensureOpen(~name, ()));
 
 let deleteActions = (~name: string, ~ids: array(string), ()) =>
   Js.Promise.then_(db => deleteActionsJs(db, ids), ensureOpen(~name, ()));

@@ -44,10 +44,11 @@ let frames = (stats, id, kind) => stats.frames->Js.Array.filter(~f=f =>
 let selects = (stats, id) => frames(stats, id, "select")->Js.Array.map(~f=f =>
   Option.get(field(f.frame, "subscription"))
 );
-let send = (~frame=?, id) => {
+let send = (~frame=?, ~code=?, id) => {
   let body = StoreJson.stringify(x => x, StoreJson.Object.make(dict => {
     StoreJson.Object.setInt(dict, "id", id);
     Option.iter(StoreJson.Object.setString(dict, "frame"), frame);
+    Option.iter(StoreJson.Object.setInt(dict, "code"), code);
   }));
   post("/send", {"method": "POST", "body": body}) |> then_(_ => resolve());
 };
