@@ -181,6 +181,18 @@ data directory, reseeding requires a fresh ecommerce database. Do not run
 `docker compose down -v` to reset ecommerce: that would delete saved poker
 games and the other project volumes too.
 
+If a reservation ends on an empty page, and the server logs
+`relation "orders" does not exist`, the database was set up before the order
+tables were part of this. Add them once:
+
+```bash
+docker compose exec -T postgres psql -U executor -d executor_db \
+  -v ON_ERROR_STOP=1 -f /seed-sql/orders.sql
+```
+
+Running this again deletes all orders, because the file starts by dropping both
+tables.
+
 ### Ecommerce demo
 
 Start PostgreSQL:
