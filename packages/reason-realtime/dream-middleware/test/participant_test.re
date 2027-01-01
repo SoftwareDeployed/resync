@@ -730,6 +730,34 @@ let wire_close = () => {
   });
 };
 
+/* Dream hands the close frame of a client to the reader of the server. What the
+   server sends goes another way, and the client waits for a close frame there. */
+let client_closes = ws =>
+  Dream_pure.Stream.forward(
+    Dream_pure.Stream.reader(
+      ~read=(~data as _, ~flush as _, ~ping as _, ~pong as _, ~close, ~exn as _) => close(1000),
+      ~close=ignore,
+      ~abort=ignore,
+    ),
+    fst(ws),
+  );
+
+let answered_close = () => {
+  let (participants, _, _, _) = owner();
+  let managed = runtime(~participants, ~resolve=Lwt.return_some, ~load=_ => Lwt.return("null"),
+    ~disconnect=ref(0), F.Fake_adapter.create());
+  let closes = (name, t) =>
+    dream(() => {
+      let* ws = socket(t);
+      client_closes(ws);
+      let* code = close_code(ws);
+      check(name, code == 1000);
+      Lwt.return_unit;
+    });
+  closes("connection with participants", managed);
+  closes("ordinary connection", F.make_runtime(F.Fake_adapter.create()));
+};
+
 /* The connection lets a ping overtake waiting inputs, so its predicate has
    to agree with the parser on every message. */
 let ping_spellings = () => {
@@ -1168,6 +1196,7 @@ let suite = ("participants", [
   Alcotest.test_case("authorization exception resyncs", `Quick, authorization_exception),
   Alcotest.test_case("overlapping active endings", `Quick, overlap),
   Alcotest.test_case("Dream close codes", `Quick, wire_close),
+  Alcotest.test_case("a client that closes gets an answer", `Quick, answered_close),
   Alcotest.test_case("generation replacement and credential ordering", `Quick, replacement),
   Alcotest.test_case("independent routing and active EOF", `Quick, routing),
   Alcotest.test_case("lost ack and exact outcomes", `Quick, lost_ack),
