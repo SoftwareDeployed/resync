@@ -417,7 +417,7 @@ module View = {
       let selectThread =
         useMutation((module LlmChatStore.Mutations.SelectThread), ());
       let deleteThread =
-        useMutationResult((module LlmChatStore.Mutations.DeleteThread), ());
+        useMutation((module LlmChatStore.Mutations.DeleteThread), ());
 
       let messages = store.state.messages;
       let threads = store.state.threads;
@@ -477,9 +477,6 @@ module View = {
           <button
             className="new-thread-button"
             id="new-thread-button"
-            /* Another chat has a socket of its own. A deletion that is still on
-               its way would stay behind until its chat is opened again. */
-            disabled={deleteThread.loading}
             onClick={event => onNewChatClick(createThread, router, event)}>
             {React.string("New Chat")}
           </button>
@@ -506,7 +503,7 @@ module View = {
                     id={"delete-thread-" ++ thread.id}
                     className="thread-delete-button"
                     onClick={event =>
-                      onDeleteThread(router, deleteThread.dispatch, thread.id, event)
+                      onDeleteThread(router, deleteThread, thread.id, event)
                     }>
                     <Lucide.IconTrash size=14 />
                   </button>

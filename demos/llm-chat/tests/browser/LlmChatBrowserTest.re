@@ -1400,11 +1400,7 @@ let runThreadDeletionScenario = (~browser, ~baseUrl) => {
             )
           )
        |> then_(_ => page->Playwright.waitForSelector(".thread-delete-button"))
-       |> then_(_ =>
-            page->Playwright.evaluateString(
-              "(document.querySelector('.thread-item')?.id || '').replace('thread-item-', '')"
-            )
-          )
+       |> then_(_ => VisitorTest.topOfList(page))
        |> then_(firstThreadId =>
             VisitorTest.eventually("Thread deletion: second thread saved", () =>
               VisitorTest.ownerOf(firstThreadId) != ""
@@ -1456,11 +1452,7 @@ let runThreadDeletionScenario = (~browser, ~baseUrl) => {
                            Js.log("Creating new thread to prove websocket is alive...");
                            page->Playwright.click("#new-thread-button")
                            |> then_(_ => page->Playwright.waitForSelector(".thread-item >> nth=1"))
-                           |> then_(_ =>
-                                page->Playwright.evaluateString(
-                                  "(document.querySelector('.thread-item')?.id || '').replace('thread-item-', '')"
-                                )
-                              )
+                           |> then_(_ => VisitorTest.topOfList(page))
                            |> then_(newThreadId =>
                                 VisitorTest.eventually("New thread created successfully over websocket", () =>
                                   VisitorTest.ownerOf(newThreadId) != ""
@@ -2023,14 +2015,9 @@ let runCrossTabDeleteActiveThreadScenario = (~context, ~baseUrl, ~another) => {
                                   )
                                 )
                            } else {
-                             waitForExpressionTrue(
-                               ~page=pageA,
-                               ~expression=
-                                 "!['/', '/"
-                                 ++ threadId
-                                 ++ "'].includes(window.location.pathname) ? 'true' : 'false'",
-                               ~label="Cross-tab delete: navigated to remaining thread",
-                               ~attemptsLeft=50,
+                             VisitorTest.eventually("Cross-tab delete: navigated to remaining thread", () =>
+                               ![|baseUrl ++ "/", baseUrl ++ "/" ++ threadId|]
+                                ->Js.Array.includes(~value=VisitorTest.url(pageA))
                              )
                              |> then_(_ =>
                                   waitForExpressionTrue(

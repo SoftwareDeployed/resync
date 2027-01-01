@@ -26,6 +26,8 @@ external wsServer: {. "noServer": bool} => wsServer = "wsServer";
 [@mel.send] external stop: server => unit = "close";
 [@mel.send] external send: (peer, string) => unit = "send";
 [@mel.send] external close: peer => unit = "close";
+[@mel.send] external closeWith: (peer, int) => unit = "close";
+[@mel.send] external terminate: peer => unit = "terminate";
 [@mel.send] external destroy: tcp => unit = "destroy";
 
 let start = () => {
@@ -78,7 +80,13 @@ let start = () => {
       let id = StoreJson.requiredField(~json, ~fieldName="id", ~decode=int_of_json);
       switch (Hashtbl.find_opt(sockets, id), StoreJson.field(json, "frame")) {
       | (Some(peer), Some(frame)) => send(peer, string_of_json(frame))
-      | (Some(peer), None) => close(peer)
+      | (Some(peer), None) =>
+        switch (Option.bind(StoreJson.field(json, "code"), StoreJson.tryDecode(int_of_json))) {
+        /* No peer can send this one. It is what a page sees if the network fails. */
+        | Some(1006) => terminate(peer)
+        | Some(code) => closeWith(peer, code)
+        | None => close(peer)
+        }
       | (None, _) => ()
       };
       finish(res, "ok");

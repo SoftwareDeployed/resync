@@ -365,6 +365,7 @@ let validateOfGuardTree = (guardTree: option(GuardTree.t('state, 'action))) =>
 type syncPersistence('state, 'subscription) = {
   storeName: string,
   scopeKeyOfState: 'state => string,
+  identityOfState: option('state => option(string)),
   timestampOfState: 'state => float,
   stateElementId: option(string),
   setTimestamp: (~state: 'state, ~timestamp: float) => 'state,
@@ -508,6 +509,7 @@ let withSync = (
   ~setTimestamp: (~state: 'state, ~timestamp: float) => 'state,
   ~storeName: string,
   ~scopeKeyOfState: 'state => string,
+  ~identityOfState: option('state => option(string))=?,
   ~timestampOfState: 'state => float,
   ~streams: option(StoreRuntimeTypes.streamsConfig('patch, 'stream_event, 'streaming_state))=None,
   ~emptyStreamingState: option('streaming_state)=?,
@@ -533,6 +535,7 @@ let withSync = (
     persistence: {
       storeName,
       scopeKeyOfState,
+      identityOfState,
       timestampOfState,
       stateElementId,
       setTimestamp,
@@ -551,6 +554,7 @@ let withSyncCrud = (
   ~setTimestamp: (~state: 'state, ~timestamp: float) => 'state,
   ~storeName: string,
   ~scopeKeyOfState: 'state => string,
+  ~identityOfState: option('state => option(string))=?,
   ~timestampOfState: 'state => float,
   ~table: string,
   ~decodeRow: StoreJson.json => 'row,
@@ -569,6 +573,7 @@ let withSyncCrud = (
   persistence: {
     storeName,
     scopeKeyOfState,
+    identityOfState,
     timestampOfState,
     stateElementId,
     setTimestamp,
@@ -903,6 +908,7 @@ let buildSynced =
       let scopeKeyOfState = input.persistence.scopeKeyOfState;
       let timestampOfState = input.persistence.timestampOfState;
       let setTimestamp = input.persistence.setTimestamp;
+      let identityOfState = input.persistence.identityOfState;
       let state_of_json = input.json.state_of_json;
       let state_to_json = input.json.state_to_json;
       let action_of_json = input.json.action_of_json;
@@ -972,6 +978,7 @@ let buildCrud =
       let scopeKeyOfState = input.persistence.scopeKeyOfState;
       let timestampOfState = input.persistence.timestampOfState;
       let setTimestamp = input.persistence.setTimestamp;
+      let identityOfState = input.persistence.identityOfState;
       let state_of_json = input.json.state_of_json;
       let state_to_json = input.json.state_to_json;
       let action_of_json = input.json.action_of_json;

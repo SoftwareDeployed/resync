@@ -273,7 +273,7 @@ let {UniversalRouterDream.basePath, UniversalRouterDream.request} = context;
 
 The `Store` module re-exports the common store namespaces: `Json`, `Crud`, `Patch`, `Signal`, `Events`, `Source`, `IndexedDB`, `Selectors`, `Bootstrap`, `Runtime`, `Sync`, and `Frp`. Prefer `Store.Frp` for the FRP wrapper API; `StoreFrp` remains the underlying module name.
 
-`Store.Frp.Local.make`, `Store.Frp.Synced.make`, and `Store.Frp.Crud.make` accept optional `~guardTree` and `~applyQueryResult`, and each wrapper also exposes `withGuardTree(~guardTree)` and `withQueries(~applyQueryResult)`. Guard trees are passed into the same runtime validation path as `StoreBuilder.withGuardTree`; query result handlers are passed into the same loaded-query path as `StoreBuilder.withQueries`, so FRP-authored stores can update state from `useQuery` results without bypassing the store runtime.
+`Store.Frp.Local.make`, `Store.Frp.Synced.make`, and `Store.Frp.Crud.make` accept optional `~guardTree` and `~applyQueryResult`, and each wrapper also exposes `withGuardTree(~guardTree)` and `withQueries(~applyQueryResult)`. The two synced ones also accept `~identityOfState`, like `StoreBuilder.withSync`. Guard trees are passed into the same runtime validation path as `StoreBuilder.withGuardTree`; query result handlers are passed into the same loaded-query path as `StoreBuilder.withQueries`, so FRP-authored stores can update state from `useQuery` results without bypassing the store runtime.
 
 For custom synced stores with typed stream events, use `Store.Frp.Synced.Streaming.make(~streams, ...)`. The nested streaming wrapper keeps `Store.Frp.Synced.make` backward-compatible for non-streaming stores while passing `streams.emptyStreamingState`, `reduceStream`, and `reconcilePatch` through to the same runtime path as `StoreBuilder.withSync(~streams=Some(...))`.
 
@@ -423,7 +423,7 @@ Terminal builder for creating custom synced runtime stores via the pipeline API.
 2. `StoreBuilder.withSchema({emptyState, reduce, makeStore})`
 3. `StoreBuilder.withGuardTree(~guardTree)` *(optional)*
 4. `StoreBuilder.withJson(...)`
-5. `StoreBuilder.withSync(~transport, ~decodePatch, ~updateOfPatch, ~storeName, ~scopeKeyOfState, ~timestampOfState, ~setTimestamp, ~streams=?, ~emptyStreamingState=?, ~stateElementId, ())`
+5. `StoreBuilder.withSync(~transport, ~decodePatch, ~updateOfPatch, ~storeName, ~scopeKeyOfState, ~identityOfState=?, ~timestampOfState, ~setTimestamp, ~streams=?, ~emptyStreamingState=?, ~stateElementId, ())`
 
 **Transport Configuration:**
 ```reason
@@ -537,7 +537,7 @@ Terminal builder for creating CRUD synced runtime stores via the pipeline API. `
 2. `StoreBuilder.withSchema({emptyState, reduce, makeStore})`
 3. `StoreBuilder.withGuardTree(~guardTree)` *(optional)*
 4. `StoreBuilder.withJson(...)`
-5. `StoreBuilder.withSyncCrud(~transport, ~table, ~decodeRow, ~getId, ~getItems, ~setItems, ~storeName, ~scopeKeyOfState, ~timestampOfState, ~setTimestamp, ~stateElementId, ())`
+5. `StoreBuilder.withSyncCrud(~transport, ~table, ~decodeRow, ~getId, ~getItems, ~setItems, ~storeName, ~scopeKeyOfState, ~identityOfState=?, ~timestampOfState, ~setTimestamp, ~stateElementId, ())`
 
 **Example:**
 ```reason
@@ -974,7 +974,7 @@ Both runtime builders use IndexedDB:
 - `confirmed_state` stores `{scopeKey, value, timestamp}`
 - Synced runtimes also use `actions` for queued typed actions and ack state
 
-`storeName` identifies the IndexedDB database and `scopeKeyOfState` identifies the logical store instance within that database.
+`storeName` identifies the IndexedDB database and `scopeKeyOfState` identifies the logical store instance within that database. `identityOfState` is optional and says whose state it is. A synced store that has it also sends the [unsent actions of other scopes](universal-reason-react.store.md#unsent-actions-of-other-scopes).
 
 ### StoreCrud
 

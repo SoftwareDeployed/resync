@@ -111,6 +111,7 @@ module Synced = {
   type config('state, 'action, 'store, 'sub, 'patch) = {
     schema: schema('state, 'action, 'store),
     transport: StoreBuilder.Sync.transportConfig('state, 'sub),
+    identityOfState: option('state => option(string)),
     strategy: StoreBuilder.Sync.customStrategy('state, 'patch),
     hooks: option(StoreBuilder.Sync.hooks('action)),
     guardTree: option(StoreBuilder.GuardTree.t('state, 'action)),
@@ -124,10 +125,12 @@ module Synced = {
     ~hooks=?,
     ~guardTree=?,
     ~applyQueryResult=?,
+    ~identityOfState=?,
     schema,
   ): config('state, 'action, 'store, 'sub, 'patch) => {
     schema,
     transport,
+    identityOfState,
     strategy,
     hooks,
     guardTree,
@@ -181,6 +184,7 @@ module Synced = {
       let scopeKeyOfState = Input.config.schema.scopeKeyOfState;
       let timestampOfState = Input.config.schema.timestampOfState;
       let setTimestamp = Input.config.schema.setTimestamp;
+      let identityOfState = Input.config.identityOfState;
       let state_of_json = Input.config.schema.state_of_json;
       let state_to_json = Input.config.schema.state_to_json;
       let action_of_json = Input.config.schema.action_of_json;
@@ -206,13 +210,14 @@ module Synced = {
       let cache = Input.config.cache;
     };
 
-    include StoreOffline.Synced.Make(Schema);
+    include StoreOffline.Synced.MakeWithIdentity(Schema);
   };
 
   module Streaming = {
     type config('state, 'action, 'store, 'sub, 'patch, 'stream_event, 'streaming_state) = {
       schema: schema('state, 'action, 'store),
       transport: StoreBuilder.Sync.transportConfig('state, 'sub),
+      identityOfState: option('state => option(string)),
       strategy: StoreBuilder.Sync.customStrategy('state, 'patch),
       streams: StoreRuntimeTypes.streamsConfig('patch, 'stream_event, 'streaming_state),
       hooks: option(StoreBuilder.Sync.hooks('action)),
@@ -228,10 +233,12 @@ module Synced = {
       ~hooks=?,
       ~guardTree=?,
       ~applyQueryResult=?,
+      ~identityOfState=?,
       schema,
     ): config('state, 'action, 'store, 'sub, 'patch, 'stream_event, 'streaming_state) => {
       schema,
       transport,
+      identityOfState,
       strategy,
       streams,
       hooks,
@@ -293,6 +300,7 @@ module Synced = {
         let scopeKeyOfState = Input.config.schema.scopeKeyOfState;
         let timestampOfState = Input.config.schema.timestampOfState;
         let setTimestamp = Input.config.schema.setTimestamp;
+        let identityOfState = Input.config.identityOfState;
         let state_of_json = Input.config.schema.state_of_json;
         let state_to_json = Input.config.schema.state_to_json;
         let action_of_json = Input.config.schema.action_of_json;
@@ -319,7 +327,7 @@ module Synced = {
         let cache = Input.config.cache;
       };
 
-      include StoreOffline.Synced.Make(Schema);
+      include StoreOffline.Synced.MakeWithIdentity(Schema);
     };
   };
 };
@@ -343,6 +351,7 @@ module Crud = {
   type config('state, 'action, 'store, 'sub, 'row) = {
     schema: schema('state, 'action, 'store),
     transport: StoreBuilder.Sync.transportConfig('state, 'sub),
+    identityOfState: option('state => option(string)),
     strategy: StoreBuilder.Sync.crudStrategy('state, 'row),
     hooks: option(StoreBuilder.Sync.hooks('action)),
     guardTree: option(StoreBuilder.GuardTree.t('state, 'action)),
@@ -356,10 +365,12 @@ module Crud = {
     ~hooks=?,
     ~guardTree=?,
     ~applyQueryResult=?,
+    ~identityOfState=?,
     schema,
   ): config('state, 'action, 'store, 'sub, 'row) => {
     schema,
     transport,
+    identityOfState,
     strategy,
     hooks,
     guardTree,
@@ -427,6 +438,7 @@ module Crud = {
       let scopeKeyOfState = Input.config.schema.scopeKeyOfState;
       let timestampOfState = Input.config.schema.timestampOfState;
       let setTimestamp = Input.config.schema.setTimestamp;
+      let identityOfState = Input.config.identityOfState;
       let state_of_json = Input.config.schema.state_of_json;
       let state_to_json = Input.config.schema.state_to_json;
       let action_of_json = Input.config.schema.action_of_json;
@@ -452,6 +464,6 @@ module Crud = {
       let cache = Input.config.cache;
     };
 
-    include StoreOffline.Synced.Make(Schema);
+    include StoreOffline.Synced.MakeWithIdentity(Schema);
   };
 };

@@ -11,6 +11,8 @@ let make_record ~id ~status ~enqueued_at : StoreActionLedger.t =
     enqueuedAt = enqueued_at;
     retryCount = 0;
     error = None;
+    identity = None;
+    subscription = None;
   }
 
 let uuid_v7_at_1000ms = "00000000-03e8-7000-8000-000000000000"
@@ -31,7 +33,8 @@ let suite =
       Alcotest.test_case "typed actions replay without a JSON round trip" `Quick (fun () ->
           let record id action enqueuedAt : int StoreCache.action_record =
             { id; action; enqueuedAt; scopeKey = "s"; status = "pending";
-              retryCount = 0; error = None }
+              retryCount = 0; error = None;
+              identity = None; subscription = None }
           in
           let records = [|record "b" 2 2.; record "a" 1 1.|] in
           let result = StoreRuntimeHelpers.replayActions ~confirmed:0 ~records

@@ -8,7 +8,9 @@ let (let*) = (promise, f) => P.then_(f, promise);
 [@mel.send] external waitForLoadState: (Playwright.page, string) => P.t(unit) = "waitForLoadState";
 [@mel.send] external inputValue: (Playwright.page, string) => P.t(string) = "inputValue";
 [@mel.send] external goBack: Playwright.page => P.t(Js.Nullable.t('a)) = "goBack";
-[@mel.send] external isDisabled: (Playwright.page, string) => P.t(bool) = "isDisabled";
+[@mel.send]
+external getAttribute: (Playwright.page, string, string) => P.t(Js.Nullable.t(string)) =
+  "getAttribute";
 
 /* What somebody without a chat does. */
 let startChat = (page, ~baseUrl) => {
@@ -16,6 +18,26 @@ let startChat = (page, ~baseUrl) => {
   let* () = Playwright.click(page, "#start-chatting");
   let* _ = Playwright.waitForSelector(page, "#thread-list");
   waitForLoadState(page, "load");
+};
+
+/* Sends a message in a chat that was just opened. Opening it empties the input,
+   which can hit a fast writer, so this writes until the message is there. */
+let rec write = (~attempts=5, page, words) => {
+  let* () = Playwright.fill(page, "#prompt-input", words);
+  let* () = Playwright.click(page, "#send-button");
+  let* sent =
+    Playwright.waitForSelectorWithTimeout(
+      page, "#message-list:has-text(\"" ++ words ++ "\")", ~timeout=2000,
+    )
+    |> P.then_(_ => P.resolve(true))
+    |> P.catch(_ => P.resolve(false));
+  if (sent) {
+    P.resolve();
+  } else if (attempts == 1) {
+    P.reject(Failure("The message is not in the chat: " ++ words));
+  } else {
+    write(~attempts=attempts - 1, page, words);
+  };
 };
 
 /* Tabs that share their cookies. */
@@ -89,6 +111,11 @@ let shows = (page, selector, words) => {
   P.resolve();
 };
 let idOf = page => Js.String.slice(~start=(-36), url(page));
+/* The chat at the top of the list. */
+let topOfList = page => {
+  let* id = getAttribute(page, ".thread-item", "id");
+  P.resolve(Js.String.slice(~start=(-36), Option.get(Js.Nullable.toOption(id))));
+};
 
 /* Speaks to the realtime endpoint as whoever has the cookies. */
 module Wire = {
@@ -345,24 +372,29 @@ let sharing = (~browser, ~baseUrl) => {
   check("Then the link is gone, and the fork stays", gone == 404 && kept == 200);
 };
 
+/* The chat that a page shows, once it has come over this line. */
+let opened = (page, line: Line.control) => {
+  let id = idOf(page);
+  let snapshot = Js.Re.fromString("\"snapshot\",\"channel\":\"[0-9a-f_]*" ++ id);
+  let* () =
+    eventually("The page has its chat from the server", () =>
+      List.exists(text => Js.Re.test(~str=text, snapshot), line.heard^)
+    );
+  P.resolve(id);
+};
+let listed = (page, id) => {
+  let* found = Playwright.locator(page, "#thread-item-" ++ id)->Playwright.allTextContents;
+  P.resolve(Array.length(found) == 1);
+};
+
 /* What becomes of a page whose only chat goes. */
 let lastChat = (~browser, ~baseUrl) => {
   let* context = Playwright.newContext(browser);
   let* page = Playwright.newPageInContext(context);
   let* line = Line.tap(page);
-  /* The only chat, once its page has heard of it over a connection. */
   let start = () => {
     let* () = startChat(page, ~baseUrl);
-    let id = idOf(page);
-    let* () =
-      eventually("The page has its chat from the server", () =>
-        List.exists(text => includes(text, "\"snapshot\"") && includes(text, id), line.heard^)
-      );
-    P.resolve(id);
-  };
-  let listed = id => {
-    let* found = Playwright.locator(page, "#thread-item-" ++ id)->Playwright.allTextContents;
-    P.resolve(Array.length(found) == 1);
+    opened(page, line);
   };
   let before = baseUrl ++ "/readyz";
   let* _ = Playwright.goto(page, before);
@@ -371,12 +403,10 @@ let lastChat = (~browser, ~baseUrl) => {
   line.holds = Some("delete_thread");
   let* () = Playwright.click(page, "#delete-thread-" ++ id);
   let* () = eventually("The deletion is held back", () => line.held > 0);
-  let* there = listed(id);
+  let* there = listed(page, id);
   let* () =
     check("A deletion that the server has not got leaves the chat there",
       there && idOf(page) == id && ownerOf(id) != "");
-  let* waits = isDisabled(page, "#new-thread-button");
-  let* () = check("and New Chat waits for it", waits);
   line.holds = None;
   let* () = shows(page, "#start-page", "Start chatting");
   let* () = check("It is sent again, and then the start page comes", ownerOf(id) == "");
@@ -387,11 +417,80 @@ let lastChat = (~browser, ~baseUrl) => {
   let* id = start();
   let* () = Line.cut(line);
   let _ = rows("DELETE FROM threads WHERE id = '" ++ id ++ "'");
-  let* there = listed(id);
+  let* there = listed(page, id);
   let* () = check("A page without a connection does not see its chat go", there);
   line.up = true;
   let* () = shows(page, "#start-page", "Start chatting");
   check("A tab that finds its chat gone when it reconnects shows the start page", true);
+};
+
+/* What a guest does without a connection, or just before they open another
+   chat, reaches the server from there. */
+let unsent = (~browser, ~baseUrl) => {
+  let* context = Playwright.newContext(browser);
+  let* page = Playwright.newPageInContext(context);
+  let* line = Line.tap(page);
+  let newChat = () => {
+    let before = idOf(page);
+    let* () = Playwright.click(page, "#new-thread-button");
+    let* () = eventually("Another chat starts", () => idOf(page) != before);
+    P.resolve(idOf(page));
+  };
+  let openChat = id => {
+    let* () = Playwright.click(page, "#thread-item-" ++ id);
+    eventually("An earlier chat is open", () => idOf(page) == id);
+  };
+  let remove = id => {
+    let held = line.held;
+    line.holds = Some("delete_thread");
+    let* () = Playwright.click(page, "#delete-thread-" ++ id);
+    eventually("Its deletion is held back", () => line.held > held);
+  };
+  let left = id => {
+    let* _ =
+      Playwright.waitForSelectorWithOptions(page, "#thread-item-" ++ id, {"state": "detached"});
+    P.resolve();
+  };
+  let* () = startChat(page, ~baseUrl);
+  let* first = opened(page, line);
+
+  let* () = Line.cut(line);
+  let* written = newChat();
+  let words = "written without a connection";
+  let* () = write(page, words);
+  let* () = openChat(first);
+  let* () = check("The server knows nothing of it yet", ownerOf(written) == "");
+  line.up = true;
+  let said =
+    "SELECT string_agg(content, ' | ' ORDER BY created_at) FROM messages WHERE thread_id = '"
+    ++ written
+    ++ "'";
+  let* () =
+    eventually("What was written without a connection is sent from another chat", () =>
+      rows(said) == words ++ " | Mock assistant saw " ++ words ++ " while streaming"
+    );
+  let* there = listed(page, written);
+  let* () = check("and the new chat is in the list", there && idOf(page) == first);
+
+  let* third = newChat();
+  let* _ = opened(page, line);
+  let* () = remove(first);
+  let* () = openChat(written);
+  line.holds = None;
+  let* () =
+    eventually("A deletion is sent from the chat that is opened next", () => ownerOf(first) == "");
+  let* () = left(first);
+
+  let* () = Playwright.click(page, "#delete-thread-" ++ third);
+  let* () = eventually("One chat is left", () => ownerOf(third) == "");
+  let* () = remove(written);
+  let* fresh = newChat();
+  line.holds = None;
+  let* () =
+    eventually("The only chat can be replaced before the server has deleted it", () =>
+      ownerOf(written) == "" && ownerOf(fresh) != ""
+    );
+  left(written);
 };
 
 let signingOut = (~browser, ~baseUrl) => {
@@ -425,6 +524,7 @@ let run = (~browser, ~baseUrl) => {
   let* () = separateBrowsers(~browser, ~baseUrl);
   let* () = sharing(~browser, ~baseUrl);
   let* () = lastChat(~browser, ~baseUrl);
+  let* () = unsent(~browser, ~baseUrl);
   let* () = signingOut(~browser, ~baseUrl);
   withoutOwner();
 };

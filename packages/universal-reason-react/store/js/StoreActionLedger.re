@@ -45,7 +45,9 @@ let shouldSendOnOpen = status =>
   | Failed => false
   };
 
-let make = (~id: string, ~scopeKey: string, ~action: 'action, ()): entry('action) => {
+let make =
+    (~id: string, ~scopeKey: string, ~identity=?, ~subscription=?, ~action: 'action, ())
+    : entry('action) => {
   id,
   scopeKey,
   action,
@@ -53,6 +55,8 @@ let make = (~id: string, ~scopeKey: string, ~action: 'action, ()): entry('action
   enqueuedAt: Js.Date.now(),
   retryCount: 0,
   error: None,
+  identity,
+  subscription,
 };
 
 let put = (~storeName: string, record: t) =>
@@ -85,13 +89,14 @@ let updateStatus = (~storeName: string, ~id: string, ~status: status, ~error: op
 let deleteByIds = (~storeName: string, ~ids: array(string), ()) =>
   StoreIndexedDB.deleteActions(~name=storeName, ~ids, ());
 
+/* Ids are made in order as well, which decides within one millisecond. */
 let compareByEnqueuedAt = (a: entry('action), b: entry('action)) =>
   if (a.enqueuedAt < b.enqueuedAt) {
     (-1);
   } else if (a.enqueuedAt > b.enqueuedAt) {
     1;
   } else {
-    0;
+    compare(a.id, b.id);
   };
 
 [@melange_only]

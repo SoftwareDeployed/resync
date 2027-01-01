@@ -22,7 +22,7 @@ let scope = "seat";
 let closes = ref(0);
 
 let make = (~name, ~policy=?, ~owner=?, ~session=?, ~decode=string_of_json, ~hooks=?, ~channel, ~applyQueryResult=?,
-            ~scopeOf=_ => scope, ~encode=string_to_json, ()) =>
+            ~scopeOf=_ => scope, ~identityOfState=?, ~encode=string_to_json, ()) =>
   StoreBuilder.buildSynced(
     ~owner?, ~session?,
     StoreBuilder.make()
@@ -45,10 +45,15 @@ let make = (~name, ~policy=?, ~owner=?, ~session=?, ~decode=string_of_json, ~hoo
          ~policy?, ~hooks?,
          ~storeName=name,
          ~scopeKeyOfState=scopeOf,
+         ~identityOfState?,
          ~timestampOfState=_ => 0.,
          ~setTimestamp=(~state, ~timestamp as _) => state,
          ~transport={
-           subscriptionOfState: state => Some(scopeOf(state) == scope ? channel : scopeOf(state)),
+           subscriptionOfState: state =>
+             switch (scopeOf(state)) {
+             | "nowhere" => None
+             | key => Some(key == scope ? channel : key)
+             },
            encodeSubscription: value => value,
            eventUrl: "/_events",
            baseUrl: "",
@@ -162,7 +167,9 @@ let handoff = (~sender, ~prune=false, ()) => {
   let* id = acked;
   let* row = StoreActionLedger.get(~storeName="test.handoff", ~id, ());
   let settled = switch (row) {
+  /* This store does not say whose state it holds, and records nothing of it. */
   | Some(row: StoreActionLedger.t) => row.status == "acked" && count^ == 1 && !(sender && prune)
+    && row.identity == None && row.subscription == None
   | None => sender && prune && count^ == 1
   };
   /* Simulate a covering confirmation pruning the peer's ack before reconnect. */
@@ -938,14 +945,848 @@ module Mixed = {
   };
 };
 
+/* One person has left unsent actions in several scopes. */
+module Scopes = {
+  open StoreOwnerTest;
+  let name = "test.scopes";
+  let me = "ada";
+  /* An action is the state that follows it, and starts with its scope. */
+  let scopeOf = state => List.hd(String.split_on_char(':', state));
+  let create = (~owner=?, name) =>
+    make(
+      ~owner?, ~name, ~channel=name, ~scopeOf,
+      ~identityOfState=state =>
+        switch (scopeOf(state)) {
+        | "bobs"
+        | "bobs-other" => Some("bob")
+        | "lobby" => None
+        | _ => Some(state == "desk:his" ? "bob" : me)
+        },
+      (),
+    );
+
+  let seed = (~store=name, ~identity=?, ~channel=?, ~retryCount=0, ~json=?, action) => {
+    let scopeKey = scopeOf(action);
+    let row: StoreActionLedger.t = {
+      ...
+        StoreActionLedger.make(
+          ~id=UUID.make(), ~scopeKey, ~identity?,
+          ~subscription=Option.value(channel, ~default=scopeKey),
+          ~action=Option.value(json, ~default=string_to_json(action)), (),
+        ),
+      retryCount,
+    };
+    let* () = StoreActionLedger.put(~storeName=store, row);
+    resolve(row.id);
+  };
+  let statusOf = (~store, id) => {
+    let* row = StoreActionLedger.get(~storeName=store, ~id, ());
+    resolve(
+      switch (row) {
+      | Some(row: StoreActionLedger.t) => row.status
+      | None => "missing"
+      },
+    );
+  };
+  let haveStatus = (~store=name, label, expected, ids) => {
+    let* rows = all(ids->Js.Array.map(~f=statusOf(~store)));
+    check(rows == ids->Js.Array.map(~f=_ => expected), label ++ ": " ++ String.concat(", ", Array.to_list(rows)));
+    resolve();
+  };
+
+  /* What the page has sent over a connection, apart from pings. */
+  let said = (stats, id) =>
+    stats.frames
+    ->Js.Array.filter(~f=f => f.id == id && field(f.frame, "type") != Some("ping"))
+    ->Js.Array.map(~f=f => {
+        let text = name => Option.value(field(f.frame, name), ~default="");
+        switch (text("type")) {
+        | "select" => "select " ++ text("subscription")
+        | "mutation" => text("action") ++ " over " ++ text("channel")
+        | kind => kind ++ " " ++ text("channel")
+        };
+      });
+  let sorted = values => List.sort(compare, Array.to_list(values));
+  /* Waits until the page has sent exactly this. After it, the scopes in [left]
+     may be left in any order. */
+  let expect = (~ms=?, ~left=[||], label, id, sent) => {
+    let n = Array.length(sent);
+    let left = sorted(left->Js.Array.map(~f=scope => "unsubscribe " ++ scope));
+    wait(~ms?, label, s => {
+      let all = said(s, id);
+      Js.Array.slice(~start=0, ~end_=n, all) == sent
+      && sorted(Js.Array.slice(~start=n, all)) == left;
+    })
+    |> catch(_ => {
+         let* s = stats();
+         reject(Failure(label ++ ": " ++ String.concat(", ", Array.to_list(said(s, id)))));
+       });
+  };
+  let idOf = (stats, id, action) =>
+    switch (frames(stats, id, "mutation")
+            ->Js.Array.find(~f=f => field(f.frame, "action") == Some(action))) {
+    | Some(f) => Option.get(field(f.frame, "actionId"))
+    | None => failwith("not sent: " ++ action)
+    };
+  let saved = scope =>
+    {|{"type":"snapshot","channel":"|} ++ scope ++ {|","payload":"|} ++ scope ++ {|:saved"}|};
+  let and_ = (more, sent) => sent->Js.Array.concat(~other=more);
+
+  /* What the page hears. An event too many shows up in the next step. The page
+     can react once, when a connection opens or when the server says so. */
+  let listener = (~reaction=ref(() => ()), told, event: StoreEvents.store_event(string)) =>
+    switch (event) {
+    | Open
+    | Reconnect
+    | CustomEvent(_) =>
+      let react = reaction^;
+      reaction := (() => ());
+      react();
+    | ActionAcked({action: Some(action), _}) => told := ["ok " ++ action, ...told^]
+    | ActionFailed({action: Some(action), _}) => told := ["failed " ++ action, ...told^]
+    | _ => ()
+    };
+  let wasTold = (label, told, expected) => {
+    let* _ = wait(label, _ => List.length(told^) >= List.length(expected));
+    check(List.sort(compare, told^) == expected, label ++ ": " ++ String.concat(", ", told^));
+    told := [];
+    resolve();
+  };
+
+  let inOrder = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    let* bobs = seed(~identity="bob", "bobs:write");
+    let* legacy = seed("legacy:write");
+    let* unreadable = seed(~identity=me, ~json=int_to_json(1), "unreadable:write");
+    let* early = seed("empty:early");
+    let* created = seed(~identity=me, "draft:create");
+    let* noted = seed(~identity=me, "empty:note");
+    let* removed = seed(~identity=me, "draft:remove");
+    let* settled = seed(~identity=me, "elsewhere:write");
+    let* beside = seed(~identity="bob", "bobs-other:write");
+    let* broken = seed(~identity=me, ~json=int_to_json(1), "empty:broken");
+    module Store = (val create(name));
+    let told = ref([]);
+    let reaction = ref(() => ());
+    let _ = Store.Events.listen(listener(~reaction, told));
+    let view = Store.hydrateStore();
+
+    let sent = [|
+      "select empty", "empty:early over empty", "select draft", "draft:create over draft",
+      "empty:note over empty", "draft:remove over draft",
+      "select elsewhere", "elsewhere:write over elsewhere",
+    |];
+    let* _ = expect("other scopes, in the order of their actions", id, sent);
+    let* _ = wait("the page shows what it can read", _ => view.value == "empty:note");
+    let* () = send(~frame=Mixed.batch([
+      saved("empty"), saved("draft"), saved("elsewhere"),
+      Mixed.reply("empty", early, "ok"), Mixed.reply("draft", created, "ok"),
+      Mixed.reply("empty", noted, "ok"), Mixed.reply("draft", removed, "error"),
+    ]), id);
+    let* _ = expect(~left=[|"draft"|], "a scope is left with its last action", id, sent);
+    let* () = wasTold("the page hears of its own and of failures", told,
+      ["failed draft:remove", "ok empty:early", "ok empty:note"]);
+    let* () = haveStatus("what the server has done", "acked", [|early, created, noted|]);
+    let* () = haveStatus("what it has rejected", "failed", [|removed|]);
+
+    /* Another tab settles the one that is left, and its row goes. */
+    let* () = StoreActionLedger.deleteByIds(~storeName=name, ~ids=[|settled|], ());
+    let retryCount = StoreActionLedger.maxRetries;
+    let* waiting = seed(~identity=me, ~retryCount, "away:before");
+    let* slow = seed(~identity=me, ~retryCount, "slow:write");
+    let* () = send(id);
+    let id = id + 1;
+    let* _ = expect("what another tab has settled is not sent again", id, [|
+      "select empty", "select away", "away:before over away", "select slow", "slow:write over slow",
+    |]);
+
+    let late = expectRejection(Store.dispatchForMutation("empty:late"));
+    let* _ = wait("a last action there", s =>
+      said(s, id)->Js.Array.includes(~value="empty:late over empty"));
+    /* Even what is dispatched as soon as the connection opens waits its turn. */
+    reaction := (() => Store.dispatchForMutation("away:hello")->ignore);
+    let opened = Store.dispatchForMutation("away:open");
+    let* rejected = late;
+    let id = id + 1;
+    let sent = [|
+      "select away", "away:before over away", "select slow", "slow:write over slow",
+      "select empty", "empty:late over empty", "away:open over away", "away:hello over away",
+    |];
+    let* s = expect("what the last scope has left, and what had waited in this one", id, sent);
+    let* () = send(~frame=Mixed.batch([
+      saved("away"), saved("slow"), saved("empty"), Mixed.reply("away", waiting, "ok"),
+      Mixed.reply("empty", idOf(s, id, "empty:late"), "ok"),
+      Mixed.reply("away", idOf(s, id, "away:open"), "ok"),
+      Mixed.reply("away", idOf(s, id, "away:hello"), "ok"),
+    ]), id);
+    let* () = opened;
+    check(rejected, "the caller in the last scope still waits");
+    let* _ = expect(~ms=8000., ~left=[|"empty", "slow"|], "one without an answer is left as well", id, sent);
+    let* row = StoreActionLedger.get(~storeName=name, ~id=slow, ());
+    check(
+      switch (row) {
+      | Some(row: StoreActionLedger.t) => row.status == "pending" && row.retryCount == 0
+      | None => false
+      },
+      "an action without an answer does not wait for another connection",
+    );
+    let* () = wasTold("the page hears of the scope that is open", told,
+      ["ok away:before", "ok away:hello", "ok away:open"]);
+
+    /* A listener can move on as soon as the connection opens. */
+    let* kept = seed(~identity=me, "home:kept");
+    let* _ = seed(~identity=me, ~json=int_to_json(1), "home:unreadable");
+    reaction := (() => Store.dispatchForMutation("home:enter")->ignore);
+    let* () = send(id);
+    let id = id + 2;
+    let sent = [|
+      "select home", "select slow", "slow:write over slow", "home:kept over home", "home:enter over home",
+    |];
+    let* _ = expect("an action that cannot be read holds up no other", id, sent);
+    let next = Store.dispatchForMutation("home:next");
+    let* s = expect("a new action goes out", id, sent |> and_([|"home:next over home"|]));
+    let* () = send(~frame=Mixed.batch([
+      saved("home"), saved("slow"), Mixed.reply("slow", slow, "ok"), Mixed.reply("home", kept, "ok"),
+      Mixed.reply("home", idOf(s, id, "home:enter"), "ok"),
+      Mixed.reply("home", idOf(s, id, "home:next"), "ok"),
+    ]), id);
+    let* () = next;
+    let* () = wasTold("the scope that a listener has opened", told,
+      ["ok home:enter", "ok home:kept", "ok home:next"]);
+
+    /* What the page cannot read back from the ledger is not settled by that. */
+    let odd = Store.dispatchForMutation("home:odd");
+    let* s = wait("one more action", s =>
+      said(s, id)->Js.Array.includes(~value="home:odd over home"));
+    let* row = StoreActionLedger.get(~storeName=name, ~id=idOf(s, id, "home:odd"), ());
+    let row: StoreActionLedger.t = {...Option.get(row), action: int_to_json(1)};
+    let* () = StoreActionLedger.put(~storeName=name, row);
+    let* () = send(id);
+    let id = id + 1;
+    let* s = expect("it is sent from memory", id, [|"select home", "home:odd over home"|]);
+    let* () = send(~frame=Mixed.batch([
+      saved("home"), Mixed.reply("home", idOf(s, id, "home:odd"), "ok"),
+    ]), id);
+    let* () = odd;
+    let* () = wasTold("it is settled by the answer", told, ["ok home:odd"]);
+
+    /* An action can end the last subscription. It goes over that one. */
+    let closed = expectRejection(Store.dispatchForMutation("nowhere:close"));
+    let* _ = wait("no connection", s => s.active == 0);
+    let back = Store.dispatchForMutation("home:back");
+    let* rejected = closed;
+    let id = id + 1;
+    let* s = expect("an action that ended the last subscription", id,
+      [|"select home", "nowhere:close over home", "home:back over home"|]);
+    let* () = send(~frame=Mixed.batch([
+      saved("home"), Mixed.reply("home", idOf(s, id, "nowhere:close"), "error"),
+      Mixed.reply("home", idOf(s, id, "home:back"), "ok"),
+    ]), id);
+    let* () = back;
+    check(rejected, "the caller without a subscription still waits");
+    let* () = wasTold("its failure is no refusal of the scope", told,
+      ["failed nowhere:close", "ok home:back"]);
+
+    /* Two that ended different ones go over these two. */
+    Store.dispatch("nowhere:one");
+    Store.dispatch("away:visit");
+    let id = id + 1;
+    let* _ = expect("one has ended the channel of its last scope", id,
+      [|"select away", "select home", "nowhere:one over home", "away:visit over away"|]);
+    Store.dispatch("nowhere:two");
+    Store.dispatch("home:again");
+    let id = id + 1;
+    let sent = [|
+      "select home", "nowhere:one over home", "select away", "away:visit over away",
+      "nowhere:two over away", "home:again over home",
+    |];
+    let* s = expect("each of them goes over the one that it has ended", id, sent);
+    let ok = (channel, action) => Mixed.reply(channel, idOf(s, id, action), "ok");
+    let* () = send(~frame=Mixed.batch([
+      saved("home"), saved("away"), ok("home", "nowhere:one"), ok("away", "away:visit"),
+      ok("away", "nowhere:two"), ok("home", "home:again"),
+    ]), id);
+    let* _ = expect(~left=[|"away"|], "the other channel is left after its last action", id, sent);
+    let* () = wasTold("the page hears of its own", told, ["ok home:again"]);
+
+    /* Somebody else takes over just as the server rejects an action. */
+    let* last = seed(~identity=me, "away:last");
+    let* () = send(id);
+    let id = id + 1;
+    let* _ = expect("a last action of hers", id, [|"select home", "select away", "away:last over away"|]);
+    reaction := (() => Store.dispatchForMutation("bobs:enter")->ignore);
+    let* () = send(~frame=Mixed.batch([
+      saved("home"), saved("away"), Mixed.reply("away", last, "error"),
+      {|{"type":"custom","channel":"home","payload":"now"}|},
+    ]), id);
+    let id = id + 1;
+    let sent = [|
+      "select bobs", "bobs:write over bobs", "select bobs-other", "bobs-other:write over bobs-other",
+      "bobs:enter over bobs",
+    |];
+    let* s = expect("he sends what he has left, and nothing of hers", id, sent);
+    let* () = send(~frame=Mixed.batch([
+      saved("bobs"), saved("bobs-other"),
+      Mixed.reply("bobs", bobs, "ok"), Mixed.reply("bobs-other", beside, "ok"),
+      Mixed.reply("bobs", idOf(s, id, "bobs:enter"), "ok"),
+    ]), id);
+    let* _ = expect(~left=[|"bobs-other"|], "his other scope is left", id, sent);
+    let* () = wasTold("he hears nothing of hers", told, ["ok bobs:enter", "ok bobs:write"]);
+    let* () = haveStatus("her action is settled all the same", "failed", [|last|]);
+
+    /* After a sign-out nobody is known. */
+    let* hers = seed(~identity=me, "away:hers");
+    let* desk = seed(~identity=me, "desk:write");
+    let entered = Store.dispatchForMutation("lobby:enter");
+    let id = id + 1;
+    let* s = expect("nobody sends what others have left", id,
+      [|"select lobby", "lobby:enter over lobby"|]);
+    let* () = send(~frame=Mixed.batch([
+      saved("lobby"), Mixed.reply("lobby", idOf(s, id, "lobby:enter"), "ok"),
+    ]), id);
+    let* () = entered;
+    let* () = wasTold("an action of nobody goes out", told, ["ok lobby:enter"]);
+
+    /* The store goes just as the server answers for what she had left. */
+    Store.dispatch("home:end");
+    let id = id + 1;
+    let* _ = expect("she is back", id, [|
+      "select home", "select away", "away:hers over away", "select desk", "desk:write over desk",
+      "home:end over home",
+    |]);
+    reaction := Store.dispose;
+    let* () = send(~frame=Mixed.batch([
+      saved("home"), saved("away"), saved("desk"),
+      Mixed.reply("away", hers, "ok"), Mixed.reply("desk", desk, "error"),
+      {|{"type":"custom","channel":"home","payload":"now"}|},
+    ]), id);
+    let* _ = wait("scopes released", s => s.active == 0);
+    let* () = haveStatus("what the server has accepted last", "acked", [|hers|]);
+    let* () = haveStatus("what it has rejected last", "failed", [|desk|]);
+    let* () = haveStatus("what is too old or unreadable", "pending", [|legacy, unreadable, broken|]);
+    check(told^ == [], "the page heard more: " ++ String.concat(", ", told^));
+    resolve();
+  };
+
+  /* Two stores of a page share a connection and a ledger. */
+  let together = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    let store = "test.together";
+    let* shared = seed(~store, ~identity=me, "shared:write");
+    let session = owner();
+    module A = (val create(~owner=session, store));
+    module B = (val create(~owner=session, store));
+    let _ = A.hydrateStore();
+    let _ = B.hydrateStore();
+    let* _ = wait("one of them sends it", s => Array.length(frames(s, id, "mutation")) == 1);
+    let* () = send(~frame=Mixed.batch([
+      saved("empty"), saved("shared"), Mixed.reply("shared", shared, "ok"),
+    ]), id);
+    let* s = wait("both leave its scope", s => Array.length(frames(s, id, "unsubscribe")) == 1);
+    check(Array.length(frames(s, id, "mutation")) == 1, "both have sent it");
+    A.dispose();
+    B.dispose();
+    Owner.retire(session);
+    let* _ = wait("both released", s => s.active == 0);
+    resolve();
+  };
+
+  /* Only the store that sends an action gets the answer. One that waits for it
+     asks again, and the server answers every time. */
+  let apart = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    let store = "test.apart";
+    let session = owner();
+    module Other = (val create(~owner=session, store));
+    module Store = (val create(~owner=session, store));
+    let _ = Other.hydrateStore();
+    let entered = Other.dispatchForMutation("away:enter");
+    let sent = [|"select away", "away:enter over away"|];
+    let* s = expect("the other store has another scope", id, sent);
+    let* () = send(~frame=Mixed.batch([
+      saved("away"), Mixed.reply("away", idOf(s, id, "away:enter"), "ok"),
+    ]), id);
+    let* () = entered;
+    let mine = ref(None);
+    let _ = Store.Events.listen((event: StoreEvents.store_event(string)) =>
+      switch (event) {
+      | Close when Option.is_none(mine^) =>
+        mine := Some(Store.dispatchForMutation("empty:mine"))
+      | _ => ()
+      }
+    );
+    let _ = Store.hydrateStore();
+    let* _ = expect("both are there", id, sent |> and_([|"select empty"|]));
+    let* () = send(id);
+    /* It has no retry left when the connection returns. */
+    let* _ = wait("this one has an action", _ => Option.is_some(mine^));
+    let* rows = StoreActionLedger.getByScope(~storeName=store, ~scopeKey="empty", ());
+    let row: StoreActionLedger.t = {...rows[0], retryCount: StoreActionLedger.maxRetries};
+    let* () = StoreActionLedger.put(~storeName=store, row);
+    let id = id + 1;
+    let sent = [|"select away", "select empty", "empty:mine over empty"|];
+    let* s = expect("the other store sends it", id, sent);
+    let answer = Mixed.reply("empty", idOf(s, id, "empty:mine"), "ok");
+    let* () = send(~frame=Mixed.batch([saved("away"), saved("empty"), answer]), id);
+    let* s = expect(~ms=8000., "this one asks again", id,
+      sent |> and_([|"empty:mine over empty"|]));
+    let ids = frames(s, id, "mutation")->Js.Array.map(~f=f => field(f.frame, "actionId"));
+    check(ids[0] == ids[1], "it asks with another ID");
+    let* () = send(~frame=answer, id);
+    let* () = Option.get(mine^);
+    Other.dispose();
+    Store.dispose();
+    Owner.retire(session);
+    let* _ = wait("both scopes released", s => s.active == 0);
+    resolve();
+  };
+
+  /* A scope can become somebody else's while its key stays the same. The guide
+     advises against that, but even then nobody sends what others have left. */
+  let sameKey = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    module Store = (val create("test.key"));
+    let reaction = ref(() => ());
+    let _ = Store.Events.listen(listener(~reaction, ref([])));
+    let _ = Store.hydrateStore();
+    Store.dispatch("home:left");
+    Store.dispatch("desk:hers");
+    let* s = expect("she has left something at home", id, [|
+      "select desk", "select home", "home:left over home", "desk:hers over desk",
+    |]);
+    reaction := (() => Store.dispatch("desk:next"));
+    let* () = send(~frame=Mixed.batch([
+      {|{"type":"snapshot","channel":"desk","payload":"desk:his"}|},
+      Mixed.reply("desk", idOf(s, id, "desk:hers"), "ok"),
+    ]), id);
+    let* () = send(id);
+    let* _ = expect("he does not send that from the same scope", id + 1,
+      [|"select desk", "desk:next over desk"|]);
+    Store.dispose();
+    let* _ = wait("the desk is released", s => s.active == 0);
+    resolve();
+  };
+
+  /* On a shared connection the next scope is open at once, while the store still
+     tells its listeners that the first one is. */
+  let atOnce = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    let session = owner();
+    let mux = Owner.borrow(session);
+    let kept = subscribe(~channel="kept", mux);
+    let* _ = expect("something else keeps the connection open", id, [|"select kept"|]);
+    module Store = (val create(~owner=session, "test.at-once"));
+    let told = ref([]);
+    let reaction = ref(() => Store.dispatch("away:enter"));
+    let _ = Store.Events.listen(listener(~reaction, told));
+    let _ = Store.hydrateStore();
+    let sent = [|
+      "select kept", "select empty", "unsubscribe empty", "select away", "away:enter over away",
+    |];
+    let* _ = expect("what a listener does in the next scope goes out", id, sent);
+    Store.dispatch("away:next");
+    let* s = expect("and so does a new action", id, sent |> and_([|"away:next over away"|]));
+    let* () = send(~frame=Mixed.batch([
+      saved("away"), Mixed.reply("away", idOf(s, id, "away:enter"), "ok"),
+      Mixed.reply("away", idOf(s, id, "away:next"), "ok"),
+    ]), id);
+    let* () = wasTold("the page hears of both", told, ["ok away:enter", "ok away:next"]);
+    Store.dispose();
+    Mux.unsubscribe(mux, kept);
+    Owner.retire(session);
+    let* _ = wait("the shared connection is released", s => s.active == 0);
+    resolve();
+  };
+
+  let run = () => {
+    let* () = inOrder();
+    let* () = together();
+    let* () = apart();
+    let* () = sameKey();
+    atOnce();
+  };
+
+  type storage;
+  external storage: storage = "indexedDB";
+  [@mel.set] external setOpen: (storage, (. string, int) => unit) => unit = "open";
+  [@mel.scope "Reflect"] external restore: (storage, string) => bool = "deleteProperty";
+
+  /* The browser saves nothing, so what is unsent is only in memory. */
+  let unsaved = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    setOpen(storage, (. _, _) => failwith("no storage"));
+    module Store = (val create("test.unsaved"));
+    let told = ref([]);
+    let _ = Store.Events.listen(listener(told));
+    let _ = Store.hydrateStore();
+    let first = expectRejection(Store.dispatchForMutation("empty:first"));
+    let* _ = expect("an action that is not saved", id, [|"select empty", "empty:first over empty"|]);
+    let burst = Array.init(8, n => "away:" ++ string_of_int(n));
+    let pending = all(burst->Js.Array.map(~f=action => Store.dispatchForMutation(action)));
+    let* rejected = first;
+    let id = id + 1;
+    let* s = expect("it goes out from the next scope, and a burst stays in order", id,
+      [|"select away", "select empty", "empty:first over empty"|]
+      |> and_(burst->Js.Array.map(~f=action => action ++ " over away")));
+    let replies = burst->Js.Array.map(~f=action => Mixed.reply("away", idOf(s, id, action), "ok"));
+    let* () = send(~frame=Mixed.batch([
+      saved("away"), saved("empty"), Mixed.reply("empty", idOf(s, id, "empty:first"), "ok"),
+      ...Array.to_list(replies),
+    ]), id);
+    let* _ = pending;
+    check(rejected, "the caller of an action that is not saved still waits");
+    let* () = wasTold("the page hears of the burst", told,
+      Array.to_list(burst->Js.Array.map(~f=action => "ok " ++ action)));
+    Store.dispose();
+    restore(storage, "open")->ignore;
+    let* _ = wait("the last scope released", s => s.active == 0);
+    resolve();
+  };
+
+  module Reads = {
+    type ledger;
+    type read;
+    [@mel.scope "IDBObjectStore"] external ledger: ledger = "prototype";
+    [@mel.get] external read: ledger => read = "getAll";
+    [@mel.set] external setRead: (ledger, read) => unit = "getAll";
+    external failing: ((. unit) => unit) => read = "%identity";
+    /* Reading a whole ledger fails this often. Returns how to end that. */
+    let fail = times => {
+      let works = read(ledger);
+      let restore = () => setRead(ledger, works);
+      let left = ref(times);
+      setRead(ledger, failing((. ()) => {
+        decr(left);
+        if (left^ == 0) {restore()};
+        failwith("The ledger cannot be read");
+      }));
+      restore;
+    };
+
+    type request = {mutable onerror: unit => unit};
+    external hanging: ((. unit) => request) => read = "%identity";
+    /* The next read of a whole ledger takes until this is called, and fails. */
+    let hang = () => {
+      let works = read(ledger);
+      let request = {onerror: () => ()};
+      setRead(ledger, hanging((. ()) => {
+        setRead(ledger, works);
+        request;
+      }));
+      () => request.onerror();
+    };
+  };
+
+  let unreliable = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    let store = "test.unreliable";
+    let* older = seed(~store, ~identity=me, "older:write");
+    /* It works again after that. */
+    let _restore = Reads.fail(2);
+    module Store = (val create(store));
+    let _ = Store.hydrateStore();
+    let newer = Store.dispatchForMutation("empty:newer");
+    let* s = expect("a read that fails twice lets no newer action go first", id,
+      [|"select empty", "select older", "older:write over older", "empty:newer over empty"|]);
+    let* () = send(~frame=Mixed.batch([
+      saved("empty"), saved("older"), Mixed.reply("older", older, "ok"),
+      Mixed.reply("empty", idOf(s, id, "empty:newer"), "ok"),
+    ]), id);
+    let* () = newer;
+
+    /* The page moves on while the ledger is still being read. */
+    let* again = seed(~store, ~identity=me, "older:again");
+    let restore = Reads.fail(1000);
+    let* () = send(id);
+    let id = id + 1;
+    let* _ = expect("it cannot read the ledger", id, [|"select empty"|]);
+    Store.dispatch("away:moved");
+    restore();
+    let id = id + 1;
+    let sent = [|"select away", "select older", "older:again over older", "away:moved over away"|];
+    let* _ = expect("the next scope reads it anew", id, sent);
+    let after = Store.dispatchForMutation("away:after");
+    let* s = expect("nothing holds up a new action there", id,
+      sent |> and_([|"away:after over away"|]));
+    let* () = send(~frame=Mixed.batch([
+      saved("away"), saved("older"), Mixed.reply("older", again, "ok"),
+      Mixed.reply("away", idOf(s, id, "away:moved"), "ok"),
+      Mixed.reply("away", idOf(s, id, "away:after"), "ok"),
+    ]), id);
+    let* () = after;
+
+    /* A read that does not end holds up a new action, but only for a while. */
+    let fail = Reads.hang();
+    let start = Js.Date.now();
+    let* () = send(id);
+    let id = id + 1;
+    let* _ = expect("this read does not end", id, [|"select away"|]);
+    let patient = Store.dispatchForMutation("away:patient");
+    let* s = expect(~ms=8000., "a new action goes out all the same", id,
+      [|"select away", "away:patient over away"|]);
+    check(Js.Date.now() -. start >= 5000., "a new action does not wait for the read");
+    fail();
+    let* () = send(~frame=Mixed.batch([
+      saved("away"), Mixed.reply("away", idOf(s, id, "away:patient"), "ok"),
+    ]), id);
+    let* () = patient;
+
+    /* A read from before a reconnect ends after it, when another tab has settled
+       an action that is on its way here. */
+    let* slow = seed(~store, ~identity=me, "slow:write");
+    let fail = Reads.hang();
+    let* () = send(id);
+    let id = id + 1;
+    let* _ = expect("this read takes long", id, [|"select away"|]);
+    let* () = send(id);
+    let id = id + 1;
+    let sent = [|"select away", "select slow", "slow:write over slow"|];
+    let* _ = expect("the next connection reads again", id, sent);
+    let* row = StoreActionLedger.get(~storeName=store, ~id=slow, ());
+    let row: StoreActionLedger.t = {...Option.get(row), status: "acked"};
+    let* () = StoreActionLedger.put(~storeName=store, row);
+    fail();
+    /* Long enough for another try. */
+    let* () = sleep(400);
+    let* () = send(~frame=Mixed.batch([
+      saved("away"), saved("slow"), Mixed.reply("slow", slow, "ok"),
+    ]), id);
+    let* _ = expect(~left=[|"slow"|], "only the newer read counts", id, sent);
+
+    let left = expectRejection(Store.dispatchForMutation("empty:left"));
+    let id = id + 1;
+    let* _ = expect("an action that is saved", id, [|"select empty", "empty:left over empty"|]);
+    let restore = Reads.fail(1000);
+    let next = Store.dispatchForMutation("away:next");
+    let* rejected = left;
+    let id = id + 1;
+    let* s = expect("without the ledger, what the page remembers goes out in order", id,
+      [|"select away", "select empty", "empty:left over empty", "away:next over away"|]);
+    let* () = send(~frame=Mixed.batch([
+      saved("away"), saved("empty"), Mixed.reply("empty", idOf(s, id, "empty:left"), "ok"),
+      Mixed.reply("away", idOf(s, id, "away:next"), "ok"),
+    ]), id);
+    let* () = next;
+    check(rejected, "the caller of an action that is left still waits");
+    Store.dispose();
+    restore();
+    let* _ = wait("its scopes released", s => s.active == 0);
+    resolve();
+  };
+
+  /* A listener fails as the next scope opens, so the store does not read the
+     ledger there. A read that was cut off before holds up no new action. */
+  let cutOff = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    let fail = Reads.hang();
+    module Store = (val create("test.cut-off"));
+    let told = ref([]);
+    let reaction = ref(() => ());
+    let _ = Store.Events.listen(listener(~reaction, told));
+    let _ = Store.hydrateStore();
+    let* _ = expect("the first scope reads the ledger", id, [|"select empty"|]);
+    reaction := (() => failwith("This listener fails"));
+    Store.dispatch("away:moved");
+    let id = id + 1;
+    let* _ = wait("the next scope is open", s =>
+      said(s, id)->Js.Array.includes(~value="select away"));
+    Store.dispatch("away:next");
+    let* s = wait("a new action goes out there", s =>
+      said(s, id)->Js.Array.includes(~value="away:next over away"));
+    fail();
+    let* () = send(~frame=Mixed.batch([
+      saved("away"), Mixed.reply("away", idOf(s, id, "away:next"), "ok"),
+    ]), id);
+    let* () = wasTold("the page hears of it", told, ["ok away:next"]);
+    Store.dispose();
+    let* _ = wait("the next scope is released", s => s.active == 0);
+    resolve();
+  };
+
+  let storageFails = () => {
+    let* () = unsaved();
+    let* () = unreliable();
+    cutOff();
+  };
+
+  module Clock = {
+    type date;
+    type now = (. unit) => float;
+    external date: date = "Date";
+    [@mel.get] external now: date => now = "now";
+    [@mel.set] external setNow: (date, now) => unit = "now";
+    /* Sets the clock forward. Returns how to set it back. */
+    let skip = ms => {
+      let real = now(date);
+      setNow(date, (. ()) => real(. ()) +. ms);
+      () => setNow(date, real);
+    };
+  };
+
+  /* Another scope can have the channel of the open one. A shared connection asks
+     for it once more if the answer is there already. */
+  let sameChannel = (~owner=?, ()) => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    let store = "test.channel";
+    let* twin = seed(~store, ~identity=me, ~channel="empty", "twin:write");
+    module Store = (val create(~owner?, store));
+    let told = ref([]);
+    let _ = Store.Events.listen(listener(told));
+    let view = Store.hydrateStore();
+    let sent = [|"select empty", "twin:write over empty"|];
+
+    /* The server refuses it at first, and so it has not looked at the action. */
+    let* _ = expect("it goes over the open channel", id, sent);
+    let* () = send(~frame=Mixed.batch([Mixed.reply("empty", twin, "error"), saved("empty")]), id);
+    let* _ = wait("the channel is open later", _ => view.value == "empty:saved");
+    let* () = haveStatus(~store, "an action over a refused channel", "syncing", [|twin|]);
+
+    /* This time it accepts the channel before the ledger has been read. */
+    let _restore = Reads.fail(2);
+    let* () = send(id);
+    let id = id + 1;
+    let* _ = expect("the channel is open first", id, [|"select empty"|]);
+    let* () = send(~frame=saved("empty"), id);
+    let more = Option.is_some(owner) ? [|"select empty"|] : [||];
+    let* _ = expect("the action follows", id, more |> and_(sent));
+    let* () = send(~frame=Mixed.reply("empty", twin, "error"), id);
+    let* () = wasTold("then an error is about the action", told, ["failed twin:write"]);
+    let* () = haveStatus(~store, "a rejected action", "failed", [|twin|]);
+    Store.dispose();
+    Option.iter(Owner.retire, owner);
+    let* _ = wait("the channel is released", s => s.active == 0);
+    resolve();
+  };
+
+  /* The server accepts only some of the other scopes. */
+  let refused = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    let* locked = seed(~identity=me, "locked:write");
+    let* later = seed(~identity=me, "later:write");
+    module Store = (val create(name));
+    let told = ref([]);
+    let _ = Store.Events.listen(listener(told));
+    let _ = Store.hydrateStore();
+    let tried = [|
+      "select empty", "select locked", "locked:write over locked", "select later", "later:write over later",
+    |];
+
+    /* Dream answers a write with an error if it has refused the scope. */
+    let* _ = expect("two other scopes", id, tried);
+    let* () = send(~frame=Mixed.batch([saved("empty"), Mixed.reply("locked", locked, "error")]), id);
+    let* _ = expect(~left=[|"locked"|], "the refused one is left", id, tried);
+    let* () = haveStatus("a refused scope keeps its action", "syncing", [|locked|]);
+
+    /* The edge transport closes the connection instead, with 1008 or 1012. */
+    let close = (~answers=[], code, id) => {
+      let* () = answers == [] ? resolve() : send(~frame=Mixed.batch(List.map(saved, answers)), id);
+      send(~code, id);
+    };
+    let rec again = (expected, id, closes) =>
+      switch (closes) {
+      | [] => resolve(id)
+      | [close, ...rest] =>
+        let* () = close(id);
+        let* _ = expect("it is tried again", id + 1, expected);
+        again(expected, id + 1, rest);
+      };
+    let answers = ["empty"];
+    let* id = again(tried, id, [
+      id => send(id),
+      close(1012),            /* before it has answered even for the open scope */
+      close(~answers, 1006),  /* the network has failed */
+      close(~answers, 1013),  /* busy */
+      close(~answers, 1008),
+      close(~answers, 1012),
+    ]);
+    let* () = close(~answers, 1012, id);
+    let id = id + 1;
+    let tried = [|"select empty", "select later", "later:write over later"|];
+    let* _ = expect("only the refused scope is left alone", id, tried);
+
+    /* An action can be the reason as well, after an answer for its scope. */
+    let spoil = close(~answers=["empty", "later"], 1012);
+    let* id = again(tried, id, [spoil, spoil]);
+    let* last = seed(~identity=me, "last:write");
+    let* () = spoil(id);
+    let id = id + 1;
+    let sent = [|"select empty", "select last", "last:write over last"|];
+    let* _ = expect("an action that ends every connection is left alone", id, sent);
+
+    /* Only what happens in a row counts. */
+    let spoil = close(~answers=["empty", "last"], 1012);
+    let* id = again(sent, id, [spoil, spoil]);
+    let* () = send(~frame=Mixed.batch([saved("empty"), saved("last"), Mixed.reply("last", last, "ok")]), id);
+    let* _ = expect(~left=[|"last"|], "the rest goes on", id, sent);
+    let* second = seed(~identity=me, "last:again");
+    let* () = send(id);
+    let id = id + 1;
+    let sent = [|"select empty", "select last", "last:again over last"|];
+    let* _ = expect("the scope has another action", id, sent);
+    let* id = again(sent, id, [spoil]);
+
+    /* A refusal ends with the store that has got it. */
+    Store.dispose();
+    let* _ = wait("the store is gone", s => s.active == 0);
+    let _ = Store.hydrateStore();
+    let id = id + 1;
+    let others = [|"select later", "later:write over later", "select last", "last:again over last"|];
+    let sent = [|"select empty", "select locked", "locked:write over locked"|] |> and_(others);
+    let* _ = expect("a new mount tries all of them again", id, sent);
+    let* id = again(sent, id, [close(~answers, 1012), close(~answers, 1012)]);
+    let* () = close(~answers, 1012, id);
+    let id = id + 1;
+    let* _ = expect("the first one is left alone again", id, [|"select empty"|] |> and_(others));
+
+    /* Nor does it last for ever: it can have had another reason. */
+    let* () = send(id);
+    let* _ = wait("the connection ends", s => s.active == 0);
+    let restore = Clock.skip(300000.);
+    let id = id + 1;
+    let* _ = expect("it is tried again after five minutes", id, sent);
+    /* What was before that no longer counts. */
+    let* id = again(sent, id, [close(~answers, 1012)]);
+    let* () = send(~frame=Mixed.batch([
+      saved("empty"), saved("locked"), saved("later"), saved("last"),
+      Mixed.reply("locked", locked, "ok"), Mixed.reply("later", later, "ok"), Mixed.reply("last", second, "ok"),
+    ]), id);
+    let* _ = expect(~left=[|"locked", "later", "last"|], "all of them are left", id, sent);
+    Store.dispose();
+    let* _ = wait("refused scopes released", s => s.active == 0);
+    restore();
+    check(told^ == [], "the page heard of other scopes: " ++ String.concat(", ", told^));
+    haveStatus("what was refused is done now", "acked", [|locked, later, second|]);
+  };
+
+  let refusals = () => {
+    let* () = sameChannel();
+    let* () = sameChannel(~owner=owner(), ());
+    refused();
+  };
+};
+
 switch (mode) {
-| "#owner" | "#session-review" | "#sessions" | "#mixed" | "#review" | "#visibility" =>
+| "#owner" | "#session-review" | "#sessions" | "#mixed" | "#review" | "#visibility"
+| "#scopes" | "#storage" | "#refusals" =>
   (switch (mode) {
    | "#owner" => StoreOwnerTest.transport()
    | "#review" => Mixed.review()
    | "#sessions" => Mixed.sessions()
    | "#session-review" => Mixed.sessionReview()
    | "#visibility" => Mixed.visibility()
+   | "#scopes" => Scopes.run()
+   | "#storage" => Scopes.storageFails()
+   | "#refusals" => Scopes.refusals()
    | _ => Mixed.run()
    })
   |> then_(() => {report(body, "Owner checks passed"); resolve()})
