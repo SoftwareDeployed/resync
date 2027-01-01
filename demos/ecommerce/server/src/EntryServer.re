@@ -1,6 +1,6 @@
 open Lwt.Syntax;
 
-let getServerState = (context: UniversalRouterDream.serverContext(Store.t)) => {
+let getServerState = (context: UniversalRouterDream.serverContext(Routes.pageState)) => {
   let UniversalRouterDream.{ basePath, request, params } = context;
   let* premiseRow =
     Dream.sql(request, (module Db: Caqti_lwt.CONNECTION) =>
@@ -50,7 +50,7 @@ let getServerState = (context: UniversalRouterDream.serverContext(Store.t)) => {
         Array.of_list(inventoryRows),
       );
     let* order =
-      switch (List.exists((route: UniversalRouter.routeConfig(Store.t)) =>
+      switch (List.exists((route: UniversalRouter.routeConfig(Routes.pageState)) =>
         route.id == Some("order"), context.matchResult.routes)) {
       | true =>
         switch (UniversalRouter.Params.find("id", params)) {
@@ -108,16 +108,15 @@ let getServerState = (context: UniversalRouterDream.serverContext(Store.t)) => {
     let config: Model.t = {
       inventory,
       premise: Some(premise),
-      order,
     };
-    let store = Store.createStore(config);
-    Lwt.return(UniversalRouterDream.State(store));
+    let state: Routes.pageState = {store: Store.createStore(config), order};
+    Lwt.return(UniversalRouterDream.State(state));
   };
 };
 
-let render = (~context, ~serverState: Store.t, ()) => {
-  let store = serverState;
-  let serializedState = Store.serializeState(serverState.config);
+let render = (~context, ~serverState: Routes.pageState, ()) => {
+  let Routes.{store, order} = serverState;
+  let serializedState = Store.serializeState(store.config);
   let UniversalRouterDream.{
     basePath,
     pathname: serverPathname,
@@ -126,26 +125,44 @@ let render = (~context, ~serverState: Store.t, ()) => {
   let app =
     <UniversalRouter
       router=Routes.router
-      state=store
+      state=serverState
       basePath
       serverPathname
       serverSearch
     />;
+  /* The browser gets the order apart from the state of the store. */
+  let router =
+    switch (order) {
+    | None => Routes.router
+    | Some(order) => {
+        ...Routes.router,
+        UniversalRouter.document: {
+          ...Routes.router.document,
+          UniversalRouter.afterMain:
+            UniversalRouter.mergeAfterMain(
+              Routes.router.document.afterMain,
+              PlacedOrder.script(order),
+            ),
+        },
+      }
+    };
   let document =
     UniversalRouter.renderDocument(
-      ~router=Routes.router,
+      ~router,
       ~children=app,
       ~basePath,
       ~pathname=serverPathname,
       ~search=serverSearch,
       ~serializedState,
-      ~state=store,
+      ~state=serverState,
       (),
     );
 
   <Store.Context.Provider value=store>
     <CartStore.Context.Provider value=CartStore.empty>
-      document
+      <PlacedOrder.Context.Provider value=order>
+        document
+      </PlacedOrder.Context.Provider>
     </CartStore.Context.Provider>
   </Store.Context.Provider>;
 };

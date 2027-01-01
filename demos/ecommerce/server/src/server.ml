@@ -31,7 +31,7 @@ let get_config request premise_id =
            : Model.InventoryItem.t))
       (Array.of_list inventory_rows)
   in
-  let config : Model.t = {inventory; premise; order = None} in
+  let config : Model.t = {inventory; premise} in
   Lwt.return config
 
 let get_config_json request premise_id =

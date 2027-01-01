@@ -1,5 +1,13 @@
 open Js.Promise;
 
+type socket;
+type frame;
+[@mel.send] external onSocket: (Playwright.page, string, socket => unit) => unit = "on";
+[@mel.send] external onFrame: (socket, string, frame => unit) => unit = "on";
+[@mel.get] external payload: frame => string = "payload";
+[@mel.send] external url: Playwright.page => string = "url";
+[@mel.send] external goBack: Playwright.page => t(Js.Nullable.t('a)) = "goBack";
+
 let cleanup = (~browser, ~server) => {
   let closeBrowser =
     switch (browser) {
@@ -27,11 +35,38 @@ let updateQuantityViaFetch = (page, ~baseUrl, ~itemId, ~quantity) => {
   page->Playwright.evaluateString(jsCode);
 };
 
+let rec waitUntil = (~attempts=100, label, condition) =>
+  if (condition()) {
+    resolve();
+  } else if (attempts == 0) {
+    reject(Failure("Timed out waiting for " ++ label));
+  } else {
+    BrowserTestUtils.sleep(100)
+    |> then_(_ => waitUntil(~attempts=attempts - 1, label, condition));
+  };
+
 let run = () => {
   let launchOptions = Playwright.makeLaunchOptions(~headless=true, ());
   let browserRef = ref(None);
   let serverRef: ref(option(TestServer.t)) = ref(None);
   let itemId = "b55351b1-1b78-4b6c-bd13-6859dc9ad411";
+  /* Every page opens a connection of its own. How many there were, and the last
+     one that has brought a snapshot. */
+  let connections = ref(0);
+  let served = ref(0);
+  let orderUrl = ref("");
+  let errors = ref("");
+
+  /* What the page of an order shows after the first snapshot. That comes without
+     the order, which has to stay there all the same. */
+  let orderPage = (page, visit) => {
+    let before = connections^;
+    visit()
+    |> then_(_ => BrowserTestUtils.waitForBodyContains(page, ~expectedText="Reservation confirmed"))
+    |> then_(_ => waitUntil("a snapshot on the order page", () => served^ > before))
+    |> then_(_ => BrowserTestUtils.sleep(500))
+    |> then_(_ => BrowserTestUtils.textOrEmpty(page, "#root"));
+  };
 
   EcommerceTestServer.start()
   |> then_(server => {
@@ -49,6 +84,19 @@ let run = () => {
        browser
        ->Playwright.newPage
        |> then_(page => {
+            /* React raises one if a page differs from what the server has sent. */
+            Playwright.onPageError(page, "pageerror", error =>
+              errors := errors^ ++ error ++ "; "
+            );
+            onSocket(page, "websocket", socket => {
+              incr(connections);
+              let id = connections^;
+              onFrame(socket, "framereceived", frame =>
+                if (Js.String.includes(~search={|"snapshot"|}, payload(frame))) {
+                  served := max(served^, id);
+                }
+              );
+            });
             /* Reset item quantity to 1 for hermetic tests */
             setInventoryQuantity(page, ~baseUrl, ~itemId, ~quantity=1)
             |> then_(_ => page->Playwright.waitForSelector("text=updated"))
@@ -215,10 +263,9 @@ let run = () => {
                   page->Playwright.fill("#checkout-customer-name", "Ada Lovelace");
                 })
              |> then_(_ => page->Playwright.fill("#checkout-customer-email", "ada@example.com"))
-             |> then_(_ => page->Playwright.click("#checkout-submit"))
-             |> then_(_ => BrowserTestUtils.waitForBodyContains(page, ~expectedText="Reservation confirmed"))
-             |> then_(_ => BrowserTestUtils.textOrEmpty(page, "body"))
-             |> then_(text =>
+             |> then_(_ => orderPage(page, () => page->Playwright.click("#checkout-submit")))
+             |> then_(text => {
+                  orderUrl := url(page);
                   BrowserTestUtils.assertContains(~label="Order page shows customer", ~expected="Ada Lovelace", text)
                   |> then_(_ =>
                        BrowserTestUtils.assertContains(
@@ -228,9 +275,16 @@ let run = () => {
                        )
                      )
                   |> then_(_ =>
-                       BrowserTestUtils.assertContains(~label="Order page shows total", ~expected="Total", text)
+                       BrowserTestUtils.assertContains(
+                         ~label="Order page shows quantity and unit",
+                         ~expected={js|Qty 1 × Monthly|js},
+                         text,
+                       )
                      )
-                )
+                  |> then_(_ =>
+                       BrowserTestUtils.assertContains(~label="Order page shows total", ~expected="Total", text)
+                     );
+                })
              /* Stock decremented after checkout (give the cleared-cart
                 IndexedDB write a moment to persist before reloading) */
              |> then_(_ => BrowserTestUtils.sleep(800))
@@ -262,6 +316,37 @@ let run = () => {
                   page->Playwright.goto(baseUrl ++ "/order/00000000-0000-0000-0000-000000000000");
                 })
              |> then_(_ => BrowserTestUtils.waitForBodyContains(page, ~expectedText="Order not found"))
+             /* An order page that is opened again, left and returned to */
+             |> then_(_ => {
+                  Js.log("Testing a return to the order page...");
+                  orderPage(page, () => page->Playwright.goto(orderUrl^));
+                })
+             |> then_(text =>
+                  BrowserTestUtils.assertContains(~label="Order page shows the order again", ~expected="Ada Lovelace", text)
+                )
+             |> then_(_ => page->Playwright.click("text=Back to all equipment"))
+             |> then_(_ => BrowserTestUtils.waitForBodyContains(page, ~expectedText="Stock: 1"))
+             |> then_(_ => page->Playwright.click("text=Add to cart"))
+             |> then_(_ => BrowserTestUtils.waitForBodyContains(page, ~expectedText="Selected equipment (1)"))
+             |> then_(_ => goBack(page))
+             |> then_(_ => BrowserTestUtils.waitForBodyContains(page, ~expectedText="Reservation confirmed"))
+             |> then_(_ => page->Playwright.click("text=Back to all equipment"))
+             |> then_(_ => page->Playwright.waitForSelector("text=Selected equipment"))
+             |> then_(_ => BrowserTestUtils.textOrEmpty(page, "#root"))
+             |> then_(text =>
+                  BrowserTestUtils.assertContains(
+                    ~label="A new cart survives a return to the order page",
+                    ~expected="Selected equipment (1)",
+                    text,
+                  )
+                )
+             |> then_(_ =>
+                  BrowserTestUtils.assertTrue(
+                    ~label="No page has raised an error",
+                    errors^ == "",
+                    ~details=errors^,
+                  )
+                )
            })
       })
    |> then_(result =>

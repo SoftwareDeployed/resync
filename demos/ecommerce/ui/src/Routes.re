@@ -1,3 +1,9 @@
+/* What a page is rendered from. Only the page of an order has one. */
+type pageState = {
+  store: Store.t,
+  order: option(Model.Order.t),
+};
+
 module StorefrontLayoutView = {
   [@react.component]
   let make = (~children) => {
@@ -62,11 +68,11 @@ let itemIdLabel = params =>
   | None => "Item"
   };
 
-let itemNameFromState = (~params, ~state: Store.t) =>
+let itemNameFromState = (~params, ~state: pageState) =>
   switch (UniversalRouter.Params.find("id", params)) {
   | None => itemIdLabel(params)
   | Some(id) =>
-    switch (Store.findItem(state.config, id)) {
+    switch (Store.findItem(state.store.config, id)) {
     | Some(item) => item.name
     | None => "Item " ++ id
     }
@@ -93,10 +99,10 @@ let resolveItemTitle = (~pathname as _, ~params, ~searchParams as _) =>
 let resolveItemHeadTags = (~pathname as _, ~params, ~searchParams as _) =>
   itemHeadTags(~itemLabel=itemIdLabel(params));
 
-let resolveItemTitleWithState = (~pathname as _, ~params, ~searchParams as _, ~state: Store.t) =>
+let resolveItemTitleWithState = (~pathname as _, ~params, ~searchParams as _, ~state: pageState) =>
   itemTitle(~itemLabel=itemNameFromState(~params, ~state));
 
-let resolveItemHeadTagsWithState = (~pathname as _, ~params, ~searchParams as _, ~state: Store.t) =>
+let resolveItemHeadTagsWithState = (~pathname as _, ~params, ~searchParams as _, ~state: pageState) =>
   itemHeadTags(~itemLabel=itemNameFromState(~params, ~state));
 
 let router =
