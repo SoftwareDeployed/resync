@@ -127,10 +127,11 @@ let close = websocket =>
 let rec receive = (~handle, ~detach, ~stopped, websocket, id, channels) => {
   let* message = Dream.receive(websocket);
   switch (message) {
-  | None => detach(websocket, id)
   /* Dream hands over a message that the close cut short as if it were whole.
      Whoever sent it is gone. */
-  | Some(_) when stopped^ => detach(websocket, id)
+  | _ when stopped^ => detach(websocket, id)
+  /* A client that has closed waits for the server to close as well. */
+  | None
   | Some("") =>
     let* () = detach(websocket, id);
     close(websocket);
