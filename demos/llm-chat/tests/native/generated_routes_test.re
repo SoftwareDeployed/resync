@@ -7,6 +7,7 @@ let () = {
   assert(RouteHandles.Thread.path(~threadId, ()) == "/" ++ raw);
   assert(RouteHandles.CreateSnapshot.request(~id=threadId, ()) ==
     ("POST", UniversalRouter.publicPath("/share/" ++ raw)));
+  assert(RouteHandles.StartChat.request() == ("POST", UniversalRouter.publicPath("/start")));
   let href = RouteHandles.SharedChat.href(~token, ());
   assert(SnapshotRoutes.isSharePath(href));
   assert(!SnapshotRoutes.isSharePath("https://other.example" ++ href));

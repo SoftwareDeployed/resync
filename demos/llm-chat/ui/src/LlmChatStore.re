@@ -548,6 +548,9 @@ module StoreDef = Store.Frp.Synced.Streaming.Build({
                 messages: [||],
               })
             }
+          /* The socket of the last chat carries its deletion, and closes when no
+             chat is left. So that one stays until the server has deleted it. */
+          | DeleteThread(_) when Array.length(state.threads) <= 1 => state
           | DeleteThread(thread_id) =>
             let remainingThreads =
               state.threads

@@ -417,15 +417,17 @@ module View = {
       let selectThread =
         useMutation((module LlmChatStore.Mutations.SelectThread), ());
       let deleteThread =
-        useMutation((module LlmChatStore.Mutations.DeleteThread), ());
+        useMutationResult((module LlmChatStore.Mutations.DeleteThread), ());
 
       let messages = store.state.messages;
       let threads = store.state.threads;
+      /* The server cannot tell a chat that is gone from one that is not saved
+         yet, so it goes on naming either. A new one is in the list already. */
       let currentThreadId =
         switch (store.state.current_thread_id) {
-        | Some(threadId) => threadId
-        | None => ""
-      };
+        | Some(threadId) when Array.length(threads) > 0 => threadId
+        | _ => ""
+        };
       let streaming = useStreaming();
       let streamingText = streamingTextForThread(~currentThreadId, streaming);
       let currentStreamId =
@@ -447,13 +449,16 @@ module View = {
       React.useEffect1(
         () => {
           setDraft(_ => "");
-          let expectedPath =
-            switch (store.state.current_thread_id) {
-            | Some(id) => RouteHandles.Thread.path(~threadId=ThreadId.ofString(id), ())
-            | None => "/"
-            };
+          /* A chat that is gone leaves no entry to go back to. */
+          let (expectedPath, go) =
+            currentThreadId == ""
+              ? (RouteHandles.Chat.path(), router.replace)
+              : (
+                RouteHandles.Thread.path(~threadId=ThreadId.ofString(currentThreadId), ()),
+                router.push,
+              );
           if (pathname != expectedPath) {
-            router.push(expectedPath);
+            go(expectedPath);
           };
           let rafId = Webapi.requestCancellableAnimationFrame(_ => {
             scrollToBottom();
@@ -472,6 +477,9 @@ module View = {
           <button
             className="new-thread-button"
             id="new-thread-button"
+            /* Another chat has a socket of its own. A deletion that is still on
+               its way would stay behind until its chat is opened again. */
+            disabled={deleteThread.loading}
             onClick={event => onNewChatClick(createThread, router, event)}>
             {React.string("New Chat")}
           </button>
@@ -498,7 +506,7 @@ module View = {
                     id={"delete-thread-" ++ thread.id}
                     className="thread-delete-button"
                     onClick={event =>
-                      onDeleteThread(router, deleteThread, thread.id, event)
+                      onDeleteThread(router, deleteThread.dispatch, thread.id, event)
                     }>
                     <Lucide.IconTrash size=14 />
                   </button>
@@ -512,15 +520,9 @@ module View = {
              : React.null}
           <div className="message-list" id="message-list">
             {
-              if (
-                Array.length(threads) == 0
-                && String.length(currentThreadId) == 0
-              ) {
-                <div className="empty-state" id="no-threads-state">
-                  {React.string(
-                    "No conversations yet. Click 'New Chat' to start one.",
-                  )}
-                </div>;
+              if (currentThreadId == "") {
+                /* The last chat is gone, and the start page comes next. */
+                React.null;
               } else if (
                 Array.length(messages) == 0
                 && String.length(streamingText) == 0

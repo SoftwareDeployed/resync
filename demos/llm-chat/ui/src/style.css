@@ -19,6 +19,29 @@ body {
   overflow: hidden;
 }
 
+.start-page {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 1rem;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: 1.5rem;
+  text-align: center;
+}
+.start-page h1 { font-size: 1.5rem; }
+.start-page p { max-width: 32rem; line-height: 1.5; color: #555; }
+.start-page button {
+  padding: 0.75rem 1.5rem;
+  background: #007aff;
+  color: white;
+  border: none;
+  border-radius: 8px;
+  font: inherit;
+  cursor: pointer;
+}
+.start-page button:hover { background: #0056b3; }
+
 .connection-banner {
   position: fixed;
   top: 0;
@@ -56,6 +79,12 @@ body {
 
 .new-thread-button:hover {
   background: #0056b3;
+}
+
+.new-thread-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+  transition: opacity 0.2s;
 }
 
 .thread-item {

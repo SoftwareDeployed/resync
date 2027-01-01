@@ -371,6 +371,13 @@ The todo-multiplayer demo uses:
 - `DB_URL=postgres://executor:executor-password@localhost:5432/executor_db`
 - server port `8898`
 
+The llm-chat demo uses:
+
+- `LLM_CHAT_DOC_ROOT=./_build/default/demos/llm-chat/ui/src`
+- `DB_URL=postgres://executor:executor-password@localhost:5432/llm_chat`, a database of its own. Create it once with `docker compose exec postgres createdb -U executor llm_chat`, then run `pnpm run llm-chat:db:init`. Run that again when the schema has changed. It creates the chat's tables anew, so the chats in them are gone
+- `LLM_CHAT_OLLAMA_URL` and `LLM_CHAT_OLLAMA_MODEL`, by default `http://localhost:11434/api/chat` and `llama3.1`
+- server interface `127.0.0.1` and server port `8897`
+
 The poker demo uses:
 
 - `POKER_DOC_ROOT=./_build/default/demos/poker/ui/src`
@@ -385,7 +392,8 @@ The poker demo uses:
 - sold-out equipment shows a disabled “Out of stock” button on the listing and item pages; restocking re-enables Add to cart through realtime updates
 - the cart is client-side and persisted to IndexedDB
 - reservation type selection updates the displayed equipment rate between supported units
-- ecommerce Live Support and llm-chat share `ChatMessageView` in `packages/reason-streamdown` for assistant Markdown and plain-text user messages
+- **Support** in the storefront opens the llm-chat demo in a new tab, at `http://127.0.0.1:8897/`
+- llm-chat greets a visitor without a chat with a start page. **Start chatting** makes them a [guest](docs/universal-reason-react.auth.md#guests) with a chat of their own, which no other browser can open
 - the demo still uses `reason-react-day-picker` in the storefront UI
 
 ## Notes for contributors

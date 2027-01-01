@@ -2,13 +2,8 @@ let cart_url = "/cart";
 let event_url = "/_events";
 let item_url = "/item";
 
-/* Origin of the live-support chat backend (the llm-chat demo server).
-   The support widget opens its own multiplexed websocket there. */
-[@melange_only]
-let llm_chat_base_url = "http://127.0.0.1:8897";
-
-[@native_only]
-let llm_chat_base_url = "";
+/* The llm-chat demo on a developer's machine. */
+let llm_chat_url = "http://127.0.0.1:8897/";
 
 let base_url =
   switch%platform () {

@@ -1,10 +1,14 @@
 -- Fresh database schema. Every chat query runs in a transaction with an
 -- authenticated, transaction-local resync.chat_owner set by Visitor.ml.
 -- Explicit predicates also apply to superusers and table owners.
+-- The server keeps its guests in the tables of
+-- packages/universal-reason-react/auth/sql/sessions.sql. Apply that file too.
+-- No owner is empty. A pooled connection that has served somebody keeps an
+-- empty resync.chat_owner, so a write that forgot to set it has to fail.
 -- @table threads
 -- @id_column id
 CREATE TABLE threads (
-  owner_key text NOT NULL DEFAULT current_setting('resync.chat_owner'),
+  owner_key text NOT NULL DEFAULT current_setting('resync.chat_owner') CHECK (owner_key <> ''),
   id uuid NOT NULL DEFAULT gen_random_uuid(),
   title text NOT NULL DEFAULT 'New Chat',
   created_at timestamptz NOT NULL DEFAULT NOW(),
@@ -16,7 +20,7 @@ CREATE INDEX threads_created_at ON threads (created_at);
 -- @table messages
 -- @id_column id
 CREATE TABLE messages (
-  owner_key text NOT NULL DEFAULT current_setting('resync.chat_owner'),
+  owner_key text NOT NULL DEFAULT current_setting('resync.chat_owner') CHECK (owner_key <> ''),
   id uuid NOT NULL DEFAULT gen_random_uuid(),
   thread_id uuid NOT NULL,
   role text NOT NULL,
@@ -30,7 +34,7 @@ CREATE INDEX messages_by_thread ON messages (owner_key, thread_id, created_at);
 -- Only a digest of the snapshot link is stored. Parent deletion revokes it.
 CREATE TABLE chat_snapshots (
   token_hash text PRIMARY KEY,
-  owner_key text NOT NULL DEFAULT current_setting('resync.chat_owner'),
+  owner_key text NOT NULL DEFAULT current_setting('resync.chat_owner') CHECK (owner_key <> ''),
   thread_id uuid NOT NULL,
   expires_at timestamptz NOT NULL,
   transcript jsonb NOT NULL,
@@ -46,7 +50,7 @@ CREATE POLICY read_snapshot ON chat_snapshots FOR SELECT
 -- A subscription may precede an optimistic create. Recording a view can
 -- never grant access to a different visitor's channel, even on UUID reuse.
 CREATE TABLE active_thread_views (
-  owner_key text NOT NULL DEFAULT current_setting('resync.chat_owner'),
+  owner_key text NOT NULL DEFAULT current_setting('resync.chat_owner') CHECK (owner_key <> ''),
   thread_id uuid NOT NULL,
   viewed_at timestamptz NOT NULL DEFAULT NOW(),
   PRIMARY KEY (owner_key, thread_id)
@@ -123,7 +127,7 @@ DELETE FROM threads WHERE owner_key = current_setting('resync.chat_owner');
 -- and during maintenance. Never put owner_key in the wire data.
 CREATE OR REPLACE FUNCTION chat_channel(owner_id text, thread_uuid uuid)
 RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$
-  SELECT CASE WHEN owner_id = 'local' THEN '' ELSE left(owner_id, 26) || '_' END || thread_uuid::text
+  SELECT left(owner_id, 26) || '_' || thread_uuid::text
 $$;
 
 CREATE OR REPLACE FUNCTION chat_notify_thread() RETURNS trigger LANGUAGE plpgsql AS $$

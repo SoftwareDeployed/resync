@@ -11,6 +11,7 @@ psql_cmd=(psql -v ON_ERROR_STOP=1 "$DB_URL")
 "${psql_cmd[@]}" <<'SQL'
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
+DROP TABLE IF EXISTS chat_snapshots CASCADE;
 DROP TABLE IF EXISTS messages CASCADE;
 DROP TABLE IF EXISTS threads CASCADE;
 DROP TABLE IF EXISTS processed_actions CASCADE;
@@ -19,7 +20,8 @@ SQL
 
 for file in \
   demos/llm-chat/server/sql/schema.sql \
-  demos/llm-chat/server/sql/generated/realtime.sql
+  demos/llm-chat/server/sql/generated/realtime.sql \
+  packages/universal-reason-react/auth/sql/sessions.sql
 do
   if [[ -s "$file" ]]; then
     echo "Applying $file"

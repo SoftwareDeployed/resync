@@ -1145,7 +1145,7 @@ Error boundary component.
 
 ### ChatMessageView
 
-Shared message rendering for llm-chat and ecommerce Live Support, provided by
+Message rendering for chats, as in the llm-chat demo, provided by
 `packages/reason-streamdown`. Add `reason_streamdown_js` to client libraries and
 `resync.reason_streamdown` to native server libraries.
 
@@ -1162,9 +1162,8 @@ Shared message rendering for llm-chat and ecommerce Live Support, provided by
 - `role` and `content` are required strings.
 - Assistant messages use Streamdown for Markdown, including streaming content.
 - Other roles render escaped plain text; user input is not parsed as Markdown or HTML.
-- `mode` defaults to `"streaming"`. Live Support passes `"static"` so each
-  received token updates the DOM immediately; llm-chat keeps Streamdown's
-  progressive streaming presentation.
+- `mode` defaults to `"streaming"`, Streamdown's progressive presentation. Pass
+  `"static"` to update the DOM with each received token.
 - `isStreaming` defaults to `false` and controls Streamdown's animation state.
 - `className` defaults to `""` and adds consumer-specific bubble styling.
 - Shared Markdown typography and Streamdown CSS are imported by the package.

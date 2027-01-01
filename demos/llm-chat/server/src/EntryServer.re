@@ -2,15 +2,48 @@ open Lwt.Syntax;
 
 let isUuid = StoreChannel.isValidUuid;
 
+/* The latest chat, or the way to a first one. */
+let start = request => {
+  let* threads =
+    Visitor.owner(request) == None
+      ? Lwt.return([])
+      : Visitor.sql(request, (module Db: Caqti_lwt.CONNECTION) =>
+          RealtimeSchema.Queries.GetThreads.collect(
+            (module Db),
+            RealtimeSchema.Queries.GetThreads.caqti_type,
+            (),
+          )
+        );
+  Lwt.return(
+    switch (threads) {
+    | [(latest: RealtimeSchema.Queries.GetThreads.row), ..._] =>
+      UniversalRouterDream.Redirect({
+        location: RouteHandles.Thread.href(~threadId=ThreadId.ofString(latest.id), ()),
+        permanent: false,
+      })
+    | [] =>
+      UniversalRouterDream.State(
+        LlmChatStore.createStore({
+          Model.visitor_scope: Visitor.scope(request),
+          threads: [||],
+          current_thread_id: None,
+          messages: [||],
+          updated_at: 0.,
+        }),
+      )
+    },
+  );
+};
+
 let getServerState = (context: UniversalRouterDream.serverContext(LlmChatStore.t)) => {
   let UniversalRouterDream.{basePath, request, params} = context;
   if (basePath != "/") {
     Lwt.return(UniversalRouterDream.NotFound);
   } else {
     switch (UniversalRouter.Params.find("threadId", params)) {
-    | None => Lwt.return(UniversalRouterDream.NotFound)
+    | None => start(request)
     | Some(threadId) =>
-      if (!isUuid(threadId)) {
+      if (!isUuid(threadId) || Visitor.owner(request) == None) {
         Lwt.return(UniversalRouterDream.NotFound);
       } else {
         let* threadRow =

@@ -77,9 +77,9 @@ let get_config request thread_id =
        a missing row here does NOT mean the thread is gone — reporting
        current_thread_id=None would flap the route back to "/" and, since
        current=None unsubscribes, wedge the client there. The new thread row
-       itself arrives via its INSERT patch after commit. Deleting the current
-       thread never re-subscribes (current becomes None first), so this echo
-       cannot resurrect deleted selections. *)
+       itself arrives via its INSERT patch after commit. A thread that was
+       deleted meanwhile is echoed as well. The page notices that only when no
+       thread is left. *)
     current_thread_id = Some thread_id;
     messages;
     updated_at = max latest_thread_at latest_message_at;
@@ -99,9 +99,9 @@ let resolve_subscription request selection =
       "thread:" ^ String.sub selection (String.length prefix) (String.length selection - String.length prefix)
     else ""
   in
-  match RealtimeSubscription.decode_channel selection with
-  | None -> Lwt.return_none
-  | Some thread_id ->
+  match Visitor.owner request, RealtimeSubscription.decode_channel selection with
+  | None, _ | _, None -> Lwt.return_none
+  | Some _, Some thread_id ->
       (* Always record the view, even when the thread row is not committed yet
          (the create-thread mutation can lag the subscription): views are not
          FK-constrained, and broadcast_to_views fan-outs must reach this
@@ -114,15 +114,12 @@ let resolve_subscription request selection =
 
 type inference_provider = Ollama | Workers_ai of string
 
-(* Cloudflare injects the application ID at runtime. RESYNC_CLOUDFLARE also
-   enables local routing previews, so it cannot identify production. *)
 let inference_provider =
-  match Sys.getenv_opt "CLOUDFLARE_APPLICATION_ID" with
-  | Some id when String.trim id <> "" ->
-      (match Sys.getenv_opt "LLM_CHAT_AI_TOKEN" with
-       | Some token when String.trim token <> "" -> Workers_ai (String.trim token)
-       | _ -> failwith "LLM_CHAT_AI_TOKEN is required in Cloudflare Containers")
-  | _ -> Ollama
+  if not Visitor.hosted then Ollama
+  else
+    match Sys.getenv_opt "LLM_CHAT_AI_TOKEN" with
+    | Some token when String.trim token <> "" -> Workers_ai (String.trim token)
+    | _ -> failwith "LLM_CHAT_AI_TOKEN is required in Cloudflare Containers"
 
 let workers_ai_max_tokens = 512
 
@@ -497,7 +494,8 @@ let require_thread db thread_id f =
   | Some _ -> f ()
 
 let validate_mutation request action_json =
-  Lwt.catch
+  if Option.is_none (Visitor.owner request) then Lwt.return (Error "Start a chat first")
+  else Lwt.catch
     (fun () ->
        let kind =
          match Mutation_json.assoc "kind" action_json with
@@ -559,10 +557,10 @@ let validate_mutation request action_json =
 
 let handle_mutation with_background_db broadcast_fn request ~db ~action_id ~mutation_name:_ action =
   let open Mutation_json in
-  let owner = Visitor.owner request in
+  let owner = Visitor.owner_exn request in
   let scope = Visitor.scope request in
   let with_background_db callback =
-    with_background_db (fun db -> Visitor.transaction owner db callback)
+    with_background_db (fun db -> Visitor.transaction (Some owner) db callback)
   in
   (* The stream producer uses logical UUIDs. Route its envelope and delivery
      through the same authenticated channel as PostgreSQL notifications. *)
@@ -617,7 +615,7 @@ let handle_mutation with_background_db broadcast_fn request ~db ~action_id ~muta
                                  Lwt.async (fun () ->
                                    Lwt.catch
                                      (fun () ->
-                                        stream_ollama ~visitor:(Option.value ~default:"" (Dream.header request "X-Resync-Visitor"))
+                                        stream_ollama ~visitor:owner
                                           ~broadcast_fn ~with_background_db ~thread_id
                                           ~assistant_message_id ~messages_json ())
                                      (fun exn ->
@@ -735,22 +733,6 @@ let () =
       ~use_db:Visitor.use_db ~action_store:(module Visitor.Ledger)
       ~handle_mutation:(handle_mutation with_background_db) ~validate_mutation ()
   in
-  let home = fun req ->
-      let* thread_rows = Visitor.sql req (fun db ->
-        RealtimeSchema.Queries.GetThreads.collect
-          db
-          RealtimeSchema.Queries.GetThreads.caqti_type
-          ())
-      in
-      let threads = Array.of_list thread_rows in
-      match Array.length threads > 0 with
-      | true -> Dream.redirect req (RouteHandles.Thread.href ~threadId:(ThreadId.ofString threads.(0).id) ())
-      | false ->
-          let uuid = UUID.make () in
-          let* _ = Visitor.sql req (fun db ->
-            RealtimeSchema.Mutations.CreateThread.exec db (uuid, "New Chat")) in
-          Dream.redirect req (RouteHandles.Thread.href ~threadId:(ThreadId.ofString uuid) ())
-  in
   let tests = if Visitor.deployed then [] else
     UniversalRouterDream.endpointRoutes ~router:Routes.router ~visibility:UniversalRouter.TestOnly
       ~middleware:["visitor", Visitor.guard] [
@@ -786,15 +768,12 @@ let () =
       in
       Dream.json "{\"status\":\"deleted_all\"}");
   ] in
-  let page req =
-    if fst (Dream.split_target (Dream.target req)) = RouteHandles.Chat.path ()
-    then home req else UniversalRouterDream.handler ~app:EntryServer.app req
-  in
   builder
   |> Server_builder.with_packed_adapter adapter
   |> Server_builder.with_pre_start start_retention
-  |> Server_builder.with_providers ~page ~router:Routes.router ~middleware:["visitor", Visitor.guard]
+  |> Server_builder.with_providers ~page:(UniversalRouterDream.handler ~app:EntryServer.app)
+       ~router:Routes.router ~middleware:["visitor", Visitor.guard]
        (Server_builder.health_binding :: Server_builder.realtime_binding middleware ::
-        (Server_builder.asset_bindings ~doc_root @ RoutesRegistry.bindings ()))
+        (Server_builder.asset_bindings ~doc_root @ AuthSession.bindings () @ RoutesRegistry.bindings ()))
   |> Server_builder.with_routes tests
   |> Server_builder.run
