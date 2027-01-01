@@ -8,6 +8,17 @@ let (let*) = (promise, f) => P.then_(f, promise);
 [@mel.send] external waitForLoadState: (Playwright.page, string) => P.t(unit) = "waitForLoadState";
 [@mel.send] external inputValue: (Playwright.page, string) => P.t(string) = "inputValue";
 [@mel.send] external goBack: Playwright.page => P.t(Js.Nullable.t('a)) = "goBack";
+[@mel.send] external goForward: Playwright.page => P.t(Js.Nullable.t('a)) = "goForward";
+
+/* Where a tab is in its history, and how many entries that has. */
+module History = {
+  type entry;
+  [@mel.scope "navigation"] external current: entry = "currentEntry";
+  [@mel.scope "navigation"] external entries: unit => array(entry) = "entries";
+  [@mel.get] external index: entry => int = "index";
+  let place = page =>
+    Playwright.evaluate(page, () => (index(current), Array.length(entries())));
+};
 [@mel.send]
 external getAttribute: (Playwright.page, string, string) => P.t(Js.Nullable.t(string)) =
   "getAttribute";
@@ -432,11 +443,24 @@ let separateBrowsers = (~browser, ~baseUrl) => {
   );
 };
 
+/* Requests of a page that wait until they are let through. */
+module Request = {
+  type t;
+  [@mel.send] external hold: (Playwright.page, string, t => unit) => P.t(unit) = "route";
+  [@mel.send] external continue: t => P.t(unit) = "continue";
+};
+
 let sharing = (~browser, ~baseUrl) => {
   let* (context, page, id) = withSecret(browser, ~baseUrl);
   let owner = ownerOf(id);
   let* () = Playwright.click(page, ".share-snapshot button");
+  let asked = ref(None);
+  let* () = Request.hold(page, "**/share/*", request => asked := Some(request));
   let* () = Playwright.click(page, ".share-snapshot button:has-text(\"Create link\")");
+  let* () = shows(page, ".share-snapshot", {js|Creating link…|js});
+  let* () =
+    eventually("The page says that the link is being created", () => Option.is_some(asked^));
+  let* () = Request.continue(Option.get(asked^));
   let field = "input[aria-label=\"Snapshot link\"]";
   let* _ = Playwright.waitForSelector(page, field);
   let* link = inputValue(page, field);
@@ -495,6 +519,10 @@ let listed = (page, id) => {
   P.resolve(Array.length(found) == 1);
 };
 
+let isOpen = (page, label, id) => {
+  let* _ = Playwright.waitForSelector(page, "#thread-item-" ++ id ++ ".thread-item--active");
+  eventually(label, () => idOf(page) == id);
+};
 let newChat = page => {
   let before = idOf(page);
   let* () = Playwright.click(page, "#new-thread-button");
@@ -531,6 +559,8 @@ let lastChat = (~browser, ~baseUrl) => {
 
   let* id = start();
   let* () = Line.cut(line);
+  let* () = shows(page, "#connection-banner", {js|Connection lost — reconnecting…|js});
+  let* () = check("The page says that it has lost the connection", true);
   let _ = rows("DELETE FROM threads WHERE id = '" ++ id ++ "'");
   let* there = listed(page, id);
   let* () = check("A page without a connection does not see its chat go", there);
@@ -595,6 +625,9 @@ let unsent = (~browser, ~baseUrl) => {
   let* written = newChat(page);
   let words = "written without a connection";
   let* () = write(page, words);
+  let* () =
+    shows(page, "#connection-banner:has-text(\"message(s) queued\")", {js|You're offline —|js});
+  let* () = check("The page says that messages wait for a connection", true);
   let* () = openChat(first);
   let* () = check("The server knows nothing of it yet", ownerOf(written) == "");
   line.up = true;
@@ -651,11 +684,7 @@ let goneWhileAway = (~browser, ~baseUrl) => {
     line.up = true;
     P.resolve();
   };
-  let isOpen = (label, id) => {
-    let* _ =
-      Playwright.waitForSelector(page, "#thread-item-" ++ id ++ ".thread-item--active");
-    eventually(label, () => idOf(page) == id);
-  };
+  let isOpen = isOpen(page);
   let givesBack = words => {
     let* () = shows(page, "#unsent-messages", words);
     let* () = Playwright.click(page, "#unsent-messages button");
@@ -766,15 +795,38 @@ let goneWhileAway = (~browser, ~baseUrl) => {
     P.resolve();
   };
   /* While one is missing, the page asks for it again and again. That has to end
-     when another chat is opened, because asking for a chat opens it. */
+     when another chat is opened, because asking for a chat opens it. The other one
+     comes with a list that has both. */
   let _never = delay(line, isPatch(_, "\"INSERT\""));
+  let leavesMissing = (label, id, leave) => {
+    let* there = listed(page, id);
+    let* () = check("It is missing from the list", !there);
+    let* () = leave();
+    let* () = isOpen(label, latest);
+    /* Until now the page may have asked. After the n-th time it would ask again in
+       2^n seconds. */
+    let before = asks(id);
+    let* () = BrowserTestUtils.sleep(1000 * (1 lsl before) + 1000);
+    let* () = check("and that one stays open", asks(id) == before && idOf(page) == latest);
+    let* _ = Playwright.waitForSelector(page, "#thread-item-" ++ id);
+    P.resolve();
+  };
   let* passing = untoldChat(~known=latest, "The page asks for a new chat");
-  let* () = Playwright.click(page, "#thread-item-" ++ latest);
-  let* () = isOpen("Another chat is opened before it asks again", latest);
-  let before = asks(passing);
-  let* () = BrowserTestUtils.sleep(3000);
   let* () =
-    check("and that one stays open", asks(passing) == before && idOf(page) == latest);
+    leavesMissing("Going back from it opens the chat before", passing, () => {
+      let* _ = goBack(page);
+      P.resolve();
+    });
+  let* _ = goForward(page);
+  let* () = isOpen("It is listed by now, and going forward opens it", passing);
+
+  let* other = untoldChat(~known=latest, "The page asks for another new chat");
+  let* () =
+    leavesMissing("Another chat is opened before it asks again", other, () =>
+      Playwright.click(page, "#thread-item-" ++ latest)
+    );
+  let* _ = goBack(page);
+  let* () = isOpen("The new chat has kept its place in the history", other);
 
   /* Here the new chat is the only one that is left. */
   let late = delay(line, isPatch(_, "\"INSERT\""));
@@ -783,12 +835,13 @@ let goneWhileAway = (~browser, ~baseUrl) => {
   let _ =
     rows(
       "DELETE FROM threads WHERE id IN ('"
-      ++ String.concat("', '", [first, latest, passing])
+      ++ String.concat("', '", [first, latest, passing, other])
       ++ "')",
     );
   let* () = unlisted(first);
   let* () = unlisted(latest);
   let* () = unlisted(passing);
+  let* () = unlisted(other);
   deliver(line, late);
   let* () = isOpen("A new chat is not taken for one that is gone", fresh);
   let before = asks(fresh);
@@ -800,8 +853,93 @@ let goneWhileAway = (~browser, ~baseUrl) => {
   let* gone = untoldChat(~known=fresh, "The page asks for the next one too");
   let _ = rows("DELETE FROM threads WHERE id = '" ++ gone ++ "'");
   let* () = isOpen("It goes on asking, and leaves a chat that goes before it was listed", fresh);
+
+  /* Now the last chat that is left goes, and it was never listed either. */
+  let _never = delay(line, isPatch(_, "\"INSERT\""));
+  let* last = untoldChat(~known=fresh, "The page asks for the last new chat");
+  let _ = rows("DELETE FROM threads WHERE id = '" ++ fresh ++ "'");
+  let* () = unlisted(fresh);
+  let* (before, _) = History.place(page);
+  let _ = rows("DELETE FROM threads WHERE id = '" ++ last ++ "'");
+  let* () = shows(page, "#start-page", "Start chatting");
+  let* (after, _) = History.place(page);
+  let* () =
+    check("The start page takes its place in the history", after == before,
+      ~details=string_of_int(after - before));
   line.receives = None;
   P.resolve();
+};
+
+/* Somebody goes back and forward between chats. */
+let goingBack = (~browser, ~baseUrl) => {
+  let* context = Playwright.newContext(browser);
+  let* page = Playwright.newPageInContext(context);
+  let* line = Line.tap(page);
+  let openChat = id => Playwright.click(page, "#thread-item-" ++ id);
+  let savedChat = () => {
+    let* id = newChat(page);
+    let* _ = opened(page, line);
+    let* () =
+      eventually("The new chat is saved", () => isAnswered(line, ["create_new_thread", id]));
+    P.resolve(id);
+  };
+  let* () = startChat(page, ~baseUrl);
+  let* first = opened(page, line);
+  let* (start, length) = History.place(page);
+  /* Which chat is open, how many steps after the first one that is in the history,
+     and how many steps there are. An entry too many shows in the next step at the
+     latest. */
+  let isAt = (label, id, step, steps) => {
+    let* () = isOpen(page, label, id);
+    let* (index, entries) = History.place(page);
+    let words = (step, steps) => string_of_int(step) ++ " of " ++ string_of_int(steps);
+    let found = words(index - start, entries - length);
+    check("That is step " ++ words(step, steps), found == words(step, steps), ~details=found);
+  };
+  let* second = savedChat();
+  let* () = isAt("A new chat adds an entry to the history", second, 1, 1);
+  let* () = openChat(first);
+  let* () = isAt("and so does one that is opened from the list", first, 2, 2);
+  let* () = openChat(first);
+  let* () = isAt("but not the one that is open already", first, 2, 2);
+
+  let* _ = goBack(page);
+  let* () = isAt("Going back opens the chat before", second, 1, 2);
+  let* _ = goForward(page);
+  let* () = isAt("Going forward opens the next one", first, 2, 2);
+  let* _ = goBack(page);
+  let* () = isAt("and going back again the other one", second, 1, 2);
+  let words = "written after going back";
+  let* () = write(page, words);
+  let* () =
+    eventually("A message goes to the chat that is open then", () =>
+      rows(
+        "SELECT DISTINCT thread_id FROM messages WHERE role = 'user' AND content = '"
+        ++ words
+        ++ "'",
+      )
+      == second
+    );
+  let* _ = goBack(page);
+  let* () = isAt("The first entry is there as well", first, 0, 2);
+  let* () = openChat(second);
+  let* () = isAt("and another chat can be opened from it", second, 1, 1);
+
+  let* () = Playwright.click(page, "#delete-thread-" ++ second);
+  let* () = isAt("A chat that is deleted leaves its entry to the next one", first, 1, 1);
+  let* third = savedChat();
+  let* () = isAt("A new chat comes after that", third, 2, 2);
+  let* () = Playwright.click(page, "#delete-thread-" ++ first);
+  let* _ =
+    Playwright.waitForSelectorWithOptions(page, "#thread-item-" ++ first, {"state": "detached"});
+  let asks = () => List.length(sent(line, ["select_thread", first]));
+  let before = asks();
+  let* _ = goBack(page);
+  let* () =
+    isAt("Going back to a chat that is gone leaves the open one there", third, 1, 2);
+  let* () = BrowserTestUtils.sleep(500);
+  let* () = isAt("and it stays there", third, 1, 2);
+  check("The page does not ask for the one that is gone", asks() == before);
 };
 
 let signingOut = (~browser, ~baseUrl) => {
@@ -837,6 +975,7 @@ let run = (~browser, ~baseUrl) => {
   let* () = lastChat(~browser, ~baseUrl);
   let* () = unsent(~browser, ~baseUrl);
   let* () = goneWhileAway(~browser, ~baseUrl);
+  let* () = goingBack(~browser, ~baseUrl);
   let* () = signingOut(~browser, ~baseUrl);
   withoutOwner();
 };

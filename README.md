@@ -19,6 +19,10 @@ before either build. Styles belong to the client entry point, not to native
 SSR code. Apps rendering Streamdown import
 `resync.reason_streamdown_js/chat-message.css` before their own rules.
 
+Write text with characters outside ASCII as `{js|…|js}`. Melange writes a plain
+string byte by byte, so the browser would show something else. Dune stops the
+build of a demo at such text, and names it.
+
 ## Status
 
 This project is still a prototype.
