@@ -2,7 +2,8 @@
  (name llm_chat_browser_test)
  (modules LlmChatBrowserTest LlmChatTestServer VisitorTest)
  (wrapped false)
- (libraries melange.js playwright_js universal_reason_react_uuid_js)
+ (libraries melange.js playwright_js universal_reason_react_indexeddb_js
+  universal_reason_react_uuid_js)
  (modes melange)
  (preprocess (pps server-reason-react.ppx -melange ppx_platform -js melange.ppx)))
 

@@ -40,6 +40,7 @@ let%melange_only _ =
         ~children=
           React.array([|
             <UniversalRouter key="router" router=Routes.router state=store />,
+            <UnsentMessages key="unsent" />,
           |]),
       );
 

@@ -32,7 +32,9 @@ let handleSend =
         assistant_message_id: assistantMessageId,
         thread_id: threadId,
         prompt: trimmedPrompt,
-      });
+      })
+      /* UnsentMessages shows one that fails. */
+      |> Js.Promise.catch(_ => Js.Promise.resolve());
     setDraft(_ => "");
   };
 };
@@ -80,6 +82,67 @@ let onDeleteThread =
   React.Event.Mouse.preventDefault(event);
   let _ = deleteThread(threadId);
 };
+
+/* Leaves the open chat if the server does not have it. The list alone does not
+   tell, because a new chat can be missing from it for a moment. So this asks for
+   the chat, and the answer comes after everything that is still to be sent.
+   While the chat is missing it asks again, after longer and longer pauses.
+   Returns how to stop that. */
+[@melange_only]
+let leaveIfGone =
+    (
+      ~store: LlmChatStore.t,
+      ~router: UniversalRouter.routerApi,
+      ~selectThread: string => Js.Promise.t(unit),
+      ~onLeave: unit => unit,
+      threadId,
+    ) => {
+  let stopped = ref(false);
+  /* Another chat can be opened before an answer has been dealt with, or before
+     this asks again. Asking then would bring this one back. */
+  let isOpen = () => !stopped^ && store.state.current_thread_id == Some(threadId);
+  let leave = () => {
+    onLeave();
+    switch (store.state.threads) {
+    | [||] => router.replace(RouteHandles.Chat.path())
+    | threads =>
+      let latest = threads[0].id;
+      selectThread(latest) |> Js.Promise.catch(_ => Js.Promise.resolve()) |> ignore;
+      router.replace(RouteHandles.Thread.path(~threadId=ThreadId.ofString(latest), ()));
+    };
+  };
+  let rec ask = pause => {
+    let askLater = () =>
+      Js.Global.setTimeout(
+        ~f=() =>
+          if (isOpen()) {
+            ask(min(2 * pause, 60000));
+          },
+        pause,
+      )
+      |> ignore;
+    selectThread(threadId)
+    |> Js.Promise.then_(() => Js.Promise.resolve(askLater()))
+    |> Js.Promise.catch(error =>
+         Js.Promise.resolve(
+           switch (Js.Exn.anyToExnInternal(error)) {
+           | Failure(reason) when reason == LlmChatStore.noActiveThread =>
+             if (isOpen()) {
+               leave();
+             }
+           | _ => askLater()
+           },
+         )
+       )
+    |> ignore;
+  };
+  ask(2000);
+  () => stopped := true;
+};
+
+[@native_only]
+let leaveIfGone =
+    (~store as _, ~router as _, ~selectThread as _, ~onLeave as _, _threadId, ()) => ();
 
 [@melange_only]
 let handleKeyDown =
@@ -410,6 +473,8 @@ module View = {
       let router = UniversalRouter.useRouter();
       let pathname = UniversalRouter.usePathname();
       let (draft, setDraft) = React.useState(() => "");
+      let latestDraft = React.useRef("");
+      latestDraft.current = draft;
       let sendPromptMutation =
         useMutationResult((module LlmChatStore.Mutations.SendPrompt), ());
       let createThread =
@@ -421,13 +486,9 @@ module View = {
 
       let messages = store.state.messages;
       let threads = store.state.threads;
-      /* The server cannot tell a chat that is gone from one that is not saved
-         yet, so it goes on naming either. A new one is in the list already. */
-      let currentThreadId =
-        switch (store.state.current_thread_id) {
-        | Some(threadId) when Array.length(threads) > 0 => threadId
-        | _ => ""
-        };
+      let currentThreadId = Option.value(store.state.current_thread_id, ~default="");
+      let isListed =
+        threads->Js.Array.some(~f=(thread: Model.Thread.t) => thread.id == currentThreadId);
       let streaming = useStreaming();
       let streamingText = streamingTextForThread(~currentThreadId, streaming);
       let currentStreamId =
@@ -455,7 +516,7 @@ module View = {
               ? (RouteHandles.Chat.path(), router.replace)
               : (
                 RouteHandles.Thread.path(~threadId=ThreadId.ofString(currentThreadId), ()),
-                router.push,
+                isListed ? router.push : router.replace,
               );
           if (pathname != expectedPath) {
             go(expectedPath);
@@ -466,6 +527,26 @@ module View = {
           Some(() => Webapi.cancelAnimationFrame(rafId));
         },
         [|currentThreadId|],
+      );
+
+      /* The server goes on naming a chat that is gone, because it cannot tell
+         one from a chat that is not saved yet. */
+      React.useEffect2(
+        () =>
+          if (isListed || currentThreadId == "") {
+            None;
+          } else {
+            Some(
+              leaveIfGone(
+                ~store,
+                ~router,
+                ~selectThread,
+                ~onLeave=() => UnsentMessages.add(~isChatGone=true, latestDraft.current),
+                currentThreadId,
+              ),
+            );
+          },
+        (currentThreadId, isListed),
       );
 
       useAutoScroll(messages, isStreaming, streamingText);

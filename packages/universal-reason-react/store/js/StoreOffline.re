@@ -1428,11 +1428,7 @@ module Synced = {
       } else {
         switch (sendToTransport(record)) {
         | Error(message) =>
-          settleAction(
-            ~shouldApplySideEffects=() => currentScope() || isAuthorHere(record),
-            record,
-            Error(message),
-          )
+          settleAction(~shouldApplySideEffects=currentScope, record, Error(message))
         | Ok(sent) =>
           let status = sent ? StoreActionLedger.Syncing : StoreActionLedger.Pending;
           let nextRecord = {...record, status: StoreActionLedger.statusToString(status)};
@@ -1476,6 +1472,10 @@ module Synced = {
 
     and settleAction = (~shouldApplySideEffects, record: StoreCache.action_record(action), outcome) => {
       let actionId = record.id;
+      /* The page can open another scope while the ledger is written. An author
+         hears of a failure in any of their scopes. */
+      let isTold = () =>
+        shouldApplySideEffects() || outcome != Ok(()) && isAuthorHere(record);
       if (!hasSettledActionId(actionId)
           && StoreActionLedger.shouldAcceptAck(StoreActionLedger.statusOfString(record.status))) {
         Controller.clearAckTimeout(actionId);
@@ -1490,7 +1490,12 @@ module Synced = {
           ...record, status: StoreActionLedger.statusToString(status), error,
         }))
         |> Js.Promise.then_(() => {
-             finishAction(~shouldApplySideEffects, ~actionId, ~action=Some(record.action), outcome);
+             finishAction(
+               ~shouldApplySideEffects=isTold,
+               ~actionId,
+               ~action=Some(record.action),
+               outcome,
+             );
              Js.Promise.resolve();
            });
       } else {
@@ -1686,12 +1691,7 @@ module Synced = {
           | Some(record) =>
             let outcome =
               status == "ok" ? Ok(()) : Error(Option.value(error, ~default="Mutation failed"));
-            settleAction(
-              ~shouldApplySideEffects=() => status != "ok" && isAuthorHere(record),
-              record,
-              outcome,
-            )
-            ->ignore;
+            settleAction(~shouldApplySideEffects=() => false, record, outcome)->ignore;
           };
         try {
           Mux.subscribeChecked(

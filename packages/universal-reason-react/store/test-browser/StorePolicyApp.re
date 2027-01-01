@@ -1403,12 +1403,42 @@ module Scopes = {
     resolve();
   };
 
+  /* The server rejects an action just as its author opens another scope, so the
+     ledger does not have that yet. */
+  let movedOn = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    module Store = (val create("test.moved-on"));
+    let told = ref([]);
+    let reaction = ref(() => ());
+    let _ = Store.Events.listen(listener(~reaction, told));
+    let _ = Store.hydrateStore();
+    Store.dispatch("empty:rejected");
+    let* s = expect("an action goes out", id, [|"select empty", "empty:rejected over empty"|]);
+    reaction := (() => Store.dispatch("away:enter"));
+    let* () = send(~frame=Mixed.batch([
+      Mixed.reply("empty", idOf(s, id, "empty:rejected"), "error"),
+      {|{"type":"custom","channel":"empty","payload":"now"}|},
+    ]), id);
+    let id = id + 1;
+    let* s = expect("another scope is open", id, [|"select away", "away:enter over away"|]);
+    let* () = send(~frame=Mixed.batch([
+      saved("away"), Mixed.reply("away", idOf(s, id, "away:enter"), "ok"),
+    ]), id);
+    let* () = wasTold("its author hears of the failure all the same", told,
+      ["failed empty:rejected", "ok away:enter"]);
+    Store.dispose();
+    let* _ = wait("that scope is released", s => s.active == 0);
+    resolve();
+  };
+
   let run = () => {
     let* () = inOrder();
     let* () = together();
     let* () = apart();
     let* () = sameKey();
-    atOnce();
+    let* () = atOnce();
+    movedOn();
   };
 
   type storage;
