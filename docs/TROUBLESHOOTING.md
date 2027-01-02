@@ -238,12 +238,14 @@ WebSocket.prototype.send = function (message) {
 
 **Problem:** The server acts on a WebSocket message only when the client's next message arrives. A mutation or command is acknowledged at the next ping, up to 5 seconds later, and may by then be rejected as stale. It starts after a burst of messages, for example several subscriptions opening at once, and lasts until the socket closes. Messages from the server are not delayed.
 
-**Cause:** Dream reads WebSocket frames through `httpun-ws`. Release 0.2.0 hands the application only the first two frames of one socket read and then stays one frame behind. `dune-project` pins the fix proposed upstream in [anmonteiro/httpun-ws#83](https://github.com/anmonteiro/httpun-ws/pull/83); a switch created before that pin still has the release.
+The same library causes a second problem: when the server closes a WebSocket, it keeps the connection until the client hangs up. A client that waits for the server to end it, such as Node's `WebSocket`, gets its `close` event late or never.
+
+**Cause:** Dream reads WebSocket frames through `httpun-ws`. Release 0.2.0 hands the application only the first two frames of one socket read and then stays one frame behind. It also goes on reading after both sides have closed. `dune-project` pins a commit with both fixes, which are proposed upstream in [anmonteiro/httpun-ws#83](https://github.com/anmonteiro/httpun-ws/pull/83) and [anmonteiro/httpun-ws#86](https://github.com/anmonteiro/httpun-ws/pull/86). A switch keeps its library until you apply the pin again, so one with an earlier pin lacks the second fix.
 
 **Check:**
 ```bash
 dune exec packages/reason-realtime/dream-middleware/test/dream_middleware_test.exe
-# The "websocket frames" tests fail on the unpinned library.
+# The "websocket frames" tests fail if the switch lacks one of the fixes.
 ```
 
 **Solution:**
