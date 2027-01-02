@@ -202,17 +202,33 @@ let activeStreamTextForMessage = (~streaming: LlmChatStore.streaming_state, ~mes
   | _ => ""
   };
 
+/* The stream is ahead of the saved message, unless the page has missed a part of it. */
 let displayAssistantContent = (~message: Model.Message.t, ~streaming) => {
   let activeText = activeStreamTextForMessage(~streaming, ~messageId=message.id);
-  if (String.length(activeText) == 0) {
-    message.content;
-  } else if (startsWith(~prefix=message.content, activeText)) {
-    activeText;
-  } else if (startsWith(~prefix=activeText, message.content)) {
-    message.content;
-  } else {
-    message.content ++ activeText;
-  };
+  startsWith(~prefix=message.content, activeText) ? activeText : message.content;
+};
+
+/* When an answer ends or the connection is lost, the saved message can still be a
+   part behind. Until it has caught up, the page shows what it already had of that
+   answer, or its error, but never beside another answer. */
+let useShownStream = (received: LlmChatStore.streaming_state) => {
+  let last = React.useRef(received);
+  let isBehind =
+    switch (received.currentStreamId) {
+    | None => Option.is_none(received.streamError)
+    | Some(id) =>
+      last.current.currentStreamId == Some(id)
+      && !(received.activeStreams->Belt.Map.String.has(id))
+    };
+  let shown = isBehind ? last.current : received;
+  React.useEffect1(
+    () => {
+      last.current = shown;
+      None;
+    },
+    [|shown|],
+  );
+  shown;
 };
 
 let appendCurrentStreamMessage =
@@ -469,13 +485,14 @@ module View = {
       let isInList = id =>
         threads->Js.Array.some(~f=(thread: Model.Thread.t) => thread.id == id);
       let isListed = isInList(currentThreadId);
-      let streaming = useStreaming();
+      let received = useStreaming();
+      let streaming = useShownStream(received);
       let streamingText = streamingTextForThread(~currentThreadId, streaming);
       let currentStreamId =
         currentStreamIdForThread(~currentThreadId, streaming);
       let hasCurrentStreamRow =
         hasCurrentStreamAssistantMessage(~messages, streaming);
-      let isStreaming = isStreamingForThread(~currentThreadId, streaming);
+      let isStreaming = isStreamingForThread(~currentThreadId, received);
       let connectionBanner = useConnectionBanner();
       let renderedMessages =
         appendCurrentStreamMessage(

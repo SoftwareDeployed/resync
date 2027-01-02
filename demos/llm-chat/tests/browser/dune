@@ -1,6 +1,6 @@
 (library
  (name llm_chat_browser_test)
- (modules LlmChatBrowserTest LlmChatTestServer VisitorTest)
+ (modules AnswerTest LlmChatBrowserTest LlmChatTestServer VisitorTest)
  (wrapped false)
  (libraries melange.js playwright_js universal_reason_react_indexeddb_js
   universal_reason_react_uuid_js)

@@ -299,6 +299,8 @@ module Context = StoreDef.Context;
 #### Store-scoped hooks
 
 - `useStreaming()` returns reactive streaming state. This is `unit` for local stores.
+  It is empty again once the connection is lost or the scope changes, because the
+  server does not repeat stream events.
 - `useConnectionStatus()` returns `{ready, idle, connection, pendingPersistence, pendingActions}`.
   The connection is `NotApplicable`, `WaitingForOpen`, or `Open`.
 - `whenReady()` and `whenIdle()` reject on boot failure, including when called before boot starts.

@@ -226,9 +226,14 @@ let reduceStream = (streaming, event) =>
       streamError: None,
     }
   | TokenReceived(threadId, id, token) =>
-    let current = streaming.activeStreams->Belt.Map.String.get(id)->Belt.Option.getWithDefault("");
     {
-      activeStreams: streaming.activeStreams->Belt.Map.String.set(id, current ++ token),
+      /* If the page has missed the start, the text in here would begin in the
+         middle. The saved message has all of it, and comes with every part. */
+      activeStreams:
+        switch (streaming.activeStreams->Belt.Map.String.get(id)) {
+        | Some(text) => streaming.activeStreams->Belt.Map.String.set(id, text ++ token)
+        | None => streaming.activeStreams
+        },
       currentStreamId: Some(id),
       currentThreadId: Some(threadId),
       isStreaming: true,

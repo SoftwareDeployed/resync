@@ -99,6 +99,32 @@ let suite =
         | None => Alcotest.fail("stream error was not recorded")
         };
       }),
+      Alcotest.test_case("a stream without its start has no text of its own", `Quick, () => {
+        let streaming =
+          LlmChatStore.reduceStream(
+            LlmChatStore.emptyStreamingState,
+            LlmChatStore.TokenReceived("thread-1", "stream-1", "from the middle"),
+          );
+        Alcotest.check(
+          Alcotest.bool,
+          "still streaming",
+          true,
+          streaming.LlmChatStore.isStreaming,
+        );
+        assertCurrentStream(~label="current stream id", ~streaming, ~expected="stream-1");
+        Alcotest.check(Alcotest.string, "no text", "", streamText(streaming, "stream-1"));
+        let ended =
+          LlmChatStore.reduceStream(
+            streaming,
+            LlmChatStore.StreamComplete("thread-1", "stream-1"),
+          );
+        Alcotest.check(
+          Alcotest.bool,
+          "no longer streaming",
+          false,
+          ended.LlmChatStore.isStreaming,
+        );
+      }),
     ],
   );
 

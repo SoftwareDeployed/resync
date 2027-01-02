@@ -313,6 +313,7 @@ module PolicyTest = {
     |> then_(() => test("scopes", "Unsent actions go out from whichever scope is open, in order and only as their author"))
     |> then_(() => test("storage", "Unsent actions go out in order from a browser that saves nothing or fails to read"))
     |> then_(() => test("refusals", "A scope that the server refuses keeps its actions and holds up no other"))
+    |> then_(() => test("streams", "A stream ends with its connection and with its scope"))
     |> catch(error => {cleanup(); BrowserTestUtils.rejectPromiseError(error)})
     |> then_(() => {cleanup(); resolve()});
   };

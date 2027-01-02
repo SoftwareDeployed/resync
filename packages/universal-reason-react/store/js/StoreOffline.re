@@ -1208,6 +1208,13 @@ module Synced = {
       notifyStreamingChanged();
     };
 
+    /* The server does not repeat events. One that was missed can be the end of a
+       stream, so the state never outlives the connection that it came over. */
+    let forgetStreams = () =>
+      if (streamingRef^ !== Schema.emptyStreamingState) {
+        updateStreamingState(_ => Schema.emptyStreamingState);
+      };
+
     let broadcastOptimisticAction = (record: StoreCache.action_record(action)) =>
       switch%platform () {
       | Melange =>
@@ -2047,6 +2054,7 @@ module Synced = {
               }),
               ~onCloseCode=code =>
                 if (isCurrentScopeGeneration(scopeGeneration)) {
+                  forgetStreams();
                   if (privateOnline) {
                     endCommands(endReason^);
                     resolveScopeReady();
@@ -2162,6 +2170,7 @@ module Synced = {
       if (privateOnline) {stopCommands()};
       let scopeGeneration = nextScopeGeneration();
       Controller.disposeConnectionHandle();
+      forgetStreams();
       confirmedStateRef := nextState;
       endConnection();
       detachOtherScopes(scopeKey);
