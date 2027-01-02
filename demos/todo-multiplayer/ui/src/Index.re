@@ -20,7 +20,7 @@ let%melange_only _ =
         ~provider=TodoStore.Context.Provider.make,
         ~children=
           React.array([|
-            <UniversalRouter key="router" router=Routes.router state=serverState />,
+            <Routes.App key="router" state=serverState />,
             <ClientOnly key="toaster"> {() => Sonner.renderToaster()} </ClientOnly>,
           |]),
       );

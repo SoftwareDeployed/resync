@@ -5,27 +5,9 @@ let getServerState =
   Lwt.return(UniversalRouterDream.State());
 };
 
-let render = (~context, ~serverState: unit, ()) => {
-  let UniversalRouterDream.{basePath, pathname: serverPathname, search: serverSearch} = context;
-  let app =
-    <UniversalRouter
-      router=Routes.router
-      state=serverState
-      basePath
-      serverPathname
-      serverSearch
-    />;
-  UniversalRouter.renderDocument(
-    ~router=Routes.router,
-    ~children=app,
-    ~basePath,
-    ~pathname=serverPathname,
-    ~search=serverSearch,
-    ~serializedState="null",
-    ~state=serverState,
-    (),
-  );
-};
+module Page = UniversalRouterDream.Make(Routes.App);
 
-let app =
-  UniversalRouterDream.app(~router=Routes.router, ~getServerState, ~render, ());
+let render = (~context, ~serverState, ()) =>
+  Page.document(~context, ~state=serverState, ~serializedState="null", ());
+
+let app = Page.app(~getServerState, ~render, ());

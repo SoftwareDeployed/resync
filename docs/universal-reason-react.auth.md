@@ -23,19 +23,23 @@ session's own routes inside it:
 
 ```reason
 /* Routes.re */
-let router =
-  UniversalRouter.(
-    create([
-      mount(Health.routes()),
-      mount(Assets.routes()),
-      group(~middleware=["session"], [
-        mount(Session.routes()),
-        mount(Realtime.routes()),
-        index(~id="home", ~page=(module HomePage), ()),
-        route(~id="account", ~path="account", ~page=(module AccountPage), [], ()),
-      ], ()),
-    ])
-  );
+module App = UniversalRouter.Make({
+  type state = Store.t;
+
+  let router =
+    UniversalRouter.(
+      create([
+        mount(Health.routes()),
+        mount(Assets.routes()),
+        group(~middleware=["session"], [
+          mount(Session.routes()),
+          mount(Realtime.routes()),
+          index(~id="home", ~page=(module HomePage), ()),
+          route(~id="account", ~path="account", ~page=(module AccountPage), [], ()),
+        ], ()),
+      ])
+    );
+});
 ```
 
 ```ocaml
@@ -53,7 +57,7 @@ let sign_in request =
 let () =
   let session = AuthSession.middleware ~store:AuthSession.Sql ~secure:true () in
   Server_builder.make ~doc_root ~db_url_var:"DB_URL" ()
-  |> Server_builder.with_providers ~router:Routes.router
+  |> Server_builder.with_providers ~router:Routes.App.router
        ~page:(UniversalRouterDream.handler ~app:EntryServer.app)
        ~middleware:[ "session", session ]
        (Server_builder.health_binding

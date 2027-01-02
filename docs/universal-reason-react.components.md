@@ -417,7 +417,7 @@ let render = (~context, ~serverState, ()) => {
 
   let document =
     UniversalRouter.renderDocument(
-      ~router=Routes.router,
+      ~router=Routes.App.router,
       ~children=<App />,
       ~basePath,
       ~pathname=serverPathname,

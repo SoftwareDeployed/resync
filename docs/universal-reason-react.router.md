@@ -26,22 +26,37 @@ The Universal Router allows you to define your routes once and use them in both 
 // Routes.re
 open UniversalRouter;
 
-let router =
-  create(
-    ~document=document(~title="My App", ()),
-    ~notFound=(module NotFoundPage),
-    [
-      index(~id="home", ~page=(module HomePage), ()),
-      route(
-        ~id="about",
-        ~path="about",
-        ~page=(module AboutPage),
-        [],
-        (),
-      ),
-    ],
-  );
+module App = UniversalRouter.Make({
+  type state = Store.t;
+
+  let router =
+    create(
+      ~document=document(~title="My App", ()),
+      ~notFound=(module NotFoundPage),
+      [
+        index(~id="home", ~page=(module HomePage), ()),
+        route(
+          ~id="about",
+          ~path="about",
+          ~page=(module AboutPage),
+          [],
+          (),
+        ),
+      ],
+    );
+});
 ```
+
+`Routes.App` is the app with its router. Render it in the browser as
+`<Routes.App state=store />`, and make the server from it as shown
+[below](#server-entry-module). `state` is what the pages are rendered from. An app
+without any says `type state = unit`.
+
+Apply `UniversalRouter.Make` at the top level of a module. Inside a component it
+would make a new component with every render, and React would mount the page
+again.
+
+The next examples show only the `router` that goes in there.
 
 ### Nested Layouts
 
@@ -197,33 +212,19 @@ let router =
   );
 ```
 
-**Note:** When using state-aware metadata resolution, you must pass the `state` prop to the `UniversalRouter` component:
+**Note:** State-aware metadata needs the `state`, on the server and in the browser:
 
 ```reason
 // Server-side rendering
-let render = (~context, ~serverState: Store.t, ()) => {
-  let app =
-    <UniversalRouter
-      router=Routes.router
-      state=serverState  // Required for state-aware metadata
-      basePath
-      serverPathname
-      serverSearch
-    />;
-  
-  // ...
-};
+module Page = UniversalRouterDream.Make(Routes.App);
+
+let render = (~context, ~serverState: Store.t, ()) =>
+  Page.document(~context, ~state=serverState, ());
 
 // Client-side hydration
 let store = Store.hydrateStore();
 
-ReactDOM.hydrateRoot(
-  root,
-  <UniversalRouter
-    router=Routes.router
-    state=store  // Required for state-aware metadata
-  />,
-);
+ReactDOM.hydrateRoot(root, <Routes.App state=store />);
 ```
 
 ### Server-Side Integration
@@ -334,44 +335,19 @@ let getServerState = (context: UniversalRouterDream.serverContext(Store.t)) => {
   Lwt.return(UniversalRouterDream.State(store));
 };
 
-let render = (~context, ~serverState: Store.t, ()) => {
-  let store = serverState;
-  let serializedState = Store.serializeState(serverState.config);
-  let {UniversalRouterDream.basePath, UniversalRouterDream.pathname: serverPathname, UniversalRouterDream.search: serverSearch} = context;
+module Page = UniversalRouterDream.Make(Routes.App);
 
-  let app =
-    <UniversalRouter
-      router=Routes.router
-      state=store  // Pass state for metadata resolution
-      basePath
-      serverPathname
-      serverSearch
-    />;
-
-  let document =
-    UniversalRouter.renderDocument(
-      ~router=Routes.router,
-      ~children=app,
-      ~basePath,
-      ~pathname=serverPathname,
-      ~search=serverSearch,
-      ~serializedState,
-      ~state=store,  // Pass state for SSR metadata resolution
-      (),
-    );
-
-  <Store.Context.Provider value=store>
-    document
+let render = (~context, ~serverState: Store.t, ()) =>
+  <Store.Context.Provider value=serverState>
+    {Page.document(
+       ~context,
+       ~state=serverState,
+       ~serializedState=Store.serializeState(serverState.config),
+       (),
+     )}
   </Store.Context.Provider>;
-};
 
-let app =
-  UniversalRouterDream.app(
-    ~router=Routes.router,
-    ~getServerState,
-    ~render,
-    (),
-  );
+let app = Page.app(~getServerState, ~render, ());
 ```
 
 ## Client-Side Integration
@@ -386,10 +362,7 @@ let store = Store.hydrateStore();
 ReactDOM.hydrateRoot(
   root,
   <Store.Context.Provider value=store>
-    <UniversalRouter 
-      router=Routes.router 
-      state=store  // Pass state for metadata resolution
-    />
+    <Routes.App state=store />
   </Store.Context.Provider>,
 );
 ```
@@ -454,6 +427,58 @@ Creates a router instance with the given configuration.
 - `~document`: Document configuration for SSR
 - `~notFound`: 404 page module
 - `list(routeConfig)`: List of route configurations
+
+#### `UniversalRouter.Make`
+
+```reason
+module type APP = {
+  type state;
+  let router: UniversalRouter.t(state);
+};
+
+module Make: (App: APP) => {
+  type state = App.state;
+  let router: UniversalRouter.t(state);
+
+  [@react.component]
+  let make: (
+    ~state: state=?,
+    ~basePath: string=?,
+    ~serverPathname: string=?,
+    ~serverSearch: string=?,
+  ) => React.element;
+};
+```
+
+The component of one app, which names its router here and nowhere else.
+`<UniversalRouter router …>` is the same for a router that you pass yourself, for
+example in a test that has several.
+
+#### `UniversalRouterDream.Make`
+
+```reason
+module Make: (App: UniversalRouter.APP) => {
+  let app: (
+    ~getServerState: serverContext(App.state) => Lwt.t(serverStateResult(App.state)),
+    ~render: (~context: serverContext(App.state), ~serverState: App.state, unit) => React.element,
+    ~withRenderContext: (resolvedServerState(App.state), unit => Lwt.t(unit)) => Lwt.t(unit)=?,
+    unit,
+  ) => app(App.state);
+
+  let document: (
+    ~context: serverContext(App.state),
+    ~state: App.state,
+    ~serializedState: string=?,
+    ~serializedQueries: string=?,
+    ~afterMain: React.element=?,
+    unit,
+  ) => React.element;
+};
+```
+
+The server side of the same app. `document` renders the whole document for a
+request, with the page in it. `~afterMain` comes after what the router's own
+document has there, for example data that only one page needs.
 
 #### `UniversalRouter.index`
 

@@ -138,7 +138,7 @@ let () =
   |> Server_builder.with_routes (Cloudflare_compat.addFrameRoute
        ~enabled:(Cloudflare_compat.parse (Sys.getenv_opt "RESYNC_CLOUDFLARE"))
        ~token:(Sys.getenv_opt "RESYNC_EDGE_TOKEN") realtime [])
-  |> Server_builder.with_providers ~router:Routes.router
+  |> Server_builder.with_providers ~router:Routes.App.router
        ~page
        (Server_builder.health_binding :: Server_builder.realtime_binding realtime ::
         Server_builder.asset_bindings ~doc_root)

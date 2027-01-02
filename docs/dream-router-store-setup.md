@@ -72,31 +72,41 @@ Server-side Dune libraries usually need:
 Create a route tree in UI code so both the client and Dream can consume the same router.
 
 ```reason
-let router =
-  UniversalRouter.create(
-    ~document=UniversalRouter.document(~title="My App", ()),
-    ~notFound=(module NotFoundPage),
-    [
-      UniversalRouter.group(
-        ~path="",
-        ~layout=(module RootLayout),
-        [
-          UniversalRouter.index(~id="home", ~page=(module HomePage), ()),
-          UniversalRouter.route(
-            ~id="item",
-            ~path="item/:id",
-            ~page=(module ItemPage),
-            [],
-            (),
-          ),
-        ],
-        (),
-      ),
-    ],
-  );
+module App = UniversalRouter.Make({
+  type state = Model.t;
+
+  let router =
+    UniversalRouter.create(
+      ~document=UniversalRouter.document(~title="My App", ()),
+      ~notFound=(module NotFoundPage),
+      [
+        UniversalRouter.group(
+          ~path="",
+          ~layout=(module RootLayout),
+          [
+            UniversalRouter.index(~id="home", ~page=(module HomePage), ()),
+            UniversalRouter.route(
+              ~id="item",
+              ~path="item/:id",
+              ~page=(module ItemPage),
+              [],
+              (),
+            ),
+          ],
+          (),
+        ),
+      ],
+    );
+});
 ```
 
 Keep route definitions close to the page and layout components they reference.
+
+`Routes.App` is the app with its router: a component for the browser, and what the
+server is made from in section 7. `state` is what `getServerState` returns.
+Apply `UniversalRouter.Make` at the top level of a module. Inside a component it
+would make a new component with every render, and React would mount the page
+again.
 
 ## 3. Define a store with `StoreBuilder`
 
@@ -256,35 +266,19 @@ let getServerState = (_context: UniversalRouterDream.serverContext(TodoStore.t))
   Lwt.return(UniversalRouterDream.State(store));
 };
 
-let render = (~context, ~serverState: TodoStore.t, ()) => {
-  let {UniversalRouterDream.basePath, UniversalRouterDream.pathname: serverPathname, UniversalRouterDream.search: serverSearch} = context;
-  let serializedState = TodoStore.serializeState(serverState.state);
+module Page = UniversalRouterDream.Make(Routes.App);
 
-  let app =
-    <UniversalRouter
-      router=Routes.router
-      state=serverState
-      basePath
-      serverPathname
-      serverSearch
-    />;
-
-  let document =
-    UniversalRouter.renderDocument(
-      ~router=Routes.router,
-      ~children=app,
-      ~basePath,
-      ~pathname=serverPathname,
-      ~search=serverSearch,
-      ~serializedState,
-      ~state=serverState,
-      (),
-    );
-
+let render = (~context, ~serverState: TodoStore.t, ()) =>
   <TodoStore.Context.Provider value=serverState>
-    document
+    {Page.document(
+       ~context,
+       ~state=serverState,
+       ~serializedState=TodoStore.serializeState(serverState.state),
+       (),
+     )}
   </TodoStore.Context.Provider>;
-};
+
+let app = Page.app(~getServerState, ~render, ());
 ```
 
 **Client entry (`demos/todo/ui/src/Index.re`)**
@@ -297,7 +291,7 @@ let app =
     TodoStore.Context.Provider.make,
     {
       "value": store,
-      "children": <UniversalRouter router=Routes.router state=store />,
+      "children": <Routes.App state=store />,
     },
   );
 
@@ -467,7 +461,7 @@ let getServerState = (context: UniversalRouterDream.serverContext) => {
 
 This is not a client navigation loader. It only seeds the initial store state.
 
-## 7. Bundle the server app with `UniversalRouterDream.app`
+## 7. Bundle the server app with `UniversalRouterDream.Make`
 
 Create one server app value that knows:
 
@@ -476,43 +470,22 @@ Create one server app value that knows:
 - how to render the app
 
 ```reason
-let render = (~context, ~serverState, ()) => {
-  let store = Store.createStore(serverState);
-  let serializedState = Store.serializeState(serverState);
-  let {UniversalRouterDream.basePath, UniversalRouterDream.pathname: serverPathname, UniversalRouterDream.search: serverSearch} = context;
+module Page = UniversalRouterDream.Make(Routes.App);
 
-  let app =
-    <UniversalRouter
-      router=Routes.router
-      basePath
-      serverPathname
-      serverSearch
-    />;
-
-  let document =
-    UniversalRouter.renderDocument(
-      ~router=Routes.router,
-      ~children=app,
-      ~basePath,
-      ~pathname=serverPathname,
-      ~search=serverSearch,
-      ~serializedState,
-      (),
-    );
-
-  <Store.Context.Provider value=store>
-    document
+let render = (~context, ~serverState, ()) =>
+  <Store.Context.Provider value={Store.createStore(serverState)}>
+    {Page.document(
+       ~context,
+       ~state=serverState,
+       ~serializedState=Store.serializeState(serverState),
+       (),
+     )}
   </Store.Context.Provider>;
-};
 
-let app =
-  UniversalRouterDream.app(
-    ~router=Routes.router,
-    ~getServerState,
-    ~render,
-    (),
-  );
+let app = Page.app(~getServerState, ~render, ());
 ```
+
+`Page.document` renders the whole document for a request, with the page in it.
 
 ## 8. Mount the app in Dream
 
@@ -566,7 +539,7 @@ ReactDOM.hydrateRoot(
   root,
   <Store.Context.Provider value=store>
     <CartStore.Context.Provider value=cartStore>
-      <UniversalRouter router=Routes.router />
+      <Routes.App state={store.config} />
     </CartStore.Context.Provider>
   </Store.Context.Provider>,
 );

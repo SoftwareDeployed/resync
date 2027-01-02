@@ -1330,6 +1330,7 @@ let renderDocument = (
    ~serializedState="",
    ~serializedQueries="",
    ~state: option('state)=?,
+   ~afterMain: option(React.element)=?,
    (),
 ) => {
   let searchParams = SearchParams.parse(search);
@@ -1341,7 +1342,10 @@ let renderDocument = (
   let mount = mountPath();
   let afterMain =
     mergeAfterMain(
-      router.document.afterMain,
+      switch (afterMain) {
+      | None => router.document.afterMain
+      | Some(element) => mergeAfterMain(router.document.afterMain, element)
+      },
       <React.Fragment>
         {mount == "/" ? React.null : <script id="resync-mount" type_="text/plain"> {React.string(mount)} </script>}
         {renderHydrationScript(hydrationState)}
@@ -1572,13 +1576,14 @@ module RouteNavLink = {
   };
 };
 
-[@react.component]
-let make = (
+/* The router as an element, for the component below and for the one that Make
+   gives an app. */
+let useRootElement = (
    ~router: t('state),
-   ~state: option('state)=?,
-   ~basePath: option(string)=?,
-   ~serverPathname: option(string)=?,
-   ~serverSearch="",
+   ~state: option('state),
+   ~basePath: option(string),
+   ~serverPathname: option(string),
+   ~serverSearch,
 ) => {
   let hydrationState = readHydrationState();
   let effectiveBasePath =
@@ -1688,4 +1693,35 @@ let make = (
       },
     )
   };
+};
+
+[@react.component]
+let make = (
+  ~router: t('state),
+  ~state: option('state)=?,
+  ~basePath: option(string)=?,
+  ~serverPathname: option(string)=?,
+  ~serverSearch="",
+) =>
+  useRootElement(~router, ~state, ~basePath, ~serverPathname, ~serverSearch);
+
+module type APP = {
+  type state;
+  let router: t(state);
+};
+
+/* The same component for one app, which names its router here and nowhere else.
+   Apply this at the top level of a module. Inside a component it would make a
+   new component with every render, and React would mount the page again. */
+module Make = (App: APP) => {
+  include App;
+
+  [@react.component]
+  let make = (
+    ~state: option(state)=?,
+    ~basePath: option(string)=?,
+    ~serverPathname: option(string)=?,
+    ~serverSearch="",
+  ) =>
+    useRootElement(~router, ~state, ~basePath, ~serverPathname, ~serverSearch);
 };

@@ -112,42 +112,16 @@ let getServerState = (context: UniversalRouterDream.serverContext(LlmChatStore.t
   };
 };
 
-let render = (~context, ~serverState: LlmChatStore.t, ()) => {
-  let store = serverState;
-  let serializedState = LlmChatStore.serializeState(serverState.state);
-  let UniversalRouterDream.{
-    basePath,
-    pathname: serverPathname,
-    search: serverSearch,
-  } = context;
-  let app =
-    <UniversalRouter
-      router=Routes.router
-      state=store
-      basePath
-      serverPathname
-      serverSearch
-    />;
-  let document =
-    UniversalRouter.renderDocument(
-      ~router=Routes.router,
-      ~children=app,
-      ~basePath,
-      ~pathname=serverPathname,
-      ~search=serverSearch,
-      ~serializedState,
-      ~state=store,
-      (),
-    );
-  <LlmChatStore.Context.Provider value=store>
-    document
-  </LlmChatStore.Context.Provider>;
-};
+module Page = UniversalRouterDream.Make(Routes.App);
 
-let app =
-  UniversalRouterDream.app(
-    ~router=Routes.router,
-    ~getServerState,
-    ~render,
-    (),
-  );
+let render = (~context, ~serverState: LlmChatStore.t, ()) =>
+  <LlmChatStore.Context.Provider value=serverState>
+    {Page.document(
+       ~context,
+       ~state=serverState,
+       ~serializedState=LlmChatStore.serializeState(serverState.state),
+       (),
+     )}
+  </LlmChatStore.Context.Provider>;
+
+let app = Page.app(~getServerState, ~render, ());

@@ -613,41 +613,19 @@ let getServerState = (context: UniversalRouterDream.serverContext(TodoStore.t)) 
   Lwt.return(UniversalRouterDream.State(store));
 };
 
-let render = (~context, ~serverState: TodoStore.t, ()) => {
-  let store = serverState;
-  let serializedState = TodoStore.serializeState(serverState.state);
-  let UniversalRouterDream.{basePath, pathname, search} = context;
-  let app =
-    <UniversalRouter
-      router=Routes.router
-      state=store
-      basePath
-      serverPathname=pathname
-      serverSearch=search
-    />;
-  let document =
-    UniversalRouter.renderDocument(
-      ~router=Routes.router,
-      ~children=app,
-      ~basePath,
-      ~pathname,
-      ~search,
-      ~serializedState,
-      ~state=store,
-      (),
-    );
-  <TodoStore.Context.Provider value=store>
-    document
-  </TodoStore.Context.Provider>;
-};
+module Page = UniversalRouterDream.Make(Routes.App);
 
-let app =
-  UniversalRouterDream.app(
-    ~router=Routes.router,
-    ~getServerState,
-    ~render,
-    (),
-  );
+let render = (~context, ~serverState: TodoStore.t, ()) =>
+  <TodoStore.Context.Provider value=serverState>
+    {Page.document(
+       ~context,
+       ~state=serverState,
+       ~serializedState=TodoStore.serializeState(serverState.state),
+       (),
+     )}
+  </TodoStore.Context.Provider>;
+
+let app = Page.app(~getServerState, ~render, ());
 ```
 
 ---
@@ -669,7 +647,7 @@ let%browser_only _ =
         ~provider=TodoStore.Context.Provider.make,
         ~children=
           React.array([|
-            <UniversalRouter key="router" router=Routes.router state=store />,
+            <Routes.App key="router" state=store />,
           |]),
       );
     ReactDOM.Client.hydrateRoot(domNode, result.element)->ignore;
@@ -716,30 +694,34 @@ module HomePageComponent = {
   };
 };
 
-let router: UniversalRouter.t(TodoStore.t) =
-  UniversalRouter.create(
-    ~document=UniversalRouter.document(
-      ~title="My App",
-      ~stylesheets=[|"/style.css"|],
-      ~scripts=[|"/app.js"|],
-      ()
-    ),
-    ~notFound=(module NotFoundPage),
-    [
-      UniversalRouter.index(
-        ~id="home",
-        ~page=(module HomePageComponent),
-        (),
+module App = UniversalRouter.Make({
+  type state = TodoStore.t;
+
+  let router =
+    UniversalRouter.create(
+      ~document=UniversalRouter.document(
+        ~title="My App",
+        ~stylesheets=[|"/style.css"|],
+        ~scripts=[|"/app.js"|],
+        ()
       ),
-      UniversalRouter.route(
-        ~id="list",
-        ~path=":listId",
-        ~page=(module HomePageComponent),
-        [],
-        (),
-      ),
-    ],
-  );
+      ~notFound=(module NotFoundPage),
+      [
+        UniversalRouter.index(
+          ~id="home",
+          ~page=(module HomePageComponent),
+          (),
+        ),
+        UniversalRouter.route(
+          ~id="list",
+          ~path=":listId",
+          ~page=(module HomePageComponent),
+          [],
+          (),
+        ),
+      ],
+    );
+});
 ```
 
 ---

@@ -35,7 +35,7 @@ let%melange_only _ =
                     PlacedOrder.Context.Provider.make,
                     {
                       "value": order,
-                      "children": <UniversalRouter router=Routes.router state />,
+                      "children": <Routes.App state />,
                     },
                   ),
               },

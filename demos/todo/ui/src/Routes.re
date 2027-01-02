@@ -10,20 +10,24 @@ module NotFoundPage = {
   };
 };
 
-let router: UniversalRouter.t(TodoStore.t) =
-  UniversalRouter.create(
-    ~document=
-      UniversalRouter.document(
-        ~title="Todo App",
-        ~stylesheets=[|"/style.css"|],
-        ~scripts=[|"/app.js"|],
+module App = UniversalRouter.Make({
+  type state = TodoStore.t;
+
+  let router =
+    UniversalRouter.create(
+      ~document=
+        UniversalRouter.document(
+          ~title="Todo App",
+          ~stylesheets=[|"/style.css"|],
+          ~scripts=[|"/app.js"|],
+          (),
+        ),
+      ~notFound=(module NotFoundPage),
+      RouteTree.routes(
+        ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
+          ~id, ~path, ~middleware, ~page=(module HomePageWrapper), [], (),
+        ),
         (),
       ),
-    ~notFound=(module NotFoundPage),
-    RouteTree.routes(
-      ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
-        ~id, ~path, ~middleware, ~page=(module HomePageWrapper), [], (),
-      ),
-      (),
-    ),
-  );
+    );
+});

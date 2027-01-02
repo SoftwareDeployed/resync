@@ -3,14 +3,18 @@ module NotFoundPage = {
     <div> {React.string("404 - Page not found")} </div>;
 };
 
-let router: UniversalRouter.t(LlmChatStore.t) =
-  UniversalRouter.create(
-    ~document=UniversalRouter.document(
-      ~title="LLM Chat",
-      ~stylesheets=[|"/style.css"|],
-      ~scripts=[|"/app.js"|],
-      (),
-    ),
-    ~notFound=(module NotFoundPage),
-    RouteTree.routes(),
-  );
+module App = UniversalRouter.Make({
+  type state = LlmChatStore.t;
+
+  let router =
+    UniversalRouter.create(
+      ~document=UniversalRouter.document(
+        ~title="LLM Chat",
+        ~stylesheets=[|"/style.css"|],
+        ~scripts=[|"/app.js"|],
+        (),
+      ),
+      ~notFound=(module NotFoundPage),
+      RouteTree.routes(),
+    );
+});

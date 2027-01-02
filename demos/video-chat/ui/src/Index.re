@@ -18,7 +18,7 @@ let%melange_only _ =
           "value": store,
           "children":
             React.array([|
-              <UniversalRouter key="router" router=Routes.router state=store />,
+              <Routes.App key="router" state=store />,
               <ClientOnly key="toaster"> {() => Sonner.renderToaster()} </ClientOnly>,
             |]),
         },

@@ -71,7 +71,7 @@ let () =
     ~default_port:8090
     ()
   |> Server_builder.with_packed_adapter PokerRealtime.adapter
-  |> Server_builder.with_providers ~router:Routes.router ~page:ssr
+  |> Server_builder.with_providers ~router:Routes.App.router ~page:ssr
        (let open UniversalRouter.Assets in
         let assets = Server_builder.asset_bindings ~doc_root
           |> List.map (fun (endpoint, handler) ->

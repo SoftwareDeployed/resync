@@ -359,15 +359,19 @@ FOR EACH ROW EXECUTE FUNCTION notify_changes();
 // ui/src/Routes.re
 open UniversalRouter;
 
-let router =
-  create(
-    ~document=document(~title="MyApp", ()),
-    ~notFound=(module NotFoundPage),
-    [
-      index(~id="home", ~page=(module HomePage), ()),
-      route(~id="about", ~path="about", ~page=(module AboutPage), [], ()),
-    ],
-  );
+module App = UniversalRouter.Make({
+  type state = Store.t;
+
+  let router =
+    create(
+      ~document=document(~title="MyApp", ()),
+      ~notFound=(module NotFoundPage),
+      [
+        index(~id="home", ~page=(module HomePage), ()),
+        route(~id="about", ~path="about", ~page=(module AboutPage), [], ()),
+      ],
+    );
+});
 ```
 
 ```reason
@@ -378,7 +382,7 @@ let store = Store.hydrateStore();
 ReactDOM.hydrateRoot(
   root,
   <Store.Context.Provider value=store>
-    <UniversalRouter router=Routes.router />
+    <Routes.App state=store />
   </Store.Context.Provider>,
 );
 ```

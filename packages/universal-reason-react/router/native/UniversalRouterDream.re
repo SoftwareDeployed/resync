@@ -367,3 +367,38 @@ let routes = (~app, ~middleware=[], bindings) =>
     ),
     bindings,
   );
+
+module Make = (App: UniversalRouter.APP) => {
+  let app = (~getServerState, ~render, ~withRenderContext=?, ()) =>
+    app(~router=App.router, ~getServerState, ~render, ~withRenderContext?, ());
+
+  let document = (
+    ~context: serverContext(App.state),
+    ~state,
+    ~serializedState=?,
+    ~serializedQueries=?,
+    ~afterMain=?,
+    (),
+  ) => {
+    let {basePath, pathname, search, _} = context;
+    UniversalRouter.renderDocument(
+      ~router=App.router,
+      ~children=
+        <UniversalRouter
+          router=App.router
+          state
+          basePath
+          serverPathname=pathname
+          serverSearch=search
+        />,
+      ~basePath,
+      ~pathname,
+      ~search,
+      ~serializedState?,
+      ~serializedQueries?,
+      ~state,
+      ~afterMain?,
+      (),
+    );
+  };
+};

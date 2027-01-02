@@ -308,15 +308,19 @@ Dream.router([
 2. **Verify router configuration:**
 ```reason
 // Routes.re
-let router =
-  UniversalRouter.create(
-    ~document=UniversalRouter.document(~title="My App", ()),
-    ~notFound=(module NotFoundPage),  // Required
-    [
-      UniversalRouter.index(~id="home", ~page=(module HomePage), ()),
-      // ... more routes
-    ],
-  );
+module App = UniversalRouter.Make({
+  type state = Store.t;
+
+  let router =
+    UniversalRouter.create(
+      ~document=UniversalRouter.document(~title="My App", ()),
+      ~notFound=(module NotFoundPage),  // Required
+      [
+        UniversalRouter.index(~id="home", ~page=(module HomePage), ()),
+        // ... more routes
+      ],
+    );
+});
 ```
 
 3. **Check notFound page module:**

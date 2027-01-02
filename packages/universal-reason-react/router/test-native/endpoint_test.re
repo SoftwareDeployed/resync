@@ -425,3 +425,133 @@ let () = {
   let afterwards = detached^ |> Lwt_main.run |> Dream.status |> Dream.status_to_int;
   assert(afterwards == 404 && loaded^ == []);
 };
+
+/* An app that names its router once serves the same page as one that hands it
+   to every function. It is mounted below a path here and the address has a
+   query, because both have to reach the page. */
+let () = {
+  module Place = {
+    [@react.component]
+    let make = () => React.string("below " ++ useBasePath());
+  };
+  module Item = {
+    let make = (~params, ~searchParams, ()) =>
+      <p>
+        {React.string(
+           "item "
+           ++ Option.value(Params.find("id", params), ~default="?")
+           ++ ", size "
+           ++ Option.value(SearchParams.get("size", searchParams), ~default="?"),
+         )}
+        <Place />
+      </p>;
+  };
+  module App =
+    Make({
+      type state = string;
+
+      let router =
+        create(
+          ~document=document(~title="Shop", ~afterMain=React.string("(document)"), ()),
+          [
+            route(
+              ~id="item",
+              ~path="items/:id",
+              ~page=(module Item),
+              ~resolveTitleWithState=
+                (~pathname as _, ~params as _, ~searchParams as _, ~state) =>
+                  "Shop of " ++ state,
+              [],
+              (),
+            ),
+          ],
+        );
+    });
+  module Server = UniversalRouterDream.Make(App);
+
+  let getServerState = (context: UniversalRouterDream.serverContext(string)) =>
+    Lwt.return(
+      context.basePath == "/shop"
+        ? UniversalRouterDream.State("Ada") : UniversalRouterDream.NotFound,
+    );
+  let order = React.string("(order)");
+  let wrapped = ref(0);
+  let withRenderContext = (_, respond) => {
+    incr(wrapped);
+    respond();
+  };
+  let once =
+    Server.app(
+      ~getServerState,
+      ~render=
+        (~context, ~serverState, ()) =>
+          Server.document(
+            ~context,
+            ~state=serverState,
+            ~serializedState="{\"of\": \"Ada\"}",
+            ~serializedQueries="{\"queries\": 1}",
+            ~afterMain=order,
+            (),
+          ),
+      ~withRenderContext,
+      (),
+    );
+  let byHand =
+    UniversalRouterDream.app(
+      ~router=App.router,
+      ~getServerState,
+      ~render=
+        (~context, ~serverState, ()) => {
+          let UniversalRouterDream.{basePath, pathname, search, _} = context;
+          let afterMain = mergeAfterMain(App.router.document.afterMain, order);
+          renderDocument(
+            ~router={...App.router, document: {...App.router.document, afterMain}},
+            ~children=
+              <UniversalRouter
+                router=App.router
+                state=serverState
+                basePath
+                serverPathname=pathname
+                serverSearch=search
+              />,
+            ~basePath,
+            ~pathname,
+            ~search,
+            ~serializedState="{\"of\": \"Ada\"}",
+            ~serializedQueries="{\"queries\": 1}",
+            ~state=serverState,
+            (),
+          );
+        },
+      ~withRenderContext,
+      (),
+    );
+  let serve = app =>
+    Dream.request(~method_=`GET, ~target="/shop/items/42?size=xl", "")
+    |> UniversalRouterDream.handler(~app)
+    |> Lwt_main.run
+    |> Dream.body
+    |> Lwt_main.run;
+  let html = serve(once);
+  assert(wrapped^ == 1);
+  assert(html == serve(byHand));
+  let at = text => {
+    let index = Js.String.indexOf(~search=text, html);
+    index < 0 ? failwith("Not on the page: " ++ text) : index;
+  };
+  ignore(at("<title>Shop of Ada</title>"));
+  assert(at("item 42, size xl") < at("below /shop"));
+  assert(at("below /shop") < at("(document)"));
+  assert(at("(document)") < at("(order)"));
+  assert(at("(order)") < at(hydrationScriptId));
+
+  /* The component that the browser mounts. */
+  let mounted =
+    ReactDOM.renderToString(
+      <App state="Ada" basePath="/shop" serverPathname="/items/42" serverSearch="?size=xl" />,
+    );
+  List.iter(
+    text => assert(Js.String.includes(~search=text, mounted)),
+    ["item 42, size xl", "below /shop"],
+  );
+};

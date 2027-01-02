@@ -13,20 +13,24 @@ module NotFoundPage = {
   };
 };
 
-let router: UniversalRouter.t(unit) =
-  UniversalRouter.create(
-    ~document=
-      UniversalRouter.document(
-        ~title="River Room - Resync Poker",
-        ~stylesheets=[|"/style.css"|],
-        ~scripts=[|"/app.js"|],
+module App = UniversalRouter.Make({
+  type state = unit;
+
+  let router =
+    UniversalRouter.create(
+      ~document=
+        UniversalRouter.document(
+          ~title="River Room - Resync Poker",
+          ~stylesheets=[|"/style.css"|],
+          ~scripts=[|"/app.js"|],
+          (),
+        ),
+      ~notFound=(module NotFoundPage),
+      RouteTree.routes(
+        ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
+          ~id, ~path, ~middleware, ~page=(module HomePageWrapper), [], (),
+        ),
         (),
       ),
-    ~notFound=(module NotFoundPage),
-    RouteTree.routes(
-      ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
-        ~id, ~path, ~middleware, ~page=(module HomePageWrapper), [], (),
-      ),
-      (),
-    ),
-  );
+    );
+});
