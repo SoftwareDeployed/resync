@@ -53,7 +53,6 @@ eval "$(opam env)"
 bash scripts/opam-pin-from-dune-project.sh
 opam install . --deps-only --with-test
 
-# The pnpm postinstall builds Melange runtime bindings with this switch.
 pnpm install --frozen-lockfile
 ```
 

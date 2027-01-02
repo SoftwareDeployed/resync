@@ -11,15 +11,4 @@
  (alias todo-mp-browser-tests)
  (modules ())
  (module_systems (esm "mjs"))
- (promote (until-clean) (into ./generated))
  (libraries todo_mp_browser_test))
-
-(rule
- (targets .build_stamp)
- (deps
-  generated/TodoMultiplayerBrowserTest.mjs
-  generated/TodoMultiplayerTestServer.mjs)
- (action
-  (with-stdout-to
-   .build_stamp
-   (system "date +%s"))))

@@ -8,16 +8,14 @@
 
 (melange.emit
  (target dist)
- (alias sonner-browser-tests)
  (modules ())
  (module_systems (esm "mjs"))
- (promote (until-clean) (into ./generated))
  (libraries sonner_browser_test))
 
 (rule
  (target SonnerBrowserApp.bundle.js)
  (deps
-  (package resync)
+  (alias melange)
   (:entrypoint dist/packages/universal-reason-react/sonner/test-browser/SonnerBrowserApp.mjs))
  (mode
   (promote

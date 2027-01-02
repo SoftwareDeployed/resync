@@ -3,7 +3,7 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "generate": "node scripts/generate-lucide-icons.mjs",
-    "check:generated": "node scripts/generate-lucide-icons.mjs --check"
+    "generate": "opam exec -- dune build @scripts/melange && node ../../../_build/default/packages/universal-reason-react/lucide-icons/scripts/dist/packages/universal-reason-react/lucide-icons/scripts/GenerateLucideIcons.mjs",
+    "check:generated": "pnpm run generate --check"
   }
 }

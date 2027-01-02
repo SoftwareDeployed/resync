@@ -178,7 +178,7 @@ For a URL like `/27d53ebd-...`:
 - `demos/todo-multiplayer/server/src/EntryServer.re`
 
 **Verification**:
-- `python scripts/run_dune.py build demos/todo-multiplayer/server/src/server.exe`
+- `ocaml scripts/run_dune.ml build demos/todo-multiplayer/server/src/server.exe`
 - `pnpm todo-mp:test:browser` passes
 
 ### Task 4.2: Remove Debug Logging (PENDING)
@@ -189,7 +189,7 @@ For a URL like `/27d53ebd-...`:
 
 **Verification**:
 - No `print_endline` calls related to debug logging remain
-- `python scripts/run_dune.py build @all-apps @all-servers` passes
+- `ocaml scripts/run_dune.ml build @all-apps @all-servers` passes
 
 ### Task 4.3: Run Browser Tests (PENDING)
 
@@ -243,7 +243,7 @@ For a URL like `/27d53ebd-...`:
 
 ```bash
 # Build all targets
-python scripts/run_dune.py build @all-apps @all-servers
+ocaml scripts/run_dune.ml build @all-apps @all-servers
 
 # Run browser tests
 pnpm todo-mp:test:browser

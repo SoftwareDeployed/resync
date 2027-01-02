@@ -11,5 +11,4 @@
  (alias lucide-icons-browser-tests)
  (modules ())
  (module_systems (esm "mjs"))
- (promote (until-clean) (into ./generated))
  (libraries lucide_icons_browser_test))

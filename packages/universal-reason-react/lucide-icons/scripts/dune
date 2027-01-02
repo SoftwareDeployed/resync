@@ -1,0 +1,6 @@
+; pnpm run generate and pnpm run check:generated, in the folder of this package.
+(melange.emit
+ (target dist)
+ (module_systems (esm "mjs"))
+ (preprocess (pps melange.ppx))
+ (libraries melange.belt melange.js))

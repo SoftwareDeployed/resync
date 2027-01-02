@@ -509,7 +509,7 @@ its own:
 
 ```sh
 dune build --build-dir _build_browser_tests @auth-browser-tests
-node ./packages/universal-reason-react/auth/test-browser/generated/AuthBrowserTest.mjs
+node ./_build_browser_tests/default/packages/universal-reason-react/auth/test-browser/dist/packages/universal-reason-react/auth/test-browser/AuthBrowserTest.mjs
 
 AUTH_TEST_DB_URL=postgresql://user:password@localhost:5432/db \
   dune exec packages/universal-reason-react/auth/test-sql/sql_session_test.exe

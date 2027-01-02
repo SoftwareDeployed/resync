@@ -130,7 +130,7 @@ Run code generation:
 
 ```bash
 # From repo root
-python scripts/run_dune.py build @all-apps
+ocaml scripts/run_dune.ml build @all-apps
 ```
 
 This generates `server/sql/generated/realtime.sql` containing triggers.
@@ -759,10 +759,10 @@ export MY_APP_DOC_ROOT="./_build/default/my-app/ui/src/"
 
 ```bash
 # Build everything
-python scripts/run_dune.py build @all-apps
+ocaml scripts/run_dune.ml build @all-apps
 
 # Build server executable
-python scripts/run_dune.py build my-app/server/src/server.exe
+ocaml scripts/run_dune.ml build my-app/server/src/server.exe
 
 # Watch mode (development)
 pnpm run my-app:watch
@@ -775,7 +775,7 @@ pnpm run my-app:watch
 docker compose up -d
 
 # Start server
-python scripts/run_dune.py exec ./my-app/server/src/server.exe
+ocaml scripts/run_dune.ml exec ./my-app/server/src/server.exe
 ```
 
 Open http://localhost:8080 in your browser.
@@ -809,7 +809,7 @@ Open http://localhost:8080 in your browser.
 The LSP has limited Reason/OCaml support. Use `dune build` for compile errors:
 
 ```bash
-python scripts/run_dune.py build @app 2>&1 | head -50
+ocaml scripts/run_dune.ml build @app 2>&1 | head -50
 ```
 
 ### "Module not found"

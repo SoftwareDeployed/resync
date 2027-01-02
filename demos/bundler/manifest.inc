@@ -2,7 +2,7 @@
 ; quietly reuse a stale client manifest.
 (rule
  (target bootstrap.js)
- (deps (alias_rec melange))
+ (deps (alias_rec melange) (alias ../../../bundler/melange))
  (action
   (progn
    (run node %{dep:../../../bundler/dist/demos/bundler/CheckText.mjs} app)

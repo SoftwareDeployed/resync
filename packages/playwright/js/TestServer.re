@@ -43,15 +43,12 @@ let rec waitForReady = (~url: string, ~attempts: int, ()) =>
     reject(Failure("Timed out waiting for server at " ++ url));
   } else {
     fetchUrl(url)
-    |> then_(response =>
-         if (responseOk(response)) {
-           resolve();
-         } else {
-           sleep(200) |> then_(_ => waitForReady(~url, ~attempts=attempts - 1, ()));
-         }
-       )
-    |> catch(_error =>
-         sleep(200) |> then_(_ => waitForReady(~url, ~attempts=attempts - 1, ()))
+    |> then_(response => resolve(responseOk(response)))
+    |> catch(_error => resolve(false))
+    |> then_(isReady =>
+         isReady
+           ? resolve()
+           : sleep(200) |> then_(_ => waitForReady(~url, ~attempts=attempts - 1, ()))
        );
   };
 

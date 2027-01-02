@@ -12,5 +12,4 @@
  (alias llm-chat-browser-tests)
  (modules ())
  (module_systems (esm "mjs"))
- (promote (until-clean) (into ./generated))
  (libraries llm_chat_browser_test))
