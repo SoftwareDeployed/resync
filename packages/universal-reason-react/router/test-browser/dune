@@ -11,5 +11,4 @@
  (alias router-browser-tests)
  (modules ())
  (module_systems (esm "mjs"))
- (promote (until-clean) (into ./generated))
  (libraries router_browser_test))

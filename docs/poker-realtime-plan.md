@@ -222,7 +222,7 @@ dune exec demos/poker/tests/native/persistence/owner_test.exe
 
 # C and I: poker in Chromium (fixed loopback port 9865, memory mode, local opponent)
 dune build --build-dir _build_browser_tests @poker-browser-tests
-node ./demos/poker/tests/browser/generated/PokerBrowserTest.mjs
+node ./_build_browser_tests/default/demos/poker/tests/browser/dist/demos/poker/tests/browser/PokerBrowserTest.mjs
 # Add POKER_TEST_DB_URL (same disposable DB) for seat, hand and card restoration.
 # Add POKER_BROWSER_SLOW=1 for the real ten-minute idle close.
 # The server needs the httpun-ws pin (WS). A POKER_BROWSER_FILTER that matches no scenario fails the run.

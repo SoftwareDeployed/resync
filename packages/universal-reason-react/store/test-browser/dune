@@ -15,16 +15,14 @@
 
 (melange.emit
  (target dist)
- (alias store-browser-tests)
  (modules ())
  (module_systems (esm "mjs"))
- (promote (until-clean) (into ./generated))
  (libraries store_browser_test))
 
 (rule
  (target StoreHookOrderApp.bundle.js)
  (deps
-  (package resync)
+  (alias melange)
   (:entrypoint dist/packages/universal-reason-react/store/test-browser/StoreHookOrderApp.mjs))
  (mode
   (promote
@@ -47,7 +45,7 @@
 (rule
  (target StoreMutationHookApp.bundle.js)
  (deps
-  (package resync)
+  (alias melange)
   (:entrypoint dist/packages/universal-reason-react/store/test-browser/StoreMutationHookApp.mjs))
  (mode
   (promote
@@ -70,9 +68,7 @@
 (rule
  (target StorePolicyApp.bundle.js)
  (deps
-  (package resync)
-  (glob_files dist/node_modules/resync.universal_reason_react_store_js/*.mjs)
-  dist/packages/universal-reason-react/store/test-browser/StoreOwnerTest.mjs
+  (alias melange)
   (:entrypoint dist/packages/universal-reason-react/store/test-browser/StorePolicyApp.mjs))
  (mode (promote (until-clean) (into generated)))
  (alias store-browser-tests)

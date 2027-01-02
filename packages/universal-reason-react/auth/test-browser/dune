@@ -2,7 +2,7 @@
 ; a browser handles them. From the repository root:
 ;
 ;   dune build --build-dir _build_browser_tests @auth-browser-tests
-;   node ./packages/universal-reason-react/auth/test-browser/generated/AuthBrowserTest.mjs
+;   node ./_build_browser_tests/default/packages/universal-reason-react/auth/test-browser/dist/packages/universal-reason-react/auth/test-browser/AuthBrowserTest.mjs
 
 (library
  (name auth_browser_test)
@@ -29,16 +29,14 @@
 
 (melange.emit
  (target dist)
- (alias auth-browser-tests)
  (modules ())
  (module_systems (esm "mjs"))
- (promote (until-clean) (into ./generated))
  (libraries auth_browser_test))
 
 (rule
  (target AuthBrowserApp.bundle.js)
  (deps
-  (package resync)
+  (alias melange)
   (:entrypoint dist/packages/universal-reason-react/auth/test-browser/AuthBrowserApp.mjs))
  (mode
   (promote
@@ -51,10 +49,7 @@
 (rule
  (target AuthPageApp.bundle.js)
  (deps
-  (package resync)
-  ; The bundler reads this one too. Undeclared, a change to it left the old
-  ; bundle in place.
-  dist/packages/universal-reason-react/auth/test-browser/AuthPage.mjs
+  (alias melange)
   (:entrypoint dist/packages/universal-reason-react/auth/test-browser/AuthPageApp.mjs))
  (mode
   (promote

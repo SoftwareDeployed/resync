@@ -8,10 +8,8 @@
 
 (melange.emit
  (target dist)
- (alias video-chat-browser-tests)
  (modules ())
  (module_systems (esm "mjs"))
- (promote (until-clean) (into ./generated))
  (libraries video_chat_browser_test))
 
 ; Playwright loads a classic script before the application. Bundle the same
@@ -21,6 +19,7 @@
  (target media-capture.js)
  (mode (promote (until-clean) (into ./generated)))
  (deps
+  (alias melange)
   (:mock dist/demos/video-chat/tests/browser/MediaCaptureMock.mjs))
  (action
   (run pnpm --config.verify-deps-before-run=false exec esbuild %{mock}

@@ -55,4 +55,4 @@
   (alias ecommerce-app)
   (alias ecommerce-server)))
 
-(dirs packages demos)
+(dirs packages demos scripts)

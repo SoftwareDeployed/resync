@@ -11,5 +11,4 @@
  (alias components-browser-tests)
  (modules ())
  (module_systems (esm "mjs"))
- (promote (until-clean) (into ./generated))
  (libraries components_browser_test))

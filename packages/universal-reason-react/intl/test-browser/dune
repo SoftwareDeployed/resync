@@ -8,16 +8,14 @@
 
 (melange.emit
  (target dist)
- (alias intl-browser-tests)
  (modules ())
  (module_systems (esm "mjs"))
- (promote (until-clean) (into ./generated))
  (libraries intl_browser_test))
 
 (rule
  (target IntlBrowserApp.bundle.js)
  (deps
-  (package resync)
+  (alias melange)
   (:entrypoint dist/packages/universal-reason-react/intl/test-browser/IntlBrowserApp.mjs))
  (mode
   (promote

@@ -1,0 +1,7 @@
+; pnpm run framework:test:browser. The other script is for the ocaml command.
+(melange.emit
+ (target dist)
+ (modules FrameworkBrowserTests)
+ (module_systems (esm "mjs"))
+ (preprocess (pps melange.ppx))
+ (libraries melange.js playwright_js))

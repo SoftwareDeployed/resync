@@ -11,5 +11,4 @@
  (alias todo-browser-tests)
  (modules ())
  (module_systems (esm "mjs"))
- (promote (until-clean) (into ./generated))
  (libraries todo_browser_test))

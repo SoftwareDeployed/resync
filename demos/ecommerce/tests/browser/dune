@@ -11,15 +11,4 @@
  (alias ecommerce-browser-tests)
  (modules ())
  (module_systems (esm "mjs"))
- (promote (until-clean) (into ./generated))
  (libraries ecommerce_browser_test))
-
-(rule
- (targets .build_stamp)
- (deps
-  generated/EcommerceBrowserTest.mjs
-  generated/EcommerceTestServer.mjs)
- (action
-  (with-stdout-to
-   .build_stamp
-   (system "date +%s"))))

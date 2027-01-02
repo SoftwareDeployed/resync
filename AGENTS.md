@@ -32,13 +32,13 @@ dune build demos/todo/server/src/server.exe        # todo server (from repo root
 
 ### Running dune commands
 
-**For AI agents:** Due to orchestration tool issues with running `dune` directly (stdout/stderr capture, timeout handling), agents should prefer using the Python wrapper:
+**For AI agents:** Due to orchestration tool issues with running `dune` directly (stdout/stderr capture, timeout handling), agents should prefer using the wrapper:
 
 ```bash
-python scripts/run_dune.py build @all-apps
-python scripts/run_dune.py build packages/universal-reason-react/store/js
-python scripts/run_dune.py exec ./packages/universal-reason-react/store/test/store_runtime_test.exe
-python scripts/run_dune.py clean
+ocaml scripts/run_dune.ml build @all-apps
+ocaml scripts/run_dune.ml build packages/universal-reason-react/store/js
+ocaml scripts/run_dune.ml exec ./packages/universal-reason-react/store/test/store_runtime_test.exe
+ocaml scripts/run_dune.ml clean
 ```
 
 The wrapper runs `dune` from the repo root, captures output cleanly, and has a configurable timeout (default 120s, override with `DUNE_TIMEOUT` env var). End users should run `dune` directly.
@@ -81,7 +81,7 @@ The `lsp_diagnostics` tool has limited support for Reason (`.re`) and OCaml (`.m
 - `No supported source files found in directory` when scanning directories containing `.re` or `.ml` files
 - `No diagnostics found` for individual files even when build errors exist
 
-**Workaround:** rely on `dune build` (via the Python wrapper) as the source of truth for compile errors and type issues, rather than LSP diagnostics.
+**Workaround:** rely on `dune build` (via the wrapper) as the source of truth for compile errors and type issues, rather than LSP diagnostics.
 
 
 ## Project Structure

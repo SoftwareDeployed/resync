@@ -1,4 +1,0 @@
-Lucide
-LucideGeneratedIcons
-LucideIconRenderer
-LucideIconTypes
