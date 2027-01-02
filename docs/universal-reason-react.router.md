@@ -216,6 +216,8 @@ let router =
 
 ```reason
 // Server-side rendering
+module Page = UniversalRouterDream.Make(Routes.App);
+
 let render = (~context, ~serverState: Store.t, ()) =>
   Page.document(~context, ~state=serverState, ());
 
