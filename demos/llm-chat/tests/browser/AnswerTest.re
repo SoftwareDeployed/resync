@@ -55,6 +55,23 @@ let listen = (~baseUrl, context, line: Line.control, id) => {
   P.resolve(other);
 };
 
+/* Asks over that connection, as another tab would. */
+let askThere = (other, id) => {
+  model := None;
+  let payload = {
+    "thread_id": id,
+    "message_id": UUID.make(),
+    "assistant_message_id": UUID.make(),
+    "prompt": question ++ " " ++ UUID.make(),
+  };
+  Wire.send(other.socket, Wire.mutation("send_prompt", payload));
+  let* () =
+    eventually("A question from another tab reaches the model", () =>
+      Option.is_some(model^)
+    );
+  P.resolve(Option.get(model^));
+};
+
 /* The answers on the page are exactly these. */
 let rec reads = (~attempts=50, page, label, answers) => {
   let* found =
@@ -206,14 +223,20 @@ let gap = (page, line: Line.control) => {
   canSend(page, "and sees the answer end");
 };
 
-/* An error goes with the next answer, even if the page has missed its start. */
-let failed = (page, line: Line.control) => {
-  let* _ = freshChat(page, line);
-  let* {say, fail, _} = ask(page, line);
-  say("one");
-  let* () = reads(page, "An answer can begin and then fail", [|"one"|]);
-  fail();
-  let* () = reads(page, "The page says so", [|"one", "Error: " ++ failure|]);
+/* An error stays until the next answer, whatever the page misses of that. */
+let failed = (page, line: Line.control, ~listen) => {
+  let error = "Error: " ++ failure;
+  let start = () => {
+    let* id = freshChat(page, line);
+    let* {say, fail, _} = ask(page, line);
+    say("one");
+    let* () = reads(page, "An answer can begin and then fail", [|"one"|]);
+    fail();
+    let* () = reads(page, "The page says so", [|"one", error|]);
+    P.resolve(id);
+  };
+
+  let* _ = start();
   let lost = delay(line, message => includes(message, "stream_started"));
   let* {say, finish, _} = ask(page, line);
   say("two");
@@ -224,7 +247,45 @@ let failed = (page, line: Line.control) => {
   line.receives = None;
   let* () = reads(page, "Then the error is gone", [|"one", "two"|]);
   finish();
-  canSend(page, "and this answer ends as usual");
+  let* () = canSend(page, "and this answer ends as usual");
+
+  let* _ = start();
+  let lost =
+    delay(line, message =>
+      includes(message, "stream_started") || includes(message, "token_received")
+    );
+  let* {say, finish, _} = ask(page, line);
+  say("two");
+  let* () =
+    eventually("Another one comes only as a saved message", () =>
+      Array.length(lost^) == 2 && hasGot(line, "two")
+    );
+  finish();
+  let* () =
+    eventually("and the page hears of its end", () =>
+      hears(line.heard^, "stream_complete")
+    );
+  line.receives = None;
+  let* () = reads(page, "Then the error is gone as well", [|"one", "two"|]);
+
+  let* id = start();
+  let* other = listen(id);
+  let* () = Line.cut(line);
+  let* () = shows(page, "#connection-banner", {js|Connection lost — reconnecting…|js});
+  let* () = reads(page, "An error stays without a connection", [|"one", error|]);
+  let* {say, finish, _} = askThere(other, id);
+  say("two");
+  finish();
+  let* () =
+    eventually("Another tab gets the next answer", () =>
+      hears(other.frames, "stream_complete")
+    );
+  line.heard = ref([]);
+  line.up = true;
+  let* _ = opened(page, line);
+  let* () = reads(page, "It is gone once the page has that answer", [|"one", "two"|]);
+  Wire.close(other.socket);
+  P.resolve();
 };
 
 let run = (~browser, ~baseUrl) => {
@@ -239,6 +300,6 @@ let run = (~browser, ~baseUrl) => {
   let* () = missing(page, line, ~listen, "After a reload", reload);
   let* () = ahead(page, line);
   let* () = gap(page, line);
-  let* () = failed(page, line);
+  let* () = failed(page, line, ~listen);
   Playwright.closeContext(context);
 };

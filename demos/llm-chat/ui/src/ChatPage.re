@@ -208,22 +208,43 @@ let displayAssistantContent = (~message: Model.Message.t, ~streaming) => {
   startsWith(~prefix=message.content, activeText) ? activeText : message.content;
 };
 
+let lastQuestionId = (messages: array(Model.Message.t)) =>
+  messages->Js.Array.reduce(
+    ~f=
+      (last, message: Model.Message.t) =>
+        message.role == "user" ? Some(message.id) : last,
+    ~init=None,
+  );
+
 /* When an answer ends or the connection is lost, the saved message can still be a
    part behind. Until it has caught up, the page shows what it already had of that
-   answer, or its error, but never beside another answer. */
-let useShownStream = (received: LlmChatStore.streaming_state) => {
-  let last = React.useRef(received);
+   answer, but never beside another one. An error stays until the next question. */
+let useShownStream = (~messages, received: LlmChatStore.streaming_state) => {
+  let question = lastQuestionId(messages);
+  /* What was shown last, and the question that its error belongs to. */
+  let last = React.useRef((received, question));
+  let (kept, failed) = last.current;
   let isBehind =
     switch (received.currentStreamId) {
     | None => Option.is_none(received.streamError)
     | Some(id) =>
-      last.current.currentStreamId == Some(id)
+      kept.currentStreamId == Some(id)
       && !(received.activeStreams->Belt.Map.String.has(id))
     };
-  let shown = isBehind ? last.current : received;
+  let shown =
+    if (!isBehind) {
+      received;
+    } else if (question == failed) {
+      kept;
+    } else {
+      {...kept, streamError: None};
+    };
   React.useEffect1(
     () => {
-      last.current = shown;
+      let isOldError =
+        Option.is_some(shown.streamError)
+        && shown.streamError === kept.streamError;
+      last.current = (shown, isOldError ? failed : question);
       None;
     },
     [|shown|],
@@ -486,7 +507,7 @@ module View = {
         threads->Js.Array.some(~f=(thread: Model.Thread.t) => thread.id == id);
       let isListed = isInList(currentThreadId);
       let received = useStreaming();
-      let streaming = useShownStream(received);
+      let streaming = useShownStream(~messages, received);
       let streamingText = streamingTextForThread(~currentThreadId, streaming);
       let currentStreamId =
         currentStreamIdForThread(~currentThreadId, streaming);
