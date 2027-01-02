@@ -1805,9 +1805,100 @@ module Scopes = {
   };
 };
 
+/* The server sends each part of a stream once. */
+module Streams = {
+  open StoreOwnerTest;
+
+  /* What the store already had of a stream, for each part that came. */
+  let had = ref([]);
+  let create = () =>
+    StoreBuilder.buildSynced(
+      StoreBuilder.make()
+      |> StoreBuilder.withSchema({
+           emptyState: "home",
+           reduce: (~state as _, ~action) => action,
+           makeStore: (~state, ~derive as _=?, ()) => {value: state},
+         })
+      |> StoreBuilder.withJson(
+           ~state_of_json=string_of_json,
+           ~state_to_json=string_to_json,
+           ~action_of_json=string_of_json,
+           ~action_to_json=string_to_json,
+         )
+      |> StoreBuilder.withSync(
+           ~storeName="test.streams",
+           ~scopeKeyOfState=state => state,
+           ~timestampOfState=_ => 0.,
+           ~setTimestamp=(~state, ~timestamp as _) => state,
+           ~transport={
+             subscriptionOfState: state => Some(state),
+             encodeSubscription: channel => channel,
+             eventUrl: "/_events",
+             baseUrl: "",
+           },
+           ~decodePatch=_ => None,
+           ~updateOfPatch=((), state) => state,
+           ~streams=
+             Some({
+               decodeStreamEvent: StoreJson.tryDecode(string_of_json),
+               emptyStreamingState: "",
+               reduceStream: (text, part) => {
+                 had := had^ @ [text];
+                 text ++ part;
+               },
+               reconcilePatch: (_, text) => text,
+             }),
+           (),
+         )
+    );
+
+  let tell = (id, channel, parts) => {
+    let frame = (kind, payload) =>
+      {|{"type":"|} ++ kind ++ {|","channel":"|} ++ channel ++ {|","payload":"|} ++ payload ++ {|"}|};
+    send(
+      ~frame=Mixed.batch([frame("snapshot", channel), ...List.map(frame("custom"), parts)]),
+      id,
+    );
+  };
+  let expect = (label, texts) => {
+    let* _ = wait(label, _ => List.length(had^) >= List.length(texts));
+    check(had^ == texts, label ++ ": " ++ String.concat(", ", had^));
+    had := [];
+    resolve();
+  };
+
+  let run = () => {
+    let* before = stats();
+    let id = before.upgrades + 1;
+    module Store = (val create());
+    let _ = Store.hydrateStore();
+    let* _ = wait("the first connection", s => selects(s, id) == [|"home"|]);
+    let* () = tell(id, "home", ["one ", "two "]);
+    let* () = expect("the parts of a stream follow each other", ["", "one "]);
+
+    let* () = send(id);
+    let id = id + 1;
+    let* _ = wait("the next connection", s => selects(s, id) == [|"home"|]);
+    let* () = tell(id, "home", ["four "]);
+    let* () = expect("a stream ends with its connection", [""]);
+
+    Store.dispatch("away");
+    let id = id + 1;
+    let* s = wait("another scope", s =>
+      selects(s, id) == [|"away"|] && Array.length(frames(s, id, "mutation")) == 1
+    );
+    let* () = send(~frame=Mixed.reply("away", Mixed.idOf(s, id, "mutation", 0), "ok"), id);
+    let* () = tell(id, "away", ["five "]);
+    let* () = expect("and with its scope", [""]);
+    Store.dispose();
+    let* _ = wait("the last connection is released", s => s.active == 0);
+    resolve();
+  };
+};
+
 switch (mode) {
 | "#owner" | "#session-review" | "#sessions" | "#mixed" | "#review" | "#visibility"
-| "#scopes" | "#storage" | "#refusals" =>
+| "#scopes" | "#storage" | "#refusals" | "#streams" =>
   (switch (mode) {
    | "#owner" => StoreOwnerTest.transport()
    | "#review" => Mixed.review()
@@ -1817,6 +1908,7 @@ switch (mode) {
    | "#scopes" => Scopes.run()
    | "#storage" => Scopes.storageFails()
    | "#refusals" => Scopes.refusals()
+   | "#streams" => Streams.run()
    | _ => Mixed.run()
    })
   |> then_(() => {report(body, "Owner checks passed"); resolve()})

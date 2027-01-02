@@ -574,7 +574,30 @@ module MockOllama = {
               let prompt = mockLastUserContent(requestBody.contents);
               Js.Dict.set(endedByPrompt, prompt, false);
               let headers = Js.Dict.empty();
-              if (prompt->includes("sse streaming regression")) {
+              if (prompt->includes(AnswerTest.question)) {
+                Js.Dict.set(headers, "Content-Type", "application/x-ndjson");
+                let _ = response->writeHead(200, headers);
+                AnswerTest.model :=
+                  Some({
+                    say: words => {
+                      let _ = response->write(mockResponseChunk(words));
+                      ();
+                    },
+                    finish: () => {
+                      Js.Dict.set(endedByPrompt, prompt, true);
+                      let _ = response->endString("{\"done\":true}\n");
+                      ();
+                    },
+                    fail: () => {
+                      Js.Dict.set(endedByPrompt, prompt, true);
+                      let _ =
+                        response->endString(
+                          "{\"error\":\"" ++ AnswerTest.failure ++ "\"}\n",
+                        );
+                      ();
+                    },
+                  });
+              } else if (prompt->includes("sse streaming regression")) {
                 Js.Dict.set(headers, "Content-Type", "text/event-stream");
                 let _ = response->writeHead(200, headers);
                 let _ = response->write(mockSseResponseChunk("SSE assistant saw "));
@@ -2178,6 +2201,7 @@ let run = () => {
        switch (serverRef.contents) {
        | Some(server) =>
            VisitorTest.run(~browser, ~baseUrl=server.baseUrl)
+           |> then_(_ => AnswerTest.run(~browser, ~baseUrl=server.baseUrl))
            |> then_(_ => runRootRedirectScenario(~browser, ~baseUrl=server.baseUrl))
            |> then_(_ =>
                 runEmptyStateScenario(~browser, ~baseUrl=server.baseUrl)

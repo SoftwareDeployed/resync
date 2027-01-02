@@ -397,7 +397,7 @@ module Context = StoreDef.Context;
 - `let serializeState: state => string`: Serialize for SSR
 - `let serializeSnapshot: state => string`: Serialize for snapshot
 - `let dispatch: action => unit`: Dispatch a typed action
-- `let useStreaming(): streaming_state`: Read the store's typed streaming state reactively; local stores return `unit`, synced stores update after typed stream events and confirmed-state reconciliation
+- `let useStreaming(): streaming_state`: Read the store's typed streaming state reactively; local stores return `unit`, synced stores update after typed stream events and confirmed-state reconciliation. It is empty again once the connection is lost or the scope changes
 - `let useQuery((module Query), params, ~skip=false, ())`: Subscribe to an SSR-hydrated query and return the Convex-style `{data, loading, error}` query result. Pass `~skip=true` to preserve React hook order while avoiding SSR registration and client subscription.
 - `let useQueryResult((module Query), params, ~skip=false, ())`: Explicit alias for `useQuery`. When skipped, it returns `{data: Loading, loading: false, error: None}` and does not contact the backend.
 - `let useQueryStore((module Query), params, ~skip=false, ())`: Subscribe to an SSR-hydrated query and return the store after applying loaded rows.
