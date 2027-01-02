@@ -7,6 +7,8 @@ module RoutesServerState = {
   type t = Routes.serverState;
 };
 
+module Page = UniversalRouterDream.Make(Routes.App);
+
 let getServerState = (context: UniversalRouterDream.serverContext(Routes.serverState)) => {
   let UniversalRouterDream.{basePath, request, params} = context;
   if (basePath != "/") {
@@ -26,26 +28,8 @@ let getServerState = (context: UniversalRouterDream.serverContext(Routes.serverS
         let serializedState = TodoStore.serializeState(emptyStore.state);
         // Create a dummy serverState for pre-render (queries not yet collected)
         let prerenderServerState: Routes.serverState = {store: emptyStore, serializedQueries: ""};
-        // Pre-render with basePath="/" so router matches :listId correctly
-        let prerenderApp =
-          <UniversalRouter
-            router=Routes.router
-            state=prerenderServerState
-            basePath="/"
-            serverPathname={context.pathname}
-            serverSearch={context.search}
-          />;
         let prerenderDocument =
-          UniversalRouter.renderDocument(
-            ~router=Routes.router,
-            ~children=prerenderApp,
-            ~basePath="/",
-            ~pathname={context.pathname},
-            ~search={context.search},
-            ~serializedState,
-            ~state=prerenderServerState,
-            (),
-          );
+          Page.document(~context, ~state=prerenderServerState, ~serializedState, ());
         let prerenderElement =
           <TodoStore.Context.Provider value=emptyStore>
             prerenderDocument
@@ -89,37 +73,15 @@ let getServerState = (context: UniversalRouterDream.serverContext(Routes.serverS
 };
 
 let render = (~context, ~serverState: Routes.serverState, ()) => {
-  let store = serverState.store;
-  let serializedQueries = serverState.serializedQueries;
-  let serializedState = TodoStore.serializeState(store.state);
-  let UniversalRouterDream.{
-    basePath,
-    pathname: serverPathname,
-    search: serverSearch,
-  } = context;
-
-  let app =
-    <UniversalRouter
-      router=Routes.router
-      state=serverState
-      basePath
-      serverPathname
-      serverSearch
-    />;
-  let document =
-    UniversalRouter.renderDocument(
-      ~router=Routes.router,
-      ~children=app,
-      ~basePath,
-      ~pathname=serverPathname,
-      ~search=serverSearch,
-      ~serializedState,
-      ~serializedQueries,
-      ~state=serverState,
-      (),
-    );
+  let Routes.{store, serializedQueries} = serverState;
   <TodoStore.Context.Provider value=store>
-    document
+    {Page.document(
+       ~context,
+       ~state=serverState,
+       ~serializedState=TodoStore.serializeState(store.state),
+       ~serializedQueries,
+       (),
+     )}
   </TodoStore.Context.Provider>;
 };
 
@@ -133,11 +95,4 @@ let withRenderContext = (resolvedServerState, renderResponse) => {
   );
 };
 
-let app =
-  UniversalRouterDream.app(
-    ~router=Routes.router,
-    ~getServerState,
-    ~render,
-    ~withRenderContext,
-    (),
-  );
+let app = Page.app(~getServerState, ~render, ~withRenderContext, ());

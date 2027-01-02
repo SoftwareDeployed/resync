@@ -21,22 +21,26 @@ type state = unit;
 [@melange_only]
 type state = VideoChatStore.t;
 
-let router: UniversalRouter.t(state) =
-  UniversalRouter.create(
-    ~document=UniversalRouter.document(
-      ~title="Video Chat",
-      ~stylesheets=[|"/style.css"|],
-      ~scripts=[|"/app.js"|],
-      (),
-    ),
-    ~notFound=(module NotFoundPage),
-    RouteTree.routes(
-      ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
-        ~id, ~path, ~middleware, ~page=(module HomePageComponent), [], (),
+module App = UniversalRouter.Make({
+  type nonrec state = state;
+
+  let router =
+    UniversalRouter.create(
+      ~document=UniversalRouter.document(
+        ~title="Video Chat",
+        ~stylesheets=[|"/style.css"|],
+        ~scripts=[|"/app.js"|],
+        (),
       ),
-      ~room=(~id, ~path, ~middleware) => UniversalRouter.route(
-        ~id, ~path, ~middleware, ~page=(module RoomPage), [], (),
+      ~notFound=(module NotFoundPage),
+      RouteTree.routes(
+        ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
+          ~id, ~path, ~middleware, ~page=(module HomePageComponent), [], (),
+        ),
+        ~room=(~id, ~path, ~middleware) => UniversalRouter.route(
+          ~id, ~path, ~middleware, ~page=(module RoomPage), [], (),
+        ),
+        (),
       ),
-      (),
-    ),
-  );
+    );
+});

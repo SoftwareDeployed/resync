@@ -734,7 +734,7 @@ let () =
       ~handle_mutation:(handle_mutation with_background_db) ~validate_mutation ()
   in
   let tests = if Visitor.deployed then [] else
-    UniversalRouterDream.endpointRoutes ~router:Routes.router ~visibility:UniversalRouter.TestOnly
+    UniversalRouterDream.endpointRoutes ~router:Routes.App.router ~visibility:UniversalRouter.TestOnly
       ~middleware:["visitor", Visitor.guard] [
     RouteHandles.DeleteThread.endpoint, (fun request ->
       let thread_id = Dream.param request "thread_id" in
@@ -772,7 +772,7 @@ let () =
   |> Server_builder.with_packed_adapter adapter
   |> Server_builder.with_pre_start start_retention
   |> Server_builder.with_providers ~page:(UniversalRouterDream.handler ~app:EntryServer.app)
-       ~router:Routes.router ~middleware:["visitor", Visitor.guard]
+       ~router:Routes.App.router ~middleware:["visitor", Visitor.guard]
        (Server_builder.health_binding :: Server_builder.realtime_binding middleware ::
         (Server_builder.asset_bindings ~doc_root @ AuthSession.bindings () @ RoutesRegistry.bindings ()))
   |> Server_builder.with_routes tests

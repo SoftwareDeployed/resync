@@ -20,22 +20,26 @@ type serverState = {
   serializedQueries: string,
 };
 
-let router: UniversalRouter.t(serverState) =
-  UniversalRouter.create(
-    ~document = UniversalRouter.document(
-      ~title="Todo Multiplayer",
-      ~stylesheets=[|"/style.css"|],
-      ~scripts=[|"/app.js"|],
-      (),
-    ),
-    ~notFound=(module NotFoundPage),
-    RouteTree.routes(
-      ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
-        ~id, ~path, ~middleware, ~page=(module HomePageComponent), [], (),
+module App = UniversalRouter.Make({
+  type state = serverState;
+
+  let router =
+    UniversalRouter.create(
+      ~document = UniversalRouter.document(
+        ~title="Todo Multiplayer",
+        ~stylesheets=[|"/style.css"|],
+        ~scripts=[|"/app.js"|],
+        (),
       ),
-      ~list=(~id, ~path, ~middleware) => UniversalRouter.route(
-        ~id, ~path, ~middleware, ~page=(module HomePageComponent), [], (),
+      ~notFound=(module NotFoundPage),
+      RouteTree.routes(
+        ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
+          ~id, ~path, ~middleware, ~page=(module HomePageComponent), [], (),
+        ),
+        ~list=(~id, ~path, ~middleware) => UniversalRouter.route(
+          ~id, ~path, ~middleware, ~page=(module HomePageComponent), [], (),
+        ),
+        (),
       ),
-      (),
-    ),
-  );
+    );
+});

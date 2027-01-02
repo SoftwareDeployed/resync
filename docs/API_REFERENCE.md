@@ -76,6 +76,34 @@ let router =
   );
 ```
 
+#### `UniversalRouter.Make`
+
+```reason
+module Make: (App: {type state; let router: UniversalRouter.t(state);}) => {
+  [@react.component]
+  let make: (
+    ~state: App.state=?,
+    ~basePath: string=?,
+    ~serverPathname: string=?,
+    ~serverSearch: string=?,
+  ) => React.element;
+};
+```
+
+The component of one app, which names its router here and nowhere else. Apply it at the top level of a module.
+
+**Example:**
+```reason
+/* Routes.re */
+module App = UniversalRouter.Make({
+  type state = Store.t;
+  let router = UniversalRouter.create([/* routes */]);
+});
+
+/* Index.re */
+<Routes.App state=store />
+```
+
 #### `UniversalRouter.index`
 
 ```reason
@@ -234,6 +262,14 @@ let app: (
 ```
 
 Creates a Dream-compatible app configuration.
+
+#### `UniversalRouterDream.Make`
+
+```reason
+module Page = UniversalRouterDream.Make(Routes.App);
+```
+
+The server side of an app that is made with `UniversalRouter.Make`. `Page.app` is `app` from above without `~router`. `Page.document(~context, ~state, ~serializedState=?, ~serializedQueries=?, ~afterMain=?, ())` renders the whole document for a request, with the page in it.
 
 #### `UniversalRouterDream.handler`
 

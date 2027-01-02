@@ -17,7 +17,7 @@ let app =
     TodoStore.Context.Provider.make,
     {
       "value": store,
-      "children": <UniversalRouter router=Routes.router state=store />,
+      "children": <Routes.App state=store />,
     },
   );
 

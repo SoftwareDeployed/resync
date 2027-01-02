@@ -39,7 +39,7 @@ let%melange_only _ =
         ~provider=LlmChatStore.Context.Provider.make,
         ~children=
           React.array([|
-            <UniversalRouter key="router" router=Routes.router state=store />,
+            <Routes.App key="router" state=store />,
             <UnsentMessages key="unsent" />,
           |]),
       );

@@ -27,46 +27,16 @@ let getServerState =
   Lwt.return(UniversalRouterDream.State(store));
 };
 
-let render = (~context, ~serverState: TodoStore.t, ()) => {
-  let UniversalRouterDream.{
-    basePath,
-    pathname: serverPathname,
-    search: serverSearch,
-  } = context;
+module Page = UniversalRouterDream.Make(Routes.App);
 
-  let serializedState =
-    TodoStore.serializeState(serverState.state);
-
-  let app =
-    <UniversalRouter
-      router=Routes.router
-      state=serverState
-      basePath
-      serverPathname
-      serverSearch
-    />;
-
-  let document =
-    UniversalRouter.renderDocument(
-      ~router=Routes.router,
-      ~children=app,
-      ~basePath,
-      ~pathname=serverPathname,
-      ~search=serverSearch,
-      ~serializedState,
-      ~state=serverState,
-      (),
-    );
-
+let render = (~context, ~serverState: TodoStore.t, ()) =>
   <TodoStore.Context.Provider value=serverState>
-    document
+    {Page.document(
+       ~context,
+       ~state=serverState,
+       ~serializedState=TodoStore.serializeState(serverState.state),
+       (),
+     )}
   </TodoStore.Context.Provider>;
-};
 
-let app =
-  UniversalRouterDream.app(
-    ~router=Routes.router,
-    ~getServerState,
-    ~render,
-    (),
-  );
+let app = Page.app(~getServerState, ~render, ());

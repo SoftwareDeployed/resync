@@ -180,7 +180,7 @@ let () =
     ~load_snapshot:get_config_json () in
   let tests =
     if Cloudflare_compat.parse (Sys.getenv_opt "RESYNC_CLOUDFLARE") then []
-    else UniversalRouterDream.endpointRoutes ~router:Routes.router ~visibility:UniversalRouter.TestOnly
+    else UniversalRouterDream.endpointRoutes ~router:Routes.App.router ~visibility:UniversalRouter.TestOnly
       [RouteHandles.InventoryTest.endpoint, (fun req ->
         let item_id = Dream.param req "id" in
         let quantity = Dream.param req "quantity" |> int_of_string in
@@ -194,7 +194,7 @@ let () =
   |> Server_builder.with_routes (Cloudflare_compat.addFrameRoute
        ~enabled:(Cloudflare_compat.parse (Sys.getenv_opt "RESYNC_CLOUDFLARE"))
        ~token:(Sys.getenv_opt "RESYNC_EDGE_TOKEN") realtime tests)
-  |> Server_builder.with_providers ~router:Routes.router
+  |> Server_builder.with_providers ~router:Routes.App.router
        ~page
        (Server_builder.health_binding :: Server_builder.realtime_binding realtime ::
         (Server_builder.asset_bindings ~doc_root @ RoutesRegistry.bindings ~checkout:checkout_handler ()))

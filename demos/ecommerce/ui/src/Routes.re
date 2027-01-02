@@ -105,102 +105,106 @@ let resolveItemTitleWithState = (~pathname as _, ~params, ~searchParams as _, ~s
 let resolveItemHeadTagsWithState = (~pathname as _, ~params, ~searchParams as _, ~state: pageState) =>
   itemHeadTags(~itemLabel=itemNameFromState(~params, ~state));
 
-let router =
-  UniversalRouter.create(
-    ~document=
-      UniversalRouter.document(
-        ~title="Cloud Hardware Rental",
-        ~stylesheets=[|"/style.css"|],
-        ~scripts=[|"/app.js"|],
-        ~headTags=[
-          UniversalRouter.metaTag(
-            ~name="description",
-            ~content="Reserve cloud hardware with flexible dates and live availability.",
-            (),
-          ),
-          UniversalRouter.metaTag(~name="robots", ~content="index,follow", ()),
-        ],
+module App = UniversalRouter.Make({
+  type state = pageState;
+
+  let router =
+    UniversalRouter.create(
+      ~document=
+        UniversalRouter.document(
+          ~title="Cloud Hardware Rental",
+          ~stylesheets=[|"/style.css"|],
+          ~scripts=[|"/app.js"|],
+          ~headTags=[
+            UniversalRouter.metaTag(
+              ~name="description",
+              ~content="Reserve cloud hardware with flexible dates and live availability.",
+              (),
+            ),
+            UniversalRouter.metaTag(~name="robots", ~content="index,follow", ()),
+          ],
+          (),
+        ),
+      ~notFound=(module NotFoundPage),
+      RouteTree.routes(
+        ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
+          ~id, ~path, ~middleware,
+          ~layout=(module StorefrontLayout),
+          ~title="Cloud Hardware Rental",
+          ~headTags=[
+            UniversalRouter.metaTag(
+              ~name="description",
+              ~content="Browse rentable cloud hardware and compare reservation pricing.",
+              (),
+            ),
+            UniversalRouter.propertyTag(
+              ~property="og:title",
+              ~content="Cloud Hardware Rental",
+              (),
+            ),
+          ],
+          ~page=(module LandingPage),
+          [], (),
+        ),
+        ~item=(~id, ~path, ~middleware) => UniversalRouter.route(
+          ~id, ~path, ~middleware,
+          ~layout=(module StorefrontLayout),
+          ~title="Item",
+          ~resolveTitle=resolveItemTitle,
+          ~resolveTitleWithState=resolveItemTitleWithState,
+          ~headTags=[
+            UniversalRouter.metaTag(
+              ~name="description",
+              ~content="Inspect hardware details, availability, and pricing before booking.",
+              (),
+            ),
+          ],
+          ~resolveHeadTags=resolveItemHeadTags,
+          ~resolveHeadTagsWithState=resolveItemHeadTagsWithState,
+          ~page=(module ItemPage),
+          [], (),
+        ),
+        ~cart=(~id, ~path, ~middleware) => UniversalRouter.route(
+          ~id, ~path, ~middleware,
+          ~layout=(module CartLayout),
+          ~title="Cart",
+          ~headTags=[
+            UniversalRouter.metaTag(
+              ~name="description",
+              ~content="Review your selected equipment before booking your reservation.",
+              (),
+            ),
+          ],
+          ~page=(module CartPage),
+          [], (),
+        ),
+        ~order=(~id, ~path, ~middleware) => UniversalRouter.route(
+          ~id, ~path, ~middleware,
+          ~layout=(module CartLayout),
+          ~title="Order Confirmation",
+          ~headTags=[
+            UniversalRouter.metaTag(
+              ~name="description",
+              ~content="Your reservation is confirmed.",
+              (),
+            ),
+            UniversalRouter.metaTag(~name="robots", ~content="noindex", ()),
+          ],
+          ~page=(module OrderPage),
+          [], (),
+        ),
         (),
       ),
-    ~notFound=(module NotFoundPage),
-    RouteTree.routes(
-      ~home=(~id, ~path, ~middleware) => UniversalRouter.route(
-        ~id, ~path, ~middleware,
-        ~layout=(module StorefrontLayout),
-        ~title="Cloud Hardware Rental",
-        ~headTags=[
-          UniversalRouter.metaTag(
-            ~name="description",
-            ~content="Browse rentable cloud hardware and compare reservation pricing.",
-            (),
-          ),
-          UniversalRouter.propertyTag(
-            ~property="og:title",
-            ~content="Cloud Hardware Rental",
-            (),
-          ),
-        ],
-        ~page=(module LandingPage),
-        [], (),
-      ),
-      ~item=(~id, ~path, ~middleware) => UniversalRouter.route(
-        ~id, ~path, ~middleware,
-        ~layout=(module StorefrontLayout),
-        ~title="Item",
-        ~resolveTitle=resolveItemTitle,
-        ~resolveTitleWithState=resolveItemTitleWithState,
-        ~headTags=[
-          UniversalRouter.metaTag(
-            ~name="description",
-            ~content="Inspect hardware details, availability, and pricing before booking.",
-            (),
-          ),
-        ],
-        ~resolveHeadTags=resolveItemHeadTags,
-        ~resolveHeadTagsWithState=resolveItemHeadTagsWithState,
-        ~page=(module ItemPage),
-        [], (),
-      ),
-      ~cart=(~id, ~path, ~middleware) => UniversalRouter.route(
-        ~id, ~path, ~middleware,
-        ~layout=(module CartLayout),
-        ~title="Cart",
-        ~headTags=[
-          UniversalRouter.metaTag(
-            ~name="description",
-            ~content="Review your selected equipment before booking your reservation.",
-            (),
-          ),
-        ],
-        ~page=(module CartPage),
-        [], (),
-      ),
-      ~order=(~id, ~path, ~middleware) => UniversalRouter.route(
-        ~id, ~path, ~middleware,
-        ~layout=(module CartLayout),
-        ~title="Order Confirmation",
-        ~headTags=[
-          UniversalRouter.metaTag(
-            ~name="description",
-            ~content="Your reservation is confirmed.",
-            (),
-          ),
-          UniversalRouter.metaTag(~name="robots", ~content="noindex", ()),
-        ],
-        ~page=(module OrderPage),
-        [], (),
-      ),
-      (),
-    ),
-  );
+    );
+});
 
 let homePath = (~basePath="/", ()) =>
-  UniversalRouter.routeHref(~router, ~basePath, ~id="home", ())
+  UniversalRouter.routeHref(~router=App.router, ~basePath, ~id="home", ())
   |> Option.value(~default=basePath);
 
 let itemPath = (~basePath="/", ~id, ()) =>
   UniversalRouter.routeHref(
-    ~router,
+    ~router=App.router,
     ~basePath,
     ~id="item",
     ~params=UniversalRouter.Params.ofList([("id", id)]),
@@ -209,12 +213,12 @@ let itemPath = (~basePath="/", ~id, ()) =>
   |> Option.value(~default=basePath);
 
 let cartPath = (~basePath="/", ()) =>
-  UniversalRouter.routeHref(~router, ~basePath, ~id="cart", ())
+  UniversalRouter.routeHref(~router=App.router, ~basePath, ~id="cart", ())
   |> Option.value(~default="/cart");
 
 let orderPath = (~basePath="/", ~id, ()) =>
   UniversalRouter.routeHref(
-    ~router,
+    ~router=App.router,
     ~basePath,
     ~id="order",
     ~params=UniversalRouter.Params.ofList([("id", id)]),

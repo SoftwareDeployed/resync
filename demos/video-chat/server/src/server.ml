@@ -261,7 +261,7 @@ let () =
   |> Server_builder.with_pre_start (fun () -> Lwt.async media_polling_loop)
   (* Serve the shell only for declared pages: /room/:roomId takes one
      segment; deeper room URLs get a server 404. *)
-  |> Server_builder.with_providers ~router:Routes.router
+  |> Server_builder.with_providers ~router:Routes.App.router
        ~page:html_shell
        (Server_builder.health_binding :: Server_builder.realtime_binding realtime ::
         Server_builder.asset_bindings ~doc_root)

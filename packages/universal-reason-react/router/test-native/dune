@@ -3,4 +3,4 @@
  (modes native)
  (deps ../edge/routes.json ../edge/transport.json)
  (libraries universal_reason_react_router_native dream lwt.unix yojson)
- (preprocess (pps ppx_platform server-reason-react.melange_ppx)))
+ (preprocess (pps ppx_platform server-reason-react.ppx server-reason-react.melange_ppx)))

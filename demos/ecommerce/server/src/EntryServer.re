@@ -114,63 +114,24 @@ let getServerState = (context: UniversalRouterDream.serverContext(Routes.pageSta
   };
 };
 
+module Page = UniversalRouterDream.Make(Routes.App);
+
 let render = (~context, ~serverState: Routes.pageState, ()) => {
   let Routes.{store, order} = serverState;
-  let serializedState = Store.serializeState(store.config);
-  let UniversalRouterDream.{
-    basePath,
-    pathname: serverPathname,
-    search: serverSearch,
-  } = context;
-  let app =
-    <UniversalRouter
-      router=Routes.router
-      state=serverState
-      basePath
-      serverPathname
-      serverSearch
-    />;
-  /* The browser gets the order apart from the state of the store. */
-  let router =
-    switch (order) {
-    | None => Routes.router
-    | Some(order) => {
-        ...Routes.router,
-        UniversalRouter.document: {
-          ...Routes.router.document,
-          UniversalRouter.afterMain:
-            UniversalRouter.mergeAfterMain(
-              Routes.router.document.afterMain,
-              PlacedOrder.script(order),
-            ),
-        },
-      }
-    };
-  let document =
-    UniversalRouter.renderDocument(
-      ~router,
-      ~children=app,
-      ~basePath,
-      ~pathname=serverPathname,
-      ~search=serverSearch,
-      ~serializedState,
-      ~state=serverState,
-      (),
-    );
-
   <Store.Context.Provider value=store>
     <CartStore.Context.Provider value=CartStore.empty>
       <PlacedOrder.Context.Provider value=order>
-        document
+        {Page.document(
+           ~context,
+           ~state=serverState,
+           ~serializedState=Store.serializeState(store.config),
+           /* The browser gets the order apart from the state of the store. */
+           ~afterMain=?Option.map(PlacedOrder.script, order),
+           (),
+         )}
       </PlacedOrder.Context.Provider>
     </CartStore.Context.Provider>
   </Store.Context.Provider>;
 };
 
-let app =
-  UniversalRouterDream.app(
-    ~router=Routes.router,
-    ~getServerState,
-    ~render,
-    (),
-  );
+let app = Page.app(~getServerState, ~render, ());
