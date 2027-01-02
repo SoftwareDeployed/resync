@@ -24,15 +24,16 @@
 
 ; Dream reads WebSocket frames through httpun-ws. Release 0.2.0 hands the
 ; application only the first two frames of a socket read and then stays one
-; frame behind, so a message waits for the client's next ping. This commit is
-; upstream master plus the fix proposed in anmonteiro/httpun-ws#83. Remove the
-; pin once a release contains it.
+; frame behind, so a message waits for the client's next ping. It also keeps a
+; connection that both sides have closed. This commit is upstream master plus
+; the fixes proposed in anmonteiro/httpun-ws#83 and #86. Remove the pin once a
+; release contains both.
 (pin
  (package
   (name httpun-ws)
   (version 0.2.0))
  (url
-  "git+https://github.com/TheCBaH/httpun-ws.git#68a6b506d7ffb50af46f44d7c244baaa41ab41f3"))
+  "git+https://github.com/brianwk/httpun-ws.git#96c9a41672a35f8c095ff9663edf02e5aedd06bd"))
 
 (pin
  (url "git+https://github.com/ml-in-barcelona/server-reason-react.git")

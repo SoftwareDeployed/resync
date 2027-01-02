@@ -64,7 +64,7 @@ bash scripts/opam-pin-from-dune-project.sh
 opam install . --deps-only --with-test
 ```
 
-`httpun-ws` is pinned because release 0.2.0 delays WebSocket messages. Its pin rebuilds Dream. See [Realtime messages handled one message late](TROUBLESHOOTING.md#realtime-messages-handled-one-message-late).
+`httpun-ws` is pinned because release 0.2.0 delays WebSocket messages and keeps connections that both sides have closed. Its pin rebuilds Dream. See [Realtime messages handled one message late](TROUBLESHOOTING.md#realtime-messages-handled-one-message-late).
 
 opam does not read the pins in `dune-project` by itself. Any build that runs `opam install` without the script first, an image build included, gets the unpatched release.
 
